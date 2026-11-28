@@ -623,6 +623,7 @@ fn merge(first: Response, second: Response) -> Response {
         pressed: first.pressed || second.pressed,
         active: first.active || second.active,
         clicked: first.clicked || second.clicked,
+        hovered_within: first.hovered_within || second.hovered_within,
         drag: if second.active {
             second.drag
         } else {

@@ -1228,3 +1228,99 @@ fn keep_animating_owes_a_frame_until_the_caller_stops_asking() {
     u.end_frame().expect("closed");
     assert!(!u.finish().animating, "only while asked");
 }
+
+// Hovered within.
+
+/// A row holding a non-passive layout box holding a button, a passive label
+/// and a play button absolute over the row's corner, beside a second row.
+fn rows_frame(u: &mut Ui<'_>, input: Input) -> Response {
+    u.begin_frame(input, [400.0, 300.0]);
+    u.open(1, panel(), 0).expect("fits");
+    let row = BoxSpec::container(Axis::X)
+        .w(SizeSpec::px(300.0))
+        .h(SizeSpec::px(50.0));
+    let r = u.open(10, row, RED).expect("fits");
+    u.open(
+        11,
+        BoxSpec::container(Axis::X)
+            .w(SizeSpec::px(200.0))
+            .h(SizeSpec::px(50.0)),
+        0,
+    )
+    .expect("fits");
+    u.leaf(
+        12,
+        BoxSpec::leaf().w(SizeSpec::px(40.0)).h(SizeSpec::px(40.0)),
+        BLUE,
+    )
+    .expect("fits");
+    u.leaf(13, button().passive(), 0).expect("fits");
+    u.close().expect("balanced");
+    let play = BoxSpec::leaf()
+        .w(SizeSpec::px(30.0))
+        .h(SizeSpec::px(30.0))
+        .absolute([260.0, 10.0]);
+    u.leaf(14, play, BLUE).expect("fits");
+    u.close().expect("balanced");
+    u.leaf(20, row, RED).expect("fits");
+    u.close().expect("balanced");
+    u.end_frame().expect("closed");
+    u.finish();
+    r
+}
+
+#[test]
+fn hovering_a_deep_child_lights_every_ancestor_within_but_hovered_stays_exact() {
+    ui!(u);
+    let on_button = at(20.0, 20.0, false);
+    rows_frame(&mut u, on_button);
+    let r = rows_frame(&mut u, on_button);
+    assert!(u.peek_hovered(12));
+    assert!(
+        !u.peek_hovered(10) && !u.peek_hovered(11),
+        "hovered is the hot box only"
+    );
+    for key in [12, 11, 10, 1] {
+        assert!(u.peek_hovered_within(key), "{key} holds the pointer");
+    }
+    assert!(!u.peek_hovered_within(20), "the other row does not");
+    assert!(r.hovered_within && !r.hovered);
+}
+
+#[test]
+fn a_passive_label_is_skipped_and_an_absolute_child_counts_as_inside() {
+    ui!(u);
+    // Over the passive label, beside the button: the layout box 11 is hot.
+    let on_label = at(100.0, 20.0, false);
+    rows_frame(&mut u, on_label);
+    rows_frame(&mut u, on_label);
+    assert!(u.peek_hovered(11));
+    assert!(!u.peek_hovered_within(13), "passive boxes are never hit");
+    assert!(u.peek_hovered_within(10));
+    // The play button sits absolute over the row's end.
+    let on_play = at(270.0, 20.0, false);
+    rows_frame(&mut u, on_play);
+    rows_frame(&mut u, on_play);
+    assert!(u.peek_hovered(14));
+    assert!(u.peek_hovered_within(10) && !u.peek_hovered_within(11));
+    // Off every row.
+    let away = at(350.0, 250.0, false);
+    rows_frame(&mut u, away);
+    rows_frame(&mut u, away);
+    assert!(!u.peek_hovered_within(10));
+    assert!(u.peek_hovered_within(1));
+}
+
+#[test]
+fn active_within_holds_from_the_press_to_the_release() {
+    ui!(u);
+    rows_frame(&mut u, at(20.0, 20.0, false));
+    rows_frame(&mut u, at(20.0, 20.0, false));
+    rows_frame(&mut u, at(20.0, 20.0, true));
+    assert!(u.peek_active(12) && u.peek_active_within(10));
+    // Dragged off the row, still held.
+    rows_frame(&mut u, at(350.0, 250.0, true));
+    assert!(u.peek_active_within(10) && !u.peek_hovered_within(10));
+    rows_frame(&mut u, at(350.0, 250.0, false));
+    assert!(!u.peek_active_within(10));
+}

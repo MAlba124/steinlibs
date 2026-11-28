@@ -608,19 +608,29 @@ impl<'a> BoxTable<'a> {
     /// A point inside a box but outside its clip rect is not a hit. Without that,
     /// a scrolled-away list row would still swallow clicks.
     pub fn hit(&self, p: [f32; 2]) -> Option<u64> {
-        self.hit_in(p, 0, self.len)
+        self.hit_in(p, 0, self.len).map(|i| self.s.key[i as usize])
     }
 
-    /// [`BoxTable::hit`] over boxes `from..to` only, for a caller that paints
-    /// some ranges above others.
-    pub fn hit_in(&self, p: [f32; 2], from: u32, to: u32) -> Option<u64> {
+    /// Index of the topmost box among `from..to` containing `p`, as
+    /// [`BoxTable::hit`] decides it, for a caller that paints some ranges
+    /// above others or walks up from the box hit.
+    pub fn hit_in(&self, p: [f32; 2], from: u32, to: u32) -> Option<u32> {
         let end = to.min(self.len) as usize;
         (from as usize..end)
             .rev()
             .find(|&i| {
                 !self.s.opts[i].passive && self.s.rect[i].contains(p) && self.s.clip[i].contains(p)
             })
-            .map(|i| self.s.key[i])
+            .map(|i| i as u32)
+    }
+
+    /// The box `i` was emitted inside, `None` for a root. Floating and
+    /// absolute boxes have the parent they were emitted in.
+    pub fn parent(&self, i: u32) -> Option<u32> {
+        if i >= self.len {
+            return None;
+        }
+        Some(self.s.parent[i as usize]).filter(|p| *p != NO_PARENT)
     }
 
     /// Index of the first direct child, and the iteration step, expressed as a

@@ -338,6 +338,9 @@ pub struct Response {
     /// Movement while this widget is being dragged. Meaningful only when
     /// `active`, and zero otherwise, so a caller can add it unconditionally.
     pub drag: Drag,
+    /// The pointer is over this widget or anything emitted inside it, see
+    /// [`Ui::peek_hovered_within`].
+    pub hovered_within: bool,
 }
 
 /// Per-widget state that has to outlive the frame that drew it.
@@ -501,6 +504,13 @@ pub struct Ui<'a> {
     repaint_requested: bool,
     /// Where the incremental state sweep resumes next frame.
     sweep_cursor: usize,
+    /// Keys from the hot box up through its ancestors, nearest first, from
+    /// the previous frame's tree. What the within queries scan.
+    hot_chain: [u64; MAX_WITHIN],
+    hot_chain_len: u8,
+    /// The hot chain as it was at the press, while the press is held.
+    active_chain: [u64; MAX_WITHIN],
+    active_chain_len: u8,
     /// Layer new boxes go on.
     layer: u8,
     /// Where the layer changed, by box index, ascending. The first always
@@ -524,6 +534,10 @@ const MAX_CUSTOM_TRACKED: usize = 64;
 /// Focusable widgets per frame. A form with more than this many fields is a
 /// design problem before it is a capacity one.
 const MAX_FOCUSABLES: usize = 128;
+
+/// Boxes from the hot one up that the within queries see. A widget nested
+/// deeper than this above the box under the pointer is not hovered within.
+pub const MAX_WITHIN: usize = 32;
 
 /// Layer changes per frame. An overlay costs two, one in and one back out.
 pub const MAX_LAYER_SPANS: usize = 64;
@@ -570,6 +584,10 @@ impl<'a> Ui<'a> {
             animating: false,
             repaint_requested: false,
             sweep_cursor: 0,
+            hot_chain: [0; MAX_WITHIN],
+            hot_chain_len: 0,
+            active_chain: [0; MAX_WITHIN],
+            active_chain_len: 0,
             layer: 0,
             spans: [LayerSpan::default(); MAX_LAYER_SPANS],
             span_len: 1,
@@ -585,7 +603,9 @@ impl<'a> Ui<'a> {
     pub fn begin_frame(&mut self, input: Input, viewport: [f32; 2]) {
         // The box table still holds the previous frame, which is the only
         // geometry that exists at this point. See the module note on the lag.
-        self.hot = self.hit(input.pointer);
+        let hot = self.hit(input.pointer);
+        self.hot = hot.and_then(|i| self.boxes.key(i));
+        self.record_chain(hot);
 
         let down = input.pointer_down;
         self.pressed = None;
@@ -597,6 +617,8 @@ impl<'a> Ui<'a> {
         if down && !self.was_down {
             self.active = self.hot;
             self.pressed = self.hot;
+            self.active_chain = self.hot_chain;
+            self.active_chain_len = self.hot_chain_len;
             // The press point is the anchor, so `total` is movement since the
             // press rather than since the widget happened to become active.
             self.drag_origin = input.pointer;
@@ -624,6 +646,7 @@ impl<'a> Ui<'a> {
                 self.clicked = self.active;
             }
             self.active = None;
+            self.active_chain_len = 0;
         }
         self.was_down = down;
         self.last_pointer = input.pointer;
@@ -645,13 +668,28 @@ impl<'a> Ui<'a> {
         self.span_len = 1;
     }
 
+    /// The keys of box `hot` and its ancestors, nearest first. A walk up the
+    /// parent column, once a frame.
+    fn record_chain(&mut self, hot: Option<u32>) {
+        let mut at = hot;
+        let mut n = 0;
+        while let Some(i) = at
+            && n < MAX_WITHIN
+        {
+            self.hot_chain[n] = self.boxes.key(i).unwrap_or(0);
+            n += 1;
+            at = self.boxes.parent(i);
+        }
+        self.hot_chain_len = n as u8;
+    }
+
     /// Topmost box under `p` on the highest layer that has one. One table
     /// scan when the frame used a single layer.
-    fn hit(&self, p: [f32; 2]) -> Option<u64> {
+    fn hit(&self, p: [f32; 2]) -> Option<u32> {
         let spans = &self.spans[..self.span_len as usize];
         let top = spans.iter().map(|s| s.layer).max().unwrap_or(0);
         if spans.iter().all(|s| s.layer == top) {
-            return self.boxes.hit(p);
+            return self.boxes.hit_in(p, 0, self.boxes.len() as u32);
         }
         let len = self.boxes.len() as u32;
         let end_of = |at: usize| spans.get(at + 1).map_or(len, |s| s.first);
@@ -909,6 +947,21 @@ impl<'a> Ui<'a> {
         self.active == Some(key)
     }
 
+    /// Whether the pointer is over `key` or any box emitted inside it,
+    /// floating and absolute ones included, asked before the widget is
+    /// emitted. A row stays lit while the pointer is on one of its buttons,
+    /// and a non-passive layout box inside it does not swallow the hover.
+    /// Resolved at `begin_frame` from the previous frame's tree, like
+    /// [`Ui::peek_hovered`], which stays exact.
+    pub fn peek_hovered_within(&self, key: u64) -> bool {
+        self.hot_chain[..self.hot_chain_len as usize].contains(&key)
+    }
+
+    /// Whether the held press started on `key` or inside it.
+    pub fn peek_active_within(&self, key: u64) -> bool {
+        self.active_chain[..self.active_chain_len as usize].contains(&key)
+    }
+
     fn interact(&self, key: u64) -> Response {
         let active = self.active == Some(key);
         Response {
@@ -919,6 +972,7 @@ impl<'a> Ui<'a> {
             // Only the dragged widget sees movement. Handing it to everyone
             // would make every hovered widget think it was being dragged.
             drag: if active { self.drag } else { Drag::default() },
+            hovered_within: self.peek_hovered_within(key),
         }
     }
 
