@@ -72,6 +72,8 @@ pub fn root(ui: &mut Ui<'_>, text: &mut Text, demo: &mut Demo) -> Out {
     text.label(ui, key("heading"), demo.page.name(), Style::sans(5, TEXT))?;
     if demo.page == Page::List {
         list(ui, text, demo)?;
+    } else if demo.page == Page::Grid {
+        grid(ui, text)?;
     } else {
         scrolled(ui, text, demo)?;
     }
@@ -91,7 +93,7 @@ fn scrolled(ui: &mut Ui<'_>, text: &mut Text, demo: &mut Demo) -> Out {
         Page::Shapes => shapes(ui, text)?,
         Page::Type => type_page(ui, text)?,
         Page::Input => input_page(ui, text, demo)?,
-        Page::Motion | Page::List => motion(ui, text, demo)?,
+        Page::Motion | Page::List | Page::Grid => motion(ui, text, demo)?,
         Page::Layers => layers(ui, text, demo)?,
     }
     ui.close()?;
@@ -596,6 +598,59 @@ fn list(ui: &mut Ui<'_>, text: &mut Text, demo: &mut Demo) -> Out {
         ui.close()?;
     }
     list.end(ui)?;
+    area.end(ui)?;
+    Ok(())
+}
+
+const CARDS: u32 = 600;
+const CARD_SPEC: stein_widgets::GridSpec = stein_widgets::GridSpec::new(150.0, 10, 16.0, 40.0);
+
+/// A virtualized grid of album cards. Resize the window and the cells ease
+/// to their new columns.
+fn grid(ui: &mut Ui<'_>, text: &mut Text) -> Out {
+    use stein_widgets::{ScrollArea, VirtualGrid};
+    let area = ScrollArea::begin(
+        ui,
+        key("grid"),
+        Axis::Y,
+        [SizeSpec::grow(), SizeSpec::grow()],
+        scroll_style(),
+    )?;
+    let grid = VirtualGrid::begin(
+        ui,
+        key("grid.cells"),
+        &CARD_SPEC,
+        area.offset(),
+        area.view_len(),
+        CARDS,
+        1,
+    )?;
+    if let Some(offset) = grid.reanchor()
+        && let Some(state) = ui.state(key("grid"))
+    {
+        state.scroll[1] = offset;
+    }
+    let window = grid.window();
+    for row in window.first_row..window.end_row {
+        grid.open_row(ui, row)?;
+        for item in grid.row_items(row) {
+            let cell = grid.cell(ui, item)?;
+            let k = grid.cell_key(u64::from(item));
+            ui.open(k, cell.place(BoxSpec::container(Axis::Y).gap(8.0)), 0)?;
+            let side = cell.size[0];
+            ui.leaf(
+                child(k, 1),
+                sized(side, side).passive(),
+                ARTS[item as usize % ARTS.len()],
+            )?;
+            ui.shape(Shape::round(10));
+            let title = TITLES[item as usize % TITLES.len()];
+            text.label(ui, child(k, 2), title, Style::sans(1, SOFT))?;
+            ui.close()?;
+        }
+        grid.close_row(ui)?;
+    }
+    grid.end(ui)?;
     area.end(ui)?;
     Ok(())
 }

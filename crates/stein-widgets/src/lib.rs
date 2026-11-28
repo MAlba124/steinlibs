@@ -29,7 +29,7 @@ pub use split::{Splitter, SplitterStyle};
 pub use table::{Column, ColumnWidth, MAX_COLUMNS, Sort, Table, TableStyle};
 pub use tabs::{TabResponse, Tabs, TabsResult, TabsStyle};
 pub use textview::{Caret, LineRange, SelectionRects, TextMetrics, TextView, TextViewStyle};
-pub use vgrid::{GridLayout, GridSpec, GridWindow, VirtualGrid};
+pub use vgrid::{Cell, GridLayout, GridSpec, GridWindow, VirtualGrid};
 pub use vlist::{VirtualList, VirtualRange};
 
 use stein_ui::UiError;

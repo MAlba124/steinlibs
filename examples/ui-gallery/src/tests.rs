@@ -238,3 +238,19 @@ fn the_dialog_closes_and_the_page_under_it_answers_again() {
     click(&mut g, [326.0, 194.0]);
     assert!(g.demo.dialog, "reopened");
 }
+
+#[test]
+fn the_grid_eases_its_cells_on_a_resize_then_sleeps() {
+    let Some(mut g) = gallery() else { return };
+    g.demo.page = Page::Grid;
+    frames(&mut g, 30, [-1.0, -1.0]);
+    assert!(!g.needs_frame(), "a settled grid sleeps");
+    let narrow = [900.0, VIEW[1]];
+    let mut moving = 0;
+    for _ in 0..60 {
+        g.frame(idle([-1.0, -1.0]), narrow).expect("frame");
+        moving += usize::from(g.needs_frame());
+    }
+    assert!(moving > 3, "the reflow took {moving} frames");
+    assert!(!g.needs_frame(), "and settled");
+}

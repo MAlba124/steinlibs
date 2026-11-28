@@ -100,11 +100,12 @@ pub enum Page {
     Input,
     Motion,
     List,
+    Grid,
     Layers,
 }
 
 impl Page {
-    pub const ALL: [Page; 6] = [Page::Shapes, Page::Type, Page::Input, Page::Motion, Page::List, Page::Layers];
+    pub const ALL: [Page; 7] = [Page::Shapes, Page::Type, Page::Input, Page::Motion, Page::List, Page::Grid, Page::Layers];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -113,6 +114,7 @@ impl Page {
             Page::Input => "Input",
             Page::Motion => "Motion",
             Page::List => "List",
+            Page::Grid => "Grid",
             Page::Layers => "Layers",
         }
     }
