@@ -8,6 +8,7 @@
 //! and writes. Which page shows is a small state machine in [`Page`].
 
 use std::fmt;
+use std::time::{Duration, Instant};
 
 use stein_arena::Bump;
 use stein_layout::{Axis, Insets, LayoutStorage, Options, Rect, SizeSpec};
@@ -146,6 +147,9 @@ pub struct Demo {
     pub caret: Option<pages::CaretPaint>,
     /// The Layers page's dialog is open.
     pub dialog: bool,
+    /// Whole seconds since the gallery started, shown on the Input page and
+    /// kept current by a scene deadline rather than by frames.
+    pub uptime: u64,
 }
 
 impl Default for Demo {
@@ -169,6 +173,7 @@ impl Default for Demo {
             key_count: 0,
             caret: None,
             dialog: true,
+            uptime: 0,
         }
     }
 }
@@ -179,6 +184,7 @@ pub struct Gallery {
     pub demo: Demo,
     needs_present: bool,
     damage: Damage,
+    started: Instant,
 }
 
 impl Gallery {
@@ -189,12 +195,14 @@ impl Gallery {
             demo: Demo::default(),
             needs_present: true,
             damage: Damage::new(),
+            started: Instant::now(),
         })
     }
 
     /// One frame: emit, solve, paint text and the caret, diff.
     pub fn frame(&mut self, input: Input, viewport: [f32; 2]) -> Result<(), GalleryError> {
         self.demo.note_keys(&input);
+        self.demo.uptime = self.started.elapsed().as_secs();
         if self.demo.playing {
             self.demo.clock += input.dt;
         }
@@ -271,6 +279,12 @@ impl Scene for Gallery {
 
     fn atlas(&self) -> (&[u8], [u32; 2]) {
         self.text.atlas()
+    }
+
+    /// The next whole second while the Input page shows the uptime, so it
+    /// ticks without the window building frames in between.
+    fn wake_at(&self) -> Option<Instant> {
+        (self.demo.page == Page::Input).then(|| self.started + Duration::from_secs(self.demo.uptime + 1))
     }
 
     fn title(&self) -> &str {

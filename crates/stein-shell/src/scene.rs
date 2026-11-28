@@ -1,6 +1,7 @@
 //! What the shell needs from whatever it is showing.
 
 use std::os::fd::BorrowedFd;
+use std::time::Instant;
 
 /// What the pointer looks like.
 ///
@@ -128,15 +129,6 @@ pub trait Scene: 'static {
         true
     }
 
-    /// A second descriptor the loop should wake on.
-    ///
-    /// Without this the loop waits on the display socket alone, which is only
-    /// correct for a scene whose every change comes from the compositor. A
-    /// terminal's output arrives on a pty instead, and would sit unread until
-    /// the user happened to move the mouse.
-    ///
-    /// The loop only watches it while the window is otherwise idle, so a scene
-    /// that does not drain the descriptor in `build` stalls rather than spins.
     /// What the pointer should look like over this scene.
     ///
     /// Asked every frame. A client that never sets a cursor gets whatever the
@@ -157,7 +149,29 @@ pub trait Scene: 'static {
         false
     }
 
+    /// A second descriptor the loop should wake on.
+    ///
+    /// Without this the loop waits on the display socket alone, which is only
+    /// correct for a scene whose every change comes from the compositor. A
+    /// terminal's output arrives on a pty instead, and would sit unread until
+    /// the user happened to move the mouse.
+    ///
+    /// The loop only watches it while the window is otherwise idle, so a scene
+    /// that does not drain the descriptor in `build` stalls rather than spins.
+    ///
+    /// A client core's waker belongs here, an eventfd it signals when state
+    /// changed: the loop sleeps until the compositor, the descriptor or
+    /// [`Scene::wake_at`] has something, and building is left to those.
     fn wakeup(&self) -> Option<BorrowedFd<'_>> {
+        None
+    }
+
+    /// When the scene wants a frame without any event asking, a clock that
+    /// ticks once a second or a progress bar that moves. The loop wakes every
+    /// surface then, as for [`Scene::drain`], so a scene that changes slowly
+    /// owes no frames between. Asked every turn. A deadline fires once, so
+    /// the build it wakes should hand back the next one, or `None`.
+    fn wake_at(&self) -> Option<Instant> {
         None
     }
 

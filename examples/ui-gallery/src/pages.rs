@@ -322,6 +322,8 @@ fn input_page(ui: &mut Ui<'_>, text: &mut Text, demo: &mut Demo) -> Out {
         .join(" ");
     let keys = if keys.is_empty() { "press keys".to_string() } else { keys };
     text.label(ui, child(k, 3), &keys, Style::mono(1, MUTED))?;
+    let uptime = format!("up {} s, ticked by a scene deadline", demo.uptime);
+    text.label(ui, child(k, 4), &uptime, Style::mono(1, MUTED))?;
     ui.close()?;
     Ok(())
 }

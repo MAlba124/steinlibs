@@ -3,7 +3,7 @@
 
 use std::fmt;
 use std::os::fd::BorrowedFd;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec};
 use stein_ui::Mods;
@@ -204,6 +204,9 @@ pub(crate) struct Shell {
     /// Dropped for good the first time it fails, software takes over.
     pub(crate) gpu: Option<GpuPaint>,
     pub(crate) frame_count: u32,
+    /// The scene deadline that last woke the surfaces, so a deadline the
+    /// scene leaves in place wakes them once rather than every turn.
+    pub(crate) woke_at: Option<Instant>,
 }
 
 impl Shell {
@@ -255,6 +258,7 @@ impl Shell {
             blend: Blend::detect(),
             gpu: None,
             frame_count: 0,
+            woke_at: None,
         }
     }
 }
@@ -438,10 +442,16 @@ fn pump(queue: &mut EventQueue<Shell>, shell: &mut Shell) -> Result<(), ShellErr
     // `drain` rather than only in `build`, so a frame being in flight does not
     // stop bytes being read, and consuming it is what keeps this from spinning.
     let extra = shell.scene.wakeup();
-    let deadline = match (input::repeat_timeout(shell), surface::settle_timeout(shell)) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    };
+    let at = pending(shell.scene.wake_at(), shell.woke_at);
+    let now = Instant::now();
+    let deadline = [
+        input::repeat_timeout(shell),
+        surface::settle_timeout(shell),
+        at.map(|t| t.saturating_duration_since(now)),
+    ]
+    .into_iter()
+    .flatten()
+    .min();
     let (display, scene) = wait(guard.connection_fd(), extra, deadline)?;
     if display {
         // WouldBlock here is normal: poll said readable, another thread got
@@ -459,6 +469,13 @@ fn pump(queue: &mut EventQueue<Shell>, shell: &mut Shell) -> Result<(), ShellErr
         wake(shell);
     }
     surface::settle(shell);
+    if let Some(t) = at
+        && Instant::now() >= t
+    {
+        trace!("woken by the scene's deadline");
+        shell.woke_at = Some(t);
+        wake(shell);
+    }
     if scene {
         if shell.scene.drain() {
             trace!("woken by the scene");
@@ -470,6 +487,12 @@ fn pump(queue: &mut EventQueue<Shell>, shell: &mut Shell) -> Result<(), ShellErr
         .dispatch_pending(shell)
         .map_err(ShellError::Dispatch)?;
     Ok(())
+}
+
+/// The scene's deadline unless it already fired. A scene that keeps
+/// handing back the deadline it was woken for is not woken again.
+fn pending(want: Option<Instant>, fired: Option<Instant>) -> Option<Instant> {
+    want.filter(|t| Some(*t) != fired)
 }
 
 /// Something changed, so every surface owes a frame.
@@ -699,3 +722,18 @@ impl Dispatch<ZxdgDecorationManagerV1, ()> for Shell {
 
 delegate_noop!(Shell: ignore wl_compositor::WlCompositor);
 delegate_noop!(Shell: ignore wl_shm_pool::WlShmPool);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_deadline_fires_once_and_a_new_one_fires_again() {
+        let t = Instant::now();
+        let later = t + Duration::from_secs(1);
+        assert_eq!(pending(None, None), None);
+        assert_eq!(pending(Some(t), None), Some(t), "never fired");
+        assert_eq!(pending(Some(t), Some(t)), None, "fired, left in place");
+        assert_eq!(pending(Some(later), Some(t)), Some(later), "moved on");
+    }
+}

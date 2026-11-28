@@ -254,3 +254,16 @@ fn the_grid_eases_its_cells_on_a_resize_then_sleeps() {
     assert!(moving > 3, "the reflow took {moving} frames");
     assert!(!g.needs_frame(), "and settled");
 }
+
+#[test]
+fn the_input_page_asks_to_be_woken_at_the_next_second_and_sleeps_until() {
+    let Some(mut g) = gallery() else { return };
+    g.demo.page = Page::Input;
+    frames(&mut g, 10, [-1.0, -1.0]);
+    let at = g.wake_at().expect("the uptime wants a deadline");
+    let left = at.saturating_duration_since(std::time::Instant::now());
+    assert!(left <= std::time::Duration::from_secs(1), "{left:?}");
+    g.demo.page = Page::Type;
+    frames(&mut g, 1, [-1.0, -1.0]);
+    assert!(g.wake_at().is_none(), "a static page wants no deadline");
+}

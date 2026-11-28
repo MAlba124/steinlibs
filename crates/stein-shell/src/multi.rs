@@ -11,6 +11,7 @@
 
 use std::os::fd::BorrowedFd;
 use std::path::PathBuf;
+use std::time::Instant;
 
 use stein_ui::Input;
 use stein_ui::draw::{Damage, Quad};
@@ -156,6 +157,11 @@ pub trait MultiScene: 'static {
 
     fn drain(&mut self) -> bool {
         false
+    }
+
+    /// As [`Scene::wake_at`]: when every surface owes a frame unasked.
+    fn wake_at(&self) -> Option<Instant> {
+        None
     }
 
     fn take_copy(&mut self) -> Option<String> {
@@ -328,6 +334,10 @@ impl MultiScene for Single {
 
     fn drain(&mut self) -> bool {
         self.scene.drain()
+    }
+
+    fn wake_at(&self) -> Option<Instant> {
+        self.scene.wake_at()
     }
 
     fn take_copy(&mut self) -> Option<String> {
