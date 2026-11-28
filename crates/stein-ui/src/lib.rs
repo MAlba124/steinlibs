@@ -418,6 +418,8 @@ pub enum UiError {
     MismatchedQuadBuffers,
     /// More layer changes in one frame than [`MAX_LAYER_SPANS`].
     TooManyLayerChanges,
+    /// More wheel offers in one frame than [`MAX_WHEEL_OFFERS`].
+    TooManyWheelOffers,
 }
 
 impl From<LayoutError> for UiError {
@@ -511,6 +513,14 @@ pub struct Ui<'a> {
     /// The hot chain as it was at the press, while the press is held.
     active_chain: [u64; MAX_WITHIN],
     active_chain_len: u8,
+    /// Wheel offers made this frame, read by the next `begin_frame`. Key,
+    /// layer and room bits, see [`Ui::offer_wheel`].
+    offer_key: [u64; MAX_WHEEL_OFFERS],
+    offer_layer: [u8; MAX_WHEEL_OFFERS],
+    offer_room: [u8; MAX_WHEEL_OFFERS],
+    offer_len: u32,
+    /// Which key takes this frame's wheel, per axis.
+    wheel_to: [Option<u64>; 2],
     /// Layer new boxes go on.
     layer: u8,
     /// Where the layer changed, by box index, ascending. The first always
@@ -541,6 +551,37 @@ pub const MAX_WITHIN: usize = 32;
 
 /// Layer changes per frame. An overlay costs two, one in and one back out.
 pub const MAX_LAYER_SPANS: usize = 64;
+
+/// Wheel consumers per frame, scroll areas and the like.
+pub const MAX_WHEEL_OFFERS: usize = 64;
+
+/// Which ways a wheel consumer can still move, per axis. A positive wheel
+/// asks for `start`, a negative one for `end`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WheelRoom {
+    pub start: [bool; 2],
+    pub end: [bool; 2],
+}
+
+impl WheelRoom {
+    /// Room along one axis only, from an offset in `0..=max`.
+    pub fn along(axis: usize, offset: f32, max: f32) -> WheelRoom {
+        let mut room = WheelRoom::default();
+        if axis < 2 {
+            room.start[axis] = offset > 0.0;
+            room.end[axis] = offset < max;
+        }
+        room
+    }
+
+    /// Bit `axis * 2` is start, the next one end.
+    fn bits(self) -> u8 {
+        u8::from(self.start[0])
+            | u8::from(self.end[0]) << 1
+            | u8::from(self.start[1]) << 2
+            | u8::from(self.end[1]) << 3
+    }
+}
 
 /// Boxes from `first` on, up to the next span, sit on `layer`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -588,6 +629,11 @@ impl<'a> Ui<'a> {
             hot_chain_len: 0,
             active_chain: [0; MAX_WITHIN],
             active_chain_len: 0,
+            offer_key: [0; MAX_WHEEL_OFFERS],
+            offer_layer: [0; MAX_WHEEL_OFFERS],
+            offer_room: [0; MAX_WHEEL_OFFERS],
+            offer_len: 0,
+            wheel_to: [None; 2],
             layer: 0,
             spans: [LayerSpan::default(); MAX_LAYER_SPANS],
             span_len: 1,
@@ -606,6 +652,7 @@ impl<'a> Ui<'a> {
         let hot = self.hit(input.pointer);
         self.hot = hot.and_then(|i| self.boxes.key(i));
         self.record_chain(hot);
+        self.route_wheel(input.wheel, hot.map(|i| self.layer_of(i)));
 
         let down = input.pointer_down;
         self.pressed = None;
@@ -681,6 +728,36 @@ impl<'a> Ui<'a> {
             at = self.boxes.parent(i);
         }
         self.hot_chain_len = n as u8;
+    }
+
+    /// Give each axis of the wheel to the nearest offer up the hot chain that
+    /// sits on the hot box's layer and has room that way. An offer on a lower
+    /// layer is covered, even when the overlay was emitted inside it. Nothing
+    /// to do without a wheel, so an idle frame pays only the reset.
+    fn route_wheel(&mut self, wheel: [f32; 2], hot_layer: Option<u8>) {
+        self.wheel_to = [None; 2];
+        let offers = self.offer_len as usize;
+        self.offer_len = 0;
+        let Some(layer) = hot_layer else {
+            return;
+        };
+        for (axis, amount) in wheel.into_iter().enumerate() {
+            if amount == 0.0 {
+                continue;
+            }
+            let bit = 1u8 << (axis * 2 + usize::from(amount < 0.0));
+            let takes = |key: &u64| {
+                (0..offers).any(|at| {
+                    self.offer_key[at] == *key
+                        && self.offer_layer[at] == layer
+                        && self.offer_room[at] & bit != 0
+                })
+            };
+            self.wheel_to[axis] = self.hot_chain[..self.hot_chain_len as usize]
+                .iter()
+                .copied()
+                .find(takes);
+        }
     }
 
     /// Topmost box under `p` on the highest layer that has one. One table
@@ -960,6 +1037,41 @@ impl<'a> Ui<'a> {
     /// Whether the held press started on `key` or inside it.
     pub fn peek_active_within(&self, key: u64) -> bool {
         self.active_chain[..self.active_chain_len as usize].contains(&key)
+    }
+
+    /// Ask for next frame's wheel on `key`, a box emitted this frame on the
+    /// current layer, with the room it has left. Call once a frame from the
+    /// widget, after it has moved.
+    ///
+    /// The next frame gives each wheel axis to the nearest offer at or above
+    /// the box under the pointer, among the offers on that box's layer with
+    /// room that way. So an overlay on a higher layer takes the wheel from
+    /// what it covers, the innermost of nested areas takes it first, and the
+    /// outer one takes it once the inner is at its end. Read it back with
+    /// [`Ui::peek_wheel`].
+    pub fn offer_wheel(&mut self, key: u64, room: WheelRoom) -> Result<(), UiError> {
+        let at = self.offer_len as usize;
+        if at >= MAX_WHEEL_OFFERS {
+            return Err(UiError::TooManyWheelOffers);
+        }
+        self.offer_key[at] = key;
+        self.offer_layer[at] = self.layer;
+        self.offer_room[at] = room.bits();
+        self.offer_len += 1;
+        Ok(())
+    }
+
+    /// The wheel this frame routed to `key`, per axis, zero where another
+    /// key took it or none was turned. See [`Ui::offer_wheel`].
+    pub fn peek_wheel(&self, key: u64) -> [f32; 2] {
+        let wheel = self.input.wheel;
+        [0, 1].map(|axis| {
+            if self.wheel_to[axis] == Some(key) {
+                wheel[axis]
+            } else {
+                0.0
+            }
+        })
     }
 
     fn interact(&self, key: u64) -> Response {

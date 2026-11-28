@@ -1324,3 +1324,153 @@ fn active_within_holds_from_the_press_to_the_release() {
     rows_frame(&mut u, at(350.0, 250.0, false));
     assert!(!u.peek_active_within(10));
 }
+
+// Wheel routing.
+
+fn wheel_at(x: f32, y: f32, notches: [f32; 2]) -> Input {
+    Input {
+        wheel: [notches[0] * WHEEL_NOTCH, notches[1] * WHEEL_NOTCH],
+        ..at(x, y, false)
+    }
+}
+
+/// Room each frame of [`wheel_frame`] offers, outer then inner.
+#[derive(Clone, Copy)]
+struct Offers {
+    outer: WheelRoom,
+    inner: WheelRoom,
+    /// The overlay is emitted, inside the outer box, on layer 1.
+    overlay: bool,
+}
+
+const ALL_ROOM: WheelRoom = WheelRoom {
+    start: [true, true],
+    end: [true, true],
+};
+
+/// An outer area 10 over the window holding an inner area 20 at the top
+/// left, and an overlay 30 on layer 1 over the right half, emitted inside
+/// the outer area. Returns what 10 and 20 were routed.
+fn wheel_frame(u: &mut Ui<'_>, input: Input, offers: Offers) -> [[f32; 2]; 2] {
+    u.begin_frame(input, [400.0, 300.0]);
+    let wheel = [u.peek_wheel(10), u.peek_wheel(20)];
+    u.offer_wheel(10, offers.outer).expect("room");
+    u.open(10, panel(), 0).expect("fits");
+    u.offer_wheel(20, offers.inner).expect("room");
+    let inner = BoxSpec::container(Axis::Y)
+        .w(SizeSpec::px(100.0))
+        .h(SizeSpec::px(100.0));
+    u.open(20, inner, 0).expect("fits");
+    u.leaf(21, button().passive(), RED).expect("fits");
+    u.close().expect("balanced");
+    if offers.overlay {
+        let base = u.set_layer(1).expect("room");
+        let cover = BoxSpec::leaf()
+            .w(SizeSpec::px(200.0))
+            .h(SizeSpec::px(300.0))
+            .absolute([200.0, 0.0]);
+        u.leaf(30, cover, BLUE).expect("fits");
+        u.set_layer(base).expect("room");
+    }
+    u.close().expect("balanced");
+    u.end_frame().expect("closed");
+    u.finish();
+    wheel
+}
+
+#[test]
+fn the_wheel_goes_to_the_innermost_offer_with_room_that_way() {
+    ui!(u);
+    let free = Offers {
+        outer: ALL_ROOM,
+        inner: ALL_ROOM,
+        overlay: false,
+    };
+    let down = wheel_at(50.0, 20.0, [0.0, -1.0]);
+    wheel_frame(&mut u, down, free);
+    let [outer, inner] = wheel_frame(&mut u, down, free);
+    assert_eq!(inner, [0.0, -WHEEL_NOTCH], "over a passive label in it");
+    assert_eq!(outer, [0.0, 0.0], "the outer area waits");
+    // The inner one at its end passes the wheel out.
+    let ended = Offers {
+        inner: WheelRoom {
+            start: [true, true],
+            end: [true, false],
+        },
+        ..free
+    };
+    wheel_frame(&mut u, down, ended);
+    let [outer, inner] = wheel_frame(&mut u, down, ended);
+    assert_eq!((outer, inner), ([0.0, -WHEEL_NOTCH], [0.0, 0.0]));
+    // Back up it has room again.
+    let [outer, inner] = wheel_frame(&mut u, wheel_at(50.0, 20.0, [0.0, 1.0]), ended);
+    assert_eq!((outer, inner), ([0.0, 0.0], [0.0, WHEEL_NOTCH]));
+    // Each axis is routed alone.
+    let both = wheel_at(50.0, 20.0, [1.0, -1.0]);
+    let [outer, inner] = wheel_frame(&mut u, both, ended);
+    assert_eq!((outer, inner), ([0.0, -WHEEL_NOTCH], [WHEEL_NOTCH, 0.0]));
+    // Outside the inner area only the outer one is under the pointer.
+    let [outer, inner] = wheel_frame(&mut u, wheel_at(150.0, 200.0, [0.0, -1.0]), free);
+    assert_eq!((outer, inner), ([0.0, -WHEEL_NOTCH], [0.0, 0.0]));
+    // No room anywhere drops it.
+    let stuck = Offers {
+        outer: WheelRoom::default(),
+        inner: WheelRoom::default(),
+        overlay: false,
+    };
+    wheel_frame(&mut u, down, stuck);
+    let [outer, inner] = wheel_frame(&mut u, down, stuck);
+    assert_eq!((outer, inner), ([0.0; 2], [0.0; 2]));
+}
+
+#[test]
+fn an_overlay_on_a_higher_layer_takes_the_wheel_from_what_it_covers() {
+    ui!(u);
+    let covered = Offers {
+        outer: ALL_ROOM,
+        inner: ALL_ROOM,
+        overlay: true,
+    };
+    let over = wheel_at(300.0, 150.0, [0.0, -1.0]);
+    wheel_frame(&mut u, over, covered);
+    let [outer, _] = wheel_frame(&mut u, over, covered);
+    assert!(
+        u.peek_hovered_within(10),
+        "the overlay sits inside the outer box, so the test is not vacuous"
+    );
+    assert_eq!(outer, [0.0, 0.0], "covered by layer 1");
+    // Beside the overlay the outer area still takes it.
+    let beside = wheel_at(150.0, 200.0, [0.0, -1.0]);
+    let [outer, _] = wheel_frame(&mut u, beside, covered);
+    assert_eq!(outer, [0.0, -WHEEL_NOTCH]);
+    // Without a wheel nothing is routed.
+    let [outer, inner] = wheel_frame(&mut u, at(150.0, 200.0, false), covered);
+    assert_eq!((outer, inner), ([0.0; 2], [0.0; 2]));
+}
+
+#[test]
+fn an_offer_is_for_the_next_frame_only() {
+    ui!(u);
+    let free = Offers {
+        outer: ALL_ROOM,
+        inner: ALL_ROOM,
+        overlay: false,
+    };
+    let down = wheel_at(150.0, 200.0, [0.0, -1.0]);
+    wheel_frame(&mut u, down, free);
+    // A frame that offers nothing leaves nothing for the one after it.
+    u.begin_frame(down, [400.0, 300.0]);
+    u.open(10, panel(), 0).expect("fits");
+    u.close().expect("balanced");
+    u.end_frame().expect("closed");
+    u.finish();
+    u.begin_frame(down, [400.0, 300.0]);
+    assert_eq!(u.peek_wheel(10), [0.0; 2]);
+    for _ in 0..MAX_WHEEL_OFFERS {
+        u.offer_wheel(10, ALL_ROOM).expect("room");
+    }
+    assert_eq!(
+        u.offer_wheel(10, ALL_ROOM),
+        Err(UiError::TooManyWheelOffers)
+    );
+}
