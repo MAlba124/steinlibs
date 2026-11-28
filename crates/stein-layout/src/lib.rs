@@ -77,7 +77,7 @@ pub enum Axis {
 
 impl Axis {
     #[inline]
-    fn index(self) -> usize {
+    const fn index(self) -> usize {
         match self {
             Axis::X => X,
             Axis::Y => Y,
@@ -257,6 +257,11 @@ pub struct Options {
     /// Invisible to [`BoxTable::hit`], so the pointer reaches the box under
     /// it. For labels and decoration inside something clickable.
     pub passive: bool,
+    /// Per axis, children overflow this box rather than being shrunk to fit
+    /// it, however soft they are. What a scroll viewport is along the axis it
+    /// scrolls: a soft `ChildrenSum` column inside one would otherwise be
+    /// squeezed to the viewport and nothing would scroll.
+    pub overflow: [bool; 2],
 }
 
 /// Space a container holds back from its children.
@@ -305,6 +310,7 @@ const DEFAULT_OPTS: Options = Options {
     scroll: [0.0, 0.0],
     placement: Placement::Flow,
     passive: false,
+    overflow: [false, false],
 };
 
 impl BoxSpec {
@@ -348,7 +354,13 @@ impl BoxSpec {
         self.opts.clip = true;
         self
     }
-    /// Shift children. Combine with `clip` for a scroll region; read
+    /// Let children overflow along `axis` instead of shrinking them to fit.
+    /// Set on a scroll viewport along the axis it scrolls.
+    pub const fn overflow(mut self, axis: Axis) -> Self {
+        self.opts.overflow[axis.index()] = true;
+        self
+    }
+    /// Shift children. Combine with `clip` and `overflow` for a scroll region; read
     /// [`BoxTable::content`] to know how far scrolling can go.
     pub const fn scroll(mut self, offset: [f32; 2]) -> Self {
         self.opts.scroll = offset;
@@ -860,7 +872,9 @@ impl<'a> BoxTable<'a> {
                 c = self.subtree_end(c);
             }
 
-            if along {
+            if self.s.opts[iu].overflow[a] {
+                // Content past the box is the point, a scroll viewport.
+            } else if along {
                 self.solve_violations(i, end, a, available);
             } else {
                 self.clamp_cross_axis(i, end, a, available);

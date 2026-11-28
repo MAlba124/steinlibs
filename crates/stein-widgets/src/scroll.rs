@@ -113,6 +113,11 @@ impl ScrollArea {
     /// The content extent comes from the solve. Spacer boxes, the ones a
     /// virtualized list emits for its offscreen rows, count toward it, so no
     /// caller has to declare a content size.
+    ///
+    /// The viewport lets its children overflow along `axis`, so content sized
+    /// to its children scrolls even when soft, the `ChildrenSum` default. A
+    /// `Grow` child still takes only the viewport's extent, it has no content
+    /// size to overflow with.
     pub fn begin(
         ui: &mut Ui,
         key: u64,
@@ -263,6 +268,7 @@ impl ScrollArea {
                 .w(SizeSpec::grow())
                 .h(SizeSpec::grow())
                 .clip()
+                .overflow(axis_of(self.a))
                 .scroll(off),
             0,
         )?;

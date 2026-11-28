@@ -387,6 +387,40 @@ fn plain_children_scroll_against_solved_content() {
     assert_eq!(offset, 200.0, "wheel must pin at the solved overflow");
 }
 
+/// A column sized to its children, soft by default, inside the viewport.
+/// It used to be squeezed to the viewport height so nothing scrolled unless
+/// the caller made it strict.
+#[test]
+fn a_soft_column_of_content_scrolls_without_being_made_strict() {
+    ui!(u);
+    let frame = |u: &mut Ui, input: Input| {
+        u.begin_frame(input, [400.0, 300.0]);
+        let size = [SizeSpec::px(400.0), SizeSpec::px(300.0)];
+        let sa = ScrollArea::begin(u, SKEY, Axis::Y, size, instant()).expect("begin");
+        let column = BoxSpec::container(Axis::Y)
+            .w(SizeSpec::grow())
+            .h(SizeSpec::children_sum());
+        u.open(LKEY, column, 0).expect("column");
+        for i in 0..10u64 {
+            let row = BoxSpec::leaf().w(SizeSpec::grow()).h(SizeSpec::px(50.0));
+            u.leaf(indexed(LKEY, hash_str("item"), i), row, 0xff26_2636)
+                .expect("item");
+        }
+        u.close().expect("column");
+        let sa = sa.end(u).expect("end");
+        u.end_frame().expect("closed");
+        u.finish();
+        (sa.offset(), sa.max_scroll())
+    };
+    for _ in 0..3 {
+        frame(&mut u, at(200.0, 150.0, false));
+    }
+    let (_, max) = frame(&mut u, at(200.0, 150.0, false));
+    assert_eq!(max, 200.0, "500 of content in a 300 viewport");
+    let (offset, _) = frame(&mut u, wheeled(200.0, 150.0, -50.0));
+    assert_eq!(offset, 200.0);
+}
+
 // An 800x600 splitter with a filled leaf in each pane.
 
 const PKEY: u64 = 0x77;

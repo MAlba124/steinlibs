@@ -1495,3 +1495,37 @@ fn a_fraction_of_a_padded_sum_parent_also_uses_the_content_box() {
         t.rect(2).expect("live").width()
     );
 }
+
+/// A soft column of 10 rows of 50 inside a 300 high box. Squeezed to fit by
+/// default, left at its content height when the box lets it overflow, and
+/// only on that axis.
+#[test]
+fn an_overflowing_box_leaves_soft_children_their_content_size() {
+    for overflow in [false, true] {
+        table!(t, 16);
+        let mut viewport = BoxSpec::container(Axis::Y)
+            .w(SizeSpec::px(200.0))
+            .h(SizeSpec::px(300.0))
+            .clip();
+        if overflow {
+            viewport = viewport.overflow(Axis::Y);
+        }
+        t.open(0, viewport).expect("fits");
+        let column = BoxSpec::container(Axis::Y)
+            .w(SizeSpec::px(400.0).soft())
+            .h(SizeSpec::children_sum());
+        t.open(1, column).expect("fits");
+        for i in 0..10 {
+            let row = BoxSpec::leaf().w(SizeSpec::grow()).h(SizeSpec::px(50.0));
+            t.leaf(10 + i, row).expect("fits");
+        }
+        t.close().expect("balanced");
+        t.close().expect("balanced");
+        t.solve([800.0, 600.0]).expect("closed");
+        let column = t.rect(1).expect("live");
+        let want = if overflow { 500.0 } else { 300.0 };
+        assert_eq!(column.height(), want, "overflow {overflow}");
+        assert_eq!(column.width(), 200.0, "the other axis still shrinks");
+        assert_eq!(t.content(0).expect("live")[Y], want);
+    }
+}
