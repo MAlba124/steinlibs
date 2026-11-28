@@ -1213,3 +1213,18 @@ fn a_new_frame_starts_on_layer_zero() {
     u.end_frame().expect("closed");
     assert_eq!(u.layer_of(0), 0);
 }
+
+#[test]
+fn keep_animating_owes_a_frame_until_the_caller_stops_asking() {
+    ui!(u);
+    frame(&mut u, at(-1.0, -1.0, false));
+    frame(&mut u, at(-1.0, -1.0, false));
+    u.begin_frame(at(-1.0, -1.0, false), [400.0, 300.0]);
+    u.keep_animating();
+    u.end_frame().expect("closed");
+    let r = u.finish();
+    assert!(r.animating && r.needs_present);
+    u.begin_frame(at(-1.0, -1.0, false), [400.0, 300.0]);
+    u.end_frame().expect("closed");
+    assert!(!u.finish().animating, "only while asked");
+}

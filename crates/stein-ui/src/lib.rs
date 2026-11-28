@@ -992,6 +992,14 @@ impl<'a> Ui<'a> {
         v
     }
 
+    /// Owe another frame for an animation the caller eases itself, as
+    /// [`Ui::animate`] does for its own. The frame reports `animating`, so a
+    /// window that sleeps on idle keeps building until the caller stops
+    /// asking. Call it every frame the motion has not landed.
+    pub fn keep_animating(&mut self) {
+        self.animating = true;
+    }
+
     /// Solve layout, turn boxes into quads, and resolve custom regions.
     ///
     /// Deliberately does not conclude the frame. Anything the application
