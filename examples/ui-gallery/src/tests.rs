@@ -267,3 +267,49 @@ fn the_input_page_asks_to_be_woken_at_the_next_second_and_sleeps_until() {
     frames(&mut g, 1, [-1.0, -1.0]);
     assert!(g.wake_at().is_none(), "a static page wants no deadline");
 }
+
+/// Top of the first card emitted after the dialog, a page box on layer 0.
+fn page_card_y(g: &Gallery) -> f32 {
+    g.quads()
+        .iter()
+        .find(|q| q.layer == 0 && q.color == palette::CARD && !q.is_textured())
+        .expect("the page draws its cards")
+        .rect
+        .min[1]
+}
+
+/// Frames in a window short enough that the Layers page scrolls, the last
+/// one turning the wheel two notches down, then idle ones until the glide
+/// lands. Returns how far the page cards moved up.
+fn wheel_layers(g: &mut Gallery, at: [f32; 2]) -> f32 {
+    const SHORT: [f32; 2] = [1280.0, 300.0];
+    for _ in 0..3 {
+        g.frame(idle(at), SHORT).expect("frame");
+    }
+    let before = page_card_y(g);
+    let mut input = idle(at);
+    input.wheel = [0.0, -2.0 * stein_ui::WHEEL_NOTCH];
+    g.frame(input, SHORT).expect("frame");
+    for _ in 0..60 {
+        g.frame(idle(at), SHORT).expect("frame");
+    }
+    before - page_card_y(g)
+}
+
+#[test]
+fn a_wheel_over_the_dialog_leaves_the_page_under_it_alone() {
+    let Some(mut g) = gallery() else { return };
+    g.demo.page = Page::Layers;
+    // Inside the page area, under the scrim and the card.
+    let at = [700.0, 200.0];
+    assert_eq!(
+        wheel_layers(&mut g, at),
+        0.0,
+        "the page moved under the dialog"
+    );
+    g.demo.dialog = false;
+    assert!(
+        wheel_layers(&mut g, at) > 0.0,
+        "the page did not scroll once the dialog closed"
+    );
+}
