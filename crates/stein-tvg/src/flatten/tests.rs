@@ -2,9 +2,9 @@ use super::*;
 use crate::build::*;
 
 /// The single contour of a one segment path at 1 pixel per unit.
-fn flat(start: Point, nodes: &[Nd], width: f32) -> (Vec<Point>, Vec<f32>) {
-    let mut b = Build::new(64, 64);
-    b.stroke(BLACK, width, &[(start, nodes)]);
+fn flat(start: Point, nodes: &[PathNode], width: f32) -> (Vec<Point>, Vec<f32>) {
+    let mut b = Build::new(64, 64).unwrap();
+    b.stroke(BLACK, width, &[(start, nodes)]).unwrap();
     let doc = &b.doc;
     let mut lines = Lines::reserve(1 << 16).expect("reserve");
     lines.path(doc, &doc.segments, width, Xform::new([1.0, 1.0])).expect("flattens");

@@ -18,6 +18,9 @@
 //! and tinted where it is used, the way glyphs are. Anything else is drawn
 //! as straight alpha RGBA.
 //!
+//! [`build`] makes a `Doc` in code, for a converter writing TinyVG at build
+//! time.
+//!
 //! Where the spec text is loose, the reference SDK decides: arc centres and
 //! radius fallback, the ellipse transform, how a node's line width carries
 //! along a path. Two deliberate departures from that renderer: the lines of
@@ -27,6 +30,7 @@
 
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used, clippy::panic))]
 
+pub mod build;
 pub mod decode;
 pub mod doc;
 pub mod encode;
@@ -41,7 +45,5 @@ pub use encode::encode;
 pub use error::TvgError;
 pub use paint::Raster;
 
-#[cfg(test)]
-mod build;
 #[cfg(test)]
 mod tests;

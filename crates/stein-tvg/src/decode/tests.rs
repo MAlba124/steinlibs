@@ -117,19 +117,19 @@ fn bad_files_say_where() {
 
 /// A document with every command, style and node kind.
 fn everything() -> Build {
-    let mut b = Build::new(48, 40);
+    let mut b = Build::new(48, 40).unwrap();
     // Alpha 51 of 255, so the colour survives eight bits exactly.
-    let red = b.color([1.0, 0.0, 0.0, 51.0 / 255.0]);
+    let red = b.color([1.0, 0.0, 0.0, 51.0 / 255.0]).unwrap();
     let lin = Style::Linear(Gradient { from: [0.0, 0.0], to: [48.0, 0.0], colors: [0, 1] });
     let rad = Style::Radial(Gradient { from: [24.0, 20.0], to: [30.0, 20.0], colors: [1, 0] });
     let tri = [[1.0, 1.0], [10.0, 1.0], [5.5, 9.0]];
-    b.polygon(Kind::FillPolygon, red, BLACK, 0.0, &tri);
-    b.polygon(Kind::DrawLineLoop, BLACK, lin, 1.5, &tri);
-    b.polygon(Kind::DrawLineStrip, BLACK, rad, 0.25, &tri);
-    b.polygon(Kind::OutlineFillPolygon, lin, red, 2.0, &tri);
-    b.rects(Kind::FillRects, rad, BLACK, 0.0, &[[2.0, 3.0, 4.0, 5.0], [20.0, 1.0, 0.5, 0.5]]);
-    b.rects(Kind::OutlineFillRects, red, rad, 1.0, &[[30.0, 30.0, 8.0, 6.0]]);
-    b.lines(red, 3.0, &[[[0.0, 0.0], [47.0, 39.0]], [[47.0, 0.0], [0.0, 39.0]]]);
+    b.polygon(Kind::FillPolygon, red, BLACK, 0.0, &tri).unwrap();
+    b.polygon(Kind::DrawLineLoop, BLACK, lin, 1.5, &tri).unwrap();
+    b.polygon(Kind::DrawLineStrip, BLACK, rad, 0.25, &tri).unwrap();
+    b.polygon(Kind::OutlineFillPolygon, lin, red, 2.0, &tri).unwrap();
+    b.rects(Kind::FillRects, rad, BLACK, 0.0, &[[2.0, 3.0, 4.0, 5.0], [20.0, 1.0, 0.5, 0.5]]).unwrap();
+    b.rects(Kind::OutlineFillRects, red, rad, 1.0, &[[30.0, 30.0, 8.0, 6.0]]).unwrap();
+    b.lines(red, 3.0, &[[[0.0, 0.0], [47.0, 39.0]], [[47.0, 0.0], [0.0, 39.0]]]).unwrap();
     let nodes = [
         line(10.0, 2.0).w(2.0),
         hor(20.0),
@@ -140,9 +140,9 @@ fn everything() -> Build {
         ellipse([6.0, 3.0], 30.0, false, true, [2.0, 10.0]),
         close().w(1.0),
     ];
-    b.path(Kind::FillPath, lin, BLACK, 0.0, &[([2.0, 2.0], &nodes), ([30.0, 2.0], &nodes[..3])]);
-    b.path(Kind::DrawLinePath, BLACK, red, 1.25, &[([2.0, 2.0], &nodes)]);
-    b.path(Kind::OutlineFillPath, rad, lin, 0.75, &[([2.0, 2.0], &nodes[4..])]);
+    b.path(Kind::FillPath, lin, BLACK, 0.0, &[([2.0, 2.0], &nodes), ([30.0, 2.0], &nodes[..3])]).unwrap();
+    b.path(Kind::DrawLinePath, BLACK, red, 1.25, &[([2.0, 2.0], &nodes)]).unwrap();
+    b.path(Kind::OutlineFillPath, rad, lin, 0.75, &[([2.0, 2.0], &nodes[4..])]).unwrap();
     b
 }
 
@@ -179,11 +179,11 @@ fn every_command_round_trips_through_the_encoder_in_every_range() {
 #[test]
 fn colours_round_trip_in_each_encoding() {
     for encoding in [ColorEncoding::Rgba8888, ColorEncoding::Rgb565, ColorEncoding::RgbaF32] {
-        let mut b = Build::new(8, 8);
+        let mut b = Build::new(8, 8).unwrap();
         b.doc.header.encoding = encoding;
         b.doc.colors[0] = [1.0, 0.0, 1.0, 1.0];
-        b.color([0.0, 1.0, 0.0, 1.0]);
-        b.polygon(Kind::FillPolygon, Style::Flat(1), BLACK, 0.0, &[[0.0, 0.0], [8.0, 0.0], [0.0, 8.0]]);
+        b.color([0.0, 1.0, 0.0, 1.0]).unwrap();
+        b.polygon(Kind::FillPolygon, Style::Flat(1), BLACK, 0.0, &[[0.0, 0.0], [8.0, 0.0], [0.0, 8.0]]).unwrap();
         let back = b.round_trip();
         assert_eq!(&back.colors[..], &b.doc.colors[..], "{encoding:?}");
     }
@@ -192,14 +192,14 @@ fn colours_round_trip_in_each_encoding() {
 #[test]
 fn the_encoder_refuses_what_the_format_cannot_hold() {
     let mut out = Grow::reserve(4096).expect("reserve");
-    let mut b = Build::new(8, 8);
-    b.polygon(Kind::FillPolygon, BLACK, BLACK, 0.0, &[[0.0, 0.0], [5000.0, 0.0], [0.0, 1.0]]);
+    let mut b = Build::new(8, 8).unwrap();
+    b.polygon(Kind::FillPolygon, BLACK, BLACK, 0.0, &[[0.0, 0.0], [5000.0, 0.0], [0.0, 1.0]]).unwrap();
     assert_eq!(encode(&b.doc, &mut out), Err(TvgError::OutOfRange { value: 5000.0 }));
-    let mut b = Build::new(8, 8);
+    let mut b = Build::new(8, 8).unwrap();
     let many = [[1.0, 1.0, 1.0, 1.0]; 65];
-    b.rects(Kind::OutlineFillRects, BLACK, BLACK, 1.0, &many);
+    b.rects(Kind::OutlineFillRects, BLACK, BLACK, 1.0, &many).unwrap();
     assert_eq!(encode(&b.doc, &mut out), Err(TvgError::TooMany { count: 65 }));
-    let mut b = Build::new(8, 8);
+    let mut b = Build::new(8, 8).unwrap();
     b.doc.header.range = Range::Reduced;
     b.doc.header.width = 257;
     assert_eq!(encode(&b.doc, &mut out), Err(TvgError::OutOfRange { value: 257.0 }));
