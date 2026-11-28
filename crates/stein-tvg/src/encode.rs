@@ -1,4 +1,4 @@
-//! A [`Doc`] into bytes, the inverse of [`crate::decode`]. Coordinates are
+//! A [`Doc`] into bytes, the inverse of [`crate::decode()`]. Coordinates are
 //! rounded to the header's scale and must fit its range.
 
 use stein_arena::Grow;

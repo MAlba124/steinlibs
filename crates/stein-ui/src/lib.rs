@@ -610,7 +610,7 @@ impl<'a> Ui<'a> {
     ///
     /// Call during emission, in the order Tab should visit. Registration is per
     /// frame, so a widget that stops being drawn stops being reachable, and a
-    /// focus left pointing at it is dropped by [`Ui::resolve_focus`].
+    /// focus left pointing at it is dropped by `end_frame`.
     pub fn focusable(&mut self, key: u64) -> bool {
         let n = self.focusable_count as usize;
         if n < MAX_FOCUSABLES {

@@ -7,7 +7,7 @@
 //! [`MultiScene::outputs`] whenever the set changes, so a scene that wants
 //! one bar per output follows monitors being plugged in and out.
 //!
-//! [`Scene`] is the one surface case, run through [`Single`].
+//! [`Scene`] is the one surface case, run through `Single`.
 
 use std::os::fd::BorrowedFd;
 use std::path::PathBuf;

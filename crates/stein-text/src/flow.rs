@@ -6,7 +6,7 @@
 //!                          flow at a width ──► lines ──► place, one per line
 //! ```
 //!
-//! The sibling of [`crate::wrap`] for text whose glyphs have their own
+//! The sibling of [`crate::wrap()`] for text whose glyphs have their own
 //! widths. It works on a run that is already shaped, so the advances are the
 //! ones the text will be drawn with, kerning and ligatures included, and a
 //! line is a slice of that run handed straight to [`crate::MonoAtlas::place`].

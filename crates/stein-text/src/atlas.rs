@@ -18,7 +18,7 @@
 //!   character.
 //!
 //! Shaping is the fix, and it lives in [`crate::shape`]: run text through a
-//! [`Shaper`] and hand the result to [`MonoAtlas::place`]. The rasterizer,
+//! [`crate::Shaper`] and hand the result to [`MonoAtlas::place`]. The rasterizer,
 //! packer and cache underneath are shared, so both paths fill one texture.
 //! Of the list above, `place` still lacks emoji and bidi across runs.
 //!
