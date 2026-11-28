@@ -1,0 +1,144 @@
+//! Whole files on both backends, through the same calls the public helpers make.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::os::unix::ffi::OsStrExt;
+use std::path::PathBuf;
+
+use super::*;
+use crate::queue::Backend;
+
+/// The driver of one call on `backend`.
+fn own_on(backend: Backend) -> Result<Io, WholeError> {
+    Ok(Io::with_backend(Storage::new(4, 4), PATH_BYTES, backend)?)
+}
+
+/// The backends this machine starts.
+fn drivers() -> Vec<(Backend, Io)> {
+    [Backend::Uring, Backend::Epoll]
+        .into_iter()
+        .filter_map(|b| own_on(b).ok().map(|io| (b, io)))
+        .collect()
+}
+
+fn scratch(name: &str, back: Backend) -> PathBuf {
+    let d = std::env::temp_dir().join(format!(
+        "stein-io-whole-{}-{name}-{back:?}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).expect("scratch dir");
+    d
+}
+
+fn bytes(p: &std::path::Path) -> &[u8] {
+    p.as_os_str().as_bytes()
+}
+
+/// Every byte value, in a length that is no multiple of the chunk.
+fn pattern(len: usize) -> Vec<u8> {
+    (0..len).map(|i| (i * 31 % 251) as u8).collect()
+}
+
+#[test]
+fn a_file_reads_back_whole_in_any_chunk() {
+    assert!(!drivers().is_empty(), "no backend started");
+    for (back, mut io) in drivers() {
+        let d = scratch("read", back);
+        for (len, chunk) in [(0, 64), (1, 64), (5000, 64), (5000, 7), (70_000, 1 << 26)] {
+            let path = d.join(format!("f{len}-{chunk}"));
+            let want = pattern(len);
+            std::fs::write(&path, &want).expect("seed");
+            let got = read_in(&mut io, bytes(&path), chunk).expect("read");
+            assert!(got == want, "{back:?} {len} bytes in chunks of {chunk}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[test]
+fn a_write_creates_then_truncates() {
+    for (back, mut io) in drivers() {
+        let d = scratch("write", back);
+        let path = d.join("out");
+        let long = pattern(9000);
+        write_in(&mut io, bytes(&path), long.clone().into_boxed_slice(), 1000).expect("write");
+        assert!(std::fs::read(&path).expect("read back") == long, "{back:?}");
+        write_in(&mut io, bytes(&path), Box::from(&b"short"[..]), 1000).expect("rewrite");
+        assert_eq!(
+            std::fs::read(&path).expect("read back"),
+            b"short",
+            "{back:?} truncates"
+        );
+        write_in(&mut io, bytes(&path), Box::default(), 1000).expect("empty");
+        assert_eq!(std::fs::metadata(&path).expect("meta").len(), 0);
+        let got = read_in(&mut io, bytes(&path), CHUNK).expect("read");
+        assert!(got.is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[test]
+fn failures_name_the_op_and_errno() {
+    for (back, mut io) in drivers() {
+        let d = scratch("fail", back);
+        let missing = d.join("missing");
+        match read_in(&mut io, bytes(&missing), CHUNK) {
+            Err(WholeError::Os { op, errno }) => {
+                assert_eq!((op, errno), (Kind::Open, Errno::NOENT), "{back:?}");
+            }
+            other => panic!("{back:?} read of a missing file gave {other:?}"),
+        }
+        let deep = d.join("no/such/dir/file");
+        assert!(matches!(
+            write_in(&mut io, bytes(&deep), Box::from(&b"x"[..]), CHUNK),
+            Err(WholeError::Os {
+                op: Kind::Open,
+                errno: Errno::NOENT
+            })
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[test]
+fn a_directory_is_made_once() {
+    for (back, mut io) in drivers() {
+        let d = scratch("mkdir", back);
+        let sub = d.join("sub");
+        mkdir_in(&mut io, bytes(&sub), Mode::from_raw_mode(0o755)).expect("mkdir");
+        assert!(std::fs::metadata(&sub).expect("made").is_dir(), "{back:?}");
+        assert!(matches!(
+            mkdir_in(&mut io, bytes(&sub), Mode::from_raw_mode(0o755)),
+            Err(WholeError::Os {
+                op: Kind::Mkdir,
+                errno: Errno::EXIST
+            })
+        ));
+        let orphan = d.join("none/sub");
+        assert!(matches!(
+            mkdir_in(&mut io, bytes(&orphan), Mode::from_raw_mode(0o755)),
+            Err(WholeError::Os {
+                op: Kind::Mkdir,
+                errno: Errno::NOENT
+            })
+        ));
+        // A file goes in the new directory.
+        let file = sub.join("f");
+        write_in(&mut io, bytes(&file), Box::from(&b"in"[..]), CHUNK).expect("write");
+        assert_eq!(read_in(&mut io, bytes(&file), CHUNK).expect("read"), b"in");
+        assert_eq!(io.in_flight(), 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// The public calls, on whichever backend starts.
+#[test]
+fn the_public_helpers_round_trip() {
+    let d = scratch("public", Backend::Uring);
+    let path = d.join("p");
+    write(bytes(&path), pattern(3000)).expect("write");
+    assert_eq!(read(bytes(&path)).expect("read"), pattern(3000));
+    mkdir(bytes(&d.join("m")), Mode::from_raw_mode(0o700)).expect("mkdir");
+    let _ = std::fs::remove_dir_all(&d);
+}

@@ -9,7 +9,7 @@
 //! epoll backend, together with [`msg`] and [`error`].
 //!
 //! `driver` is on by default. It adds the driver over the queue with buffers, an op table and
-//! owned descriptors, and the `buf`, `op`, `file`, `dir` and `net` modules. A consumer of the
+//! owned descriptors, and the `buf`, `op`, `file`, `dir`, `net` and `whole` modules. A consumer of the
 //! queue alone sets `default-features = false` and skips that code and `stein-core`.
 
 #![forbid(clippy::disallowed_methods)]
@@ -30,6 +30,8 @@ pub mod net;
 pub mod op;
 mod pinned;
 pub mod queue;
+#[cfg(feature = "driver")]
+pub mod whole;
 
 #[cfg(feature = "driver")]
 pub use buf::{Buf, BufId, Bufs};
