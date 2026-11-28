@@ -1264,6 +1264,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "stein-tvg"
+version = "0.1.0"
+dependencies = [
+ "stein-arena",
+]
+
+[[package]]
 name = "stein-ui"
 version = "0.1.0"
 dependencies = [

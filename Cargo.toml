@@ -34,6 +34,7 @@ stein-theme = { path = "crates/stein-theme" }
 stein-ini = { path = "crates/stein-ini" }
 stein-shell = { path = "crates/stein-shell" }
 stein-gpu = { path = "crates/stein-gpu" }
+stein-tvg = { path = "crates/stein-tvg" }
 httparse = "1"
 fearless_simd = "1.0"
 

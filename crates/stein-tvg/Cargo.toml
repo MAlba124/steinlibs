@@ -1,0 +1,12 @@
+[package]
+name = "stein-tvg"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "TinyVG decode, encode and anti-aliased rasterization into coverage masks or RGBA."
+
+[dependencies]
+stein-arena.workspace = true
+
+[lints]
+workspace = true
