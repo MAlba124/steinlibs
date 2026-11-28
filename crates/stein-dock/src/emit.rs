@@ -9,7 +9,7 @@
 use stein_layout::{Axis, BoxSpec, Rect, SizeSpec};
 use stein_theme::Theme;
 use stein_ui::key::{child, hash_str, indexed, seeded};
-use stein_ui::{Ui, WidgetState};
+use stein_ui::{Ui, WheelRoom, WidgetState};
 
 use crate::geom::preview_rect;
 use crate::{DockError, DockTree, DropZone, NONE, NodeKind, axis_index, fabs, fmax, fmin};
@@ -722,21 +722,20 @@ impl DockTree<'_> {
     ) -> Result<f32, DockError> {
         let bk = k_bar(key, node);
         let mut st = load(ui, bk)?;
-        let bar = st.last_rect;
-        let view_w = fmax(bar.max[0] - bar.min[0], 0.0);
+        let view_w = fmax(st.last_rect.max[0] - st.last_rect.min[0], 0.0);
         let mut offset = f32::from_bits(st.user[0] as u32);
         if !offset.is_finite() {
             offset = 0.0;
         }
-        if bar.contains(ui.input().pointer) {
-            offset -= ui.input().wheel[1] / stein_ui::WHEEL_NOTCH * style.tab_wheel_step;
-        }
+        offset -= ui.peek_wheel(bk)[1] / stein_ui::WHEEL_NOTCH * style.tab_wheel_step;
         let strip_w = f32::from(self.leaf_len(node)) * tab_w + style.bar_reserve;
         let max = fmax(strip_w - view_w, 0.0);
         offset = fmin(fmax(offset, 0.0), max);
         offset = self.reveal_active_tab(node, offset, view_w, max, tab_w, &mut st);
         st.user[0] = u64::from(offset.to_bits());
         store(ui, bk, st)?;
+        // The vertical wheel moves the bar sideways, so the room is on y.
+        ui.offer_wheel(bk, WheelRoom::along(1, offset, max))?;
         Ok(offset)
     }
 

@@ -1581,6 +1581,46 @@ where
     (frame, boxes)
 }
 
+/// Panel content that, with `cover`, lifts a box onto layer 1 over the
+/// whole tab bar, as a dialog opened from a panel would.
+fn covering(cover: bool) -> impl FnMut(&mut Ui, u32) -> Result<(), UiError> {
+    move |u: &mut Ui, _pid: u32| {
+        if cover {
+            let base = u.set_layer(1)?;
+            let spec = BoxSpec::leaf()
+                .w(SizeSpec::px(1000.0))
+                .h(SizeSpec::px(200.0))
+                .floating([-100.0, -100.0]);
+            u.leaf(hash_str("cover"), spec, 0x8000_0000)?;
+            u.set_layer(base)?;
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn a_box_on_a_higher_layer_over_the_bar_takes_its_wheel() {
+    ui!(u);
+    dock!(t, 8, 16);
+    twelve_tab_tree(&mut t);
+    let idle = at(-1.0, -1.0, false);
+    dock_frame_with(&mut u, &mut t, idle, covering(true));
+    let (f, _) = dock_frame_with(&mut u, &mut t, idle, covering(true));
+    assert!((tab_x(&f, 1) + 160.0).abs() < 0.01, "revealed the last tab");
+    let wheel = wheel_at(400.0, 13.0, 10.0);
+    let (f, _) = dock_frame_with(&mut u, &mut t, wheel, covering(true));
+    assert!(
+        (tab_x(&f, 1) + 160.0).abs() < 0.01,
+        "a covered bar scrolled"
+    );
+    dock_frame_with(&mut u, &mut t, idle, covering(false));
+    let (f, _) = dock_frame_with(&mut u, &mut t, wheel, covering(false));
+    assert!(
+        tab_x(&f, 1).abs() < 0.01,
+        "the uncovered bar did not scroll"
+    );
+}
+
 /// Baseline box count for `two_leaf_tree` after the geometry has settled.
 fn settled_base(u: &mut Ui, t: &mut DockTree) -> usize {
     let idle = at(-1.0, -1.0, false);
