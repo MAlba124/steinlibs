@@ -421,6 +421,168 @@ fn a_soft_column_of_content_scrolls_without_being_made_strict() {
     assert_eq!(offset, 200.0);
 }
 
+// Wheel routing. A page under an overlay, and areas nested on one axis.
+
+const DKEY: u64 = 0x53;
+
+/// A 400x300 page of passive rows in a passive padded column, 730 of
+/// overflow. With `overlay` a non-passive shroud on layer 1 covers it,
+/// emitted inside the page like a dialog a page opens, holding a 200x100
+/// area at 100,100 with 200 of overflow. Returns the page and dialog offsets.
+fn page_frame(u: &mut Ui, input: Input, overlay: bool) -> (f32, f32) {
+    u.begin_frame(input, [400.0, 300.0]);
+    let size = [SizeSpec::px(400.0), SizeSpec::px(300.0)];
+    let page = ScrollArea::begin(u, SKEY, Axis::Y, size, instant()).expect("begin");
+    let column = BoxSpec::container(Axis::Y)
+        .w(SizeSpec::grow())
+        .pad(20.0)
+        .gap(10.0)
+        .passive();
+    u.open(LKEY, column, 0).expect("column");
+    let mut dialog_offset = 0.0;
+    if overlay {
+        let base = u.set_layer(1).expect("layer");
+        let shroud = BoxSpec::container(Axis::Y)
+            .w(SizeSpec::px(400.0))
+            .h(SizeSpec::px(300.0))
+            .align(Align::Center)
+            .justify(Align::Center)
+            .floating([-20.0, -20.0]);
+        u.open(hash_str("shroud"), shroud, 0x8000_0000)
+            .expect("shroud");
+        let size = [SizeSpec::px(200.0), SizeSpec::px(100.0)];
+        let dialog = ScrollArea::begin(u, DKEY, Axis::Y, size, instant()).expect("dialog");
+        for i in 0..10u64 {
+            let row = BoxSpec::leaf().w(SizeSpec::grow()).h(SizeSpec::px(30.0));
+            u.leaf(indexed(DKEY, hash_str("row"), i), row, 0xff26_2636)
+                .expect("row");
+        }
+        dialog_offset = dialog.end(u).expect("dialog end").offset();
+        u.close().expect("shroud");
+        u.set_layer(base).expect("layer");
+    }
+    for i in 0..20u64 {
+        let row = BoxSpec::leaf()
+            .w(SizeSpec::grow())
+            .h(SizeSpec::px(40.0))
+            .passive();
+        u.leaf(indexed(LKEY, hash_str("row"), i), row, 0xff33_3344)
+            .expect("row");
+    }
+    u.close().expect("column");
+    let page = page.end(u).expect("end");
+    u.end_frame().expect("closed");
+    u.finish();
+    (page.offset(), dialog_offset)
+}
+
+#[test]
+fn a_wheel_over_an_overlay_leaves_the_page_under_it_alone() {
+    ui!(u);
+    for _ in 0..3 {
+        page_frame(&mut u, at(50.0, 50.0, false), true);
+    }
+    // On the shroud, over the page and inside its subtree.
+    let (page, dialog) = page_frame(&mut u, wheeled(50.0, 50.0, -1.0), true);
+    assert_eq!((page, dialog), (0.0, 0.0), "the shroud covers the page");
+    // On the dialog's own area only that one moves, and at its end the
+    // wheel does not leak out to the covered page.
+    let mut last = (0.0, 0.0);
+    for _ in 0..5 {
+        last = page_frame(&mut u, wheeled(200.0, 150.0, -1.0), true);
+    }
+    assert_eq!(last, (0.0, 200.0));
+}
+
+#[test]
+fn a_page_takes_the_wheel_over_passive_content_padding_and_its_bar() {
+    ui!(u);
+    for _ in 0..3 {
+        page_frame(&mut u, at(50.0, 150.0, false), false);
+    }
+    // Every box in the content is passive, so the viewport itself is hot.
+    let (page, _) = page_frame(&mut u, wheeled(50.0, 150.0, -1.0), false);
+    assert_eq!(page, 60.0, "over a passive row");
+    let (page, _) = page_frame(&mut u, wheeled(5.0, 150.0, -1.0), false);
+    assert_eq!(page, 120.0, "over the column's padding");
+    let (page, _) = page_frame(&mut u, wheeled(399.0, 150.0, -1.0), false);
+    assert_eq!(page, 180.0, "over the bar");
+    let (page, _) = page_frame(&mut u, wheeled(450.0, 150.0, -1.0), false);
+    assert_eq!(page, 180.0, "off the page");
+}
+
+#[test]
+fn closing_the_overlay_gives_the_page_its_wheel_back() {
+    ui!(u);
+    for _ in 0..3 {
+        page_frame(&mut u, at(50.0, 50.0, false), true);
+    }
+    page_frame(&mut u, at(50.0, 50.0, false), false);
+    let (page, _) = page_frame(&mut u, wheeled(50.0, 50.0, -1.0), false);
+    assert_eq!(page, 60.0);
+}
+
+/// A 400x300 outer area whose content is a 100 high inner area, 200 of
+/// overflow, over ten 50 high rows, 300 of overflow. Returns outer, inner.
+fn nested_frame(u: &mut Ui, input: Input) -> (f32, f32) {
+    u.begin_frame(input, [400.0, 300.0]);
+    let size = [SizeSpec::px(400.0), SizeSpec::px(300.0)];
+    let outer = ScrollArea::begin(u, SKEY, Axis::Y, size, instant()).expect("outer");
+    let column = BoxSpec::container(Axis::Y).w(SizeSpec::grow());
+    u.open(LKEY, column, 0).expect("column");
+    let size = [SizeSpec::grow(), SizeSpec::px(100.0)];
+    let inner = ScrollArea::begin(u, DKEY, Axis::Y, size, instant()).expect("inner");
+    for i in 0..10u64 {
+        let row = BoxSpec::leaf().w(SizeSpec::grow()).h(SizeSpec::px(30.0));
+        u.leaf(indexed(DKEY, hash_str("row"), i), row, 0xff26_2636)
+            .expect("row");
+    }
+    let inner = inner.end(u).expect("inner end");
+    for i in 0..10u64 {
+        let row = BoxSpec::leaf().w(SizeSpec::grow()).h(SizeSpec::px(50.0));
+        u.leaf(indexed(LKEY, hash_str("row"), i), row, 0xff33_3344)
+            .expect("row");
+    }
+    u.close().expect("column");
+    let outer = outer.end(u).expect("outer end");
+    u.end_frame().expect("closed");
+    u.finish();
+    (outer.offset(), inner.offset())
+}
+
+#[test]
+fn nested_areas_give_the_wheel_to_the_inner_one_until_it_ends() {
+    ui!(u);
+    for _ in 0..3 {
+        nested_frame(&mut u, at(100.0, 20.0, false));
+    }
+    let mut seen = [(0.0, 0.0); 5];
+    for step in &mut seen {
+        *step = nested_frame(&mut u, wheeled(100.0, 20.0, -1.0));
+    }
+    assert_eq!(
+        seen,
+        [
+            (0.0, 60.0),
+            (0.0, 120.0),
+            (0.0, 180.0),
+            (0.0, 200.0),
+            (60.0, 200.0),
+        ],
+        "the outer one moves only once the inner one cannot"
+    );
+    // Back up the inner one has room again, and is still under the pointer.
+    assert_eq!(
+        nested_frame(&mut u, wheeled(100.0, 20.0, 1.0)),
+        (60.0, 140.0)
+    );
+    // Over the outer one's own rows the inner one is not involved.
+    assert_eq!(
+        nested_frame(&mut u, wheeled(100.0, 200.0, 1.0)),
+        (0.0, 140.0)
+    );
+}
+
 // An 800x600 splitter with a filled leaf in each pane.
 
 const PKEY: u64 = 0x77;

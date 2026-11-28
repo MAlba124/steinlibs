@@ -17,12 +17,18 @@
 //! [`ScrollStyle::smooth`], asking for frames until it lands. Dragging the
 //! thumb moves both at once, so the content stays under the pointer. An
 //! offset written into the state from outside is seen and jumped to.
+//!
+//! The wheel is routed by stein-ui from the hit test, see
+//! [`Ui::offer_wheel`]. The outer box and the viewport are hit targets, so
+//! the pointer over padding, passive labels or the bar still lands inside
+//! the area. A box on a higher layer over it takes the wheel away, and of
+//! nested areas the innermost with room takes it first.
 
 use stein_layout::{Axis, BoxSpec, Rect, SizeSpec};
 use stein_theme::Theme;
 use stein_ui::draw::Shape;
 use stein_ui::key::{child, hash_str};
-use stein_ui::{Ui, WHEEL_NOTCH};
+use stein_ui::{Ui, WHEEL_NOTCH, WheelRoom};
 
 use crate::WidgetError;
 use crate::util::{axis_index, axis_of, clampf, cross_of, fabs, fmax, fmin, load, sized, store};
@@ -192,9 +198,8 @@ impl ScrollArea {
             shown
         };
         self.offset = shown;
-        if self.view_rect.contains(input.pointer) {
-            target -= input.wheel[self.a] / WHEEL_NOTCH * self.style.wheel_step;
-        }
+        let wheel = ui.peek_wheel(self.key)[self.a];
+        target -= wheel / WHEEL_NOTCH * self.style.wheel_step;
         let movable = self.view_len * (1.0 - self.thumb_frac());
         let held = ui.peek_active(k_thumb(self.key));
         if held && st.user[0] & HELD_THUMB == 0 {
@@ -217,7 +222,9 @@ impl ScrollArea {
         st.user[2] = u64::from(target.to_bits());
         st.user[3] = u64::from(self.offset.to_bits());
         st.scroll[self.a] = self.offset;
-        store(ui, self.key, st)
+        store(ui, self.key, st)?;
+        ui.offer_wheel(self.key, WheelRoom::along(self.a, target, max_scroll))?;
+        Ok(())
     }
 
     /// One frame of the offset moving toward `target`. Lands within half a
