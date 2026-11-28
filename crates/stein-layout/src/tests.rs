@@ -1,6 +1,8 @@
 //! Layout is a pure transform, so every test here is a table in and a table out.
 //! No platform, no font, no allocator, no frame loop.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use super::*;
 
 /// Declare columns on the stack and a table over them. A macro because the table

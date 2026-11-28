@@ -1,5 +1,7 @@
 //! Whole gallery frames, headless. Skipped when fontconfig finds no font.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use super::*;
 use stein_ui::{Button, ButtonEvent, KeyEvent, Mods};
 

@@ -4,13 +4,15 @@
 //! They would all still pass if coverage were quantised to 0 and 255, which looks
 //! terrible and is an easy regression to introduce while tuning a rasterizer.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use stein_text::{AtlasConfig, MonoAtlas};
 
 fn font() -> Option<Vec<u8>> {
-    if let Ok(p) = std::env::var("STEIN_TEST_FONT") {
-        if let Ok(b) = std::fs::read(&p) {
-            return Some(b);
-        }
+    if let Ok(p) = std::env::var("STEIN_TEST_FONT")
+        && let Ok(b) = std::fs::read(&p)
+    {
+        return Some(b);
     }
     let out = std::process::Command::new("fc-match")
         .args(["--format=%{file}", "monospace"])

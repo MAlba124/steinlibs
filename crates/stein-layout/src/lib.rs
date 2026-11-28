@@ -795,10 +795,10 @@ impl<'a> BoxTable<'a> {
             let mut c = i + 1;
             while c < end {
                 let cu = c as usize;
-                if let Size::ParentFraction(f) = self.s.size[cu][a].kind {
-                    if !self.excluded_from_sum(cu, a) {
-                        self.s.computed[cu][a] = self.s.size[cu][a].clamp(inner * f);
-                    }
+                if let Size::ParentFraction(f) = self.s.size[cu][a].kind
+                    && !self.excluded_from_sum(cu, a)
+                {
+                    self.s.computed[cu][a] = self.s.size[cu][a].clamp(inner * f);
                 }
                 c = self.subtree_end(c);
             }

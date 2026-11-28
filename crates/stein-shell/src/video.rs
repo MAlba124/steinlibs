@@ -346,8 +346,8 @@ const ENTRY: usize = 16;
 /// The pairs `indices`, native endian u16s, name in `table`, appended to
 /// `out` without repeats. An index past the table is skipped.
 pub(crate) fn table_pairs(table: &[u8], indices: &[u8], out: &mut Vec<(u32, u64)>) {
-    for ix in indices.chunks_exact(2) {
-        let at = usize::from(u16::from_ne_bytes([ix[0], ix[1]])) * ENTRY;
+    for ix in indices.as_chunks::<2>().0 {
+        let at = usize::from(u16::from_ne_bytes(*ix)) * ENTRY;
         let Some(e) = table.get(at..at + ENTRY) else {
             continue;
         };

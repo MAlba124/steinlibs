@@ -94,8 +94,7 @@ fn take_line(rest: &str, cols: usize) -> (&str, usize, bool) {
     // Last byte offset at which a soft break is allowed, and the offset just
     // past the character that would make the line too long.
     let mut soft: Option<(usize, usize)> = None;
-    let mut n = 0;
-    for (i, c) in rest.char_indices() {
+    for (n, (i, c)) in rest.char_indices().enumerate() {
         if c == '\n' {
             return (slice(rest, 0, i), i + 1, true);
         }
@@ -113,7 +112,6 @@ fn take_line(rest: &str, cols: usize) -> (&str, usize, bool) {
         if c == ' ' || c == '\t' {
             soft = Some((i, i + c.len_utf8()));
         }
-        n += 1;
     }
     (rest, rest.len(), false)
 }

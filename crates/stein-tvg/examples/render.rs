@@ -19,6 +19,17 @@ enum RenderError {
     Tvg(TvgError),
 }
 
+impl std::fmt::Display for RenderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RenderError::Usage => write!(f, "usage: render IN.tvg OUT.png [WxH] [--mask]"),
+            RenderError::Read(e) => write!(f, "read: {e}"),
+            RenderError::Write(e) => write!(f, "write: {e}"),
+            RenderError::Tvg(e) => write!(f, "tvg: {e}"),
+        }
+    }
+}
+
 impl From<TvgError> for RenderError {
     fn from(e: TvgError) -> Self {
         RenderError::Tvg(e)
@@ -29,7 +40,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("render: {e:?}");
+            eprintln!("render: {e}");
             ExitCode::FAILURE
         }
     }
@@ -55,7 +66,7 @@ fn run() -> Result<(), RenderError> {
     if mask {
         let mut m = vec![0u8; w * h];
         raster.mask(&doc, size, &mut m, w)?;
-        for (px, a) in rgba.chunks_exact_mut(4).zip(&m) {
+        for (px, a) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(&m) {
             px.copy_from_slice(&[*a, *a, *a, 255]);
         }
     } else {

@@ -462,6 +462,7 @@ fn union(a: Option<Rect>, b: Rect) -> Rect {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
 
@@ -609,6 +610,7 @@ mod tests {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod damage_tests {
     use super::*;
     use std::vec::Vec;

@@ -676,7 +676,7 @@ impl<'a> Ui<'a> {
             return;
         };
         let n = self.focusable_count as usize;
-        if self.focusables[..n].iter().any(|k| *k == f) {
+        if self.focusables[..n].contains(&f) {
             return;
         }
         // Only forget it once the frame actually offered somewhere to go, so a

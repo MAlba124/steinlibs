@@ -817,7 +817,7 @@ mod blend_paths {
             min: [x, y],
             max: [x + w, y + h],
         };
-        let mut rng = Rng(0x5eed_0f_ba4d5);
+        let mut rng = Rng(0x05ee_d0fb_a4d5);
         let (w, h) = (131usize, 917usize);
         let (aw, ah) = (32u32, 16u32);
         let atlas_px: Vec<u8> = (0..aw * ah).map(|_| rng.next() as u8).collect();

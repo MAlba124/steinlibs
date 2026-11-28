@@ -35,8 +35,10 @@ pub fn spirv_words(bytes: &[u8]) -> Result<Vec<u32>, GpuError> {
         return Err(GpuError::BadDesc("SPIR-V length not a multiple of 4"));
     }
     let words: Vec<u32> = bytes
-        .chunks_exact(4)
-        .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|w| u32::from_le_bytes(*w))
         .collect();
     if words.first() != Some(&SPIRV_MAGIC) {
         return Err(GpuError::BadDesc("not SPIR-V"));

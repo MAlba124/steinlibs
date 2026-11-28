@@ -168,8 +168,8 @@ fn bench_frame_cycle(c: &mut Criterion) {
             b.iter(|| {
                 ui.begin_frame(black_box(input), black_box(VP));
                 emit_widgets(&mut ui, n);
-                let f = ui.end_frame().expect("balanced");
-                black_box(f);
+                ui.end_frame().expect("balanced");
+                black_box(ui.quads().len());
             });
         });
     }

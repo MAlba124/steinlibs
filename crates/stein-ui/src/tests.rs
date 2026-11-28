@@ -1,5 +1,7 @@
 //! The frame lifecycle, input routing and damage, all headless.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use super::*;
 use crate::draw::Shape;
 use stein_layout::{Axis, Insets, Options, SizeSpec};
@@ -898,7 +900,7 @@ fn focus_routes_keys_to_exactly_one_widget() {
         with_keys(&[(b'x' as u32, true)], Mods::default()),
         [400.0, 300.0],
     );
-    assert!(u.focusable(10) == false);
+    assert!(!u.focusable(10));
     assert!(u.focusable(11));
     assert!(
         !u.keys_for(10),
@@ -912,7 +914,7 @@ fn focus_routes_keys_to_exactly_one_widget() {
 #[test]
 fn tab_cycles_in_emission_order_and_wraps() {
     ui!(u);
-    let mut build = |u: &mut Ui<'_>| {
+    let build = |u: &mut Ui<'_>| {
         u.begin_frame(at(0.0, 0.0, false), [400.0, 300.0]);
         for k in [10u64, 11, 12] {
             u.focusable(k);
