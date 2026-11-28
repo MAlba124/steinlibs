@@ -23,7 +23,7 @@ use crate::TvgError;
 use crate::doc::{Color, Command, Doc, Header, Kind, Node, Op, Point, Rect, Segment, Style};
 use crate::encode;
 
-/// One node of a path for [`Build::path`], made by [`line`], [`hor`],
+/// One node of a path for [`Build::path`], made by [`line()`], [`hor`],
 /// [`ver`], [`cubic`], [`quad`], [`circle`], [`ellipse`] or [`close`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PathNode {
