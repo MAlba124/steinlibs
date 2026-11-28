@@ -92,6 +92,7 @@ fn scrolled(ui: &mut Ui<'_>, text: &mut Text, demo: &mut Demo) -> Out {
         Page::Type => type_page(ui, text)?,
         Page::Input => input_page(ui, text, demo)?,
         Page::Motion | Page::List => motion(ui, text, demo)?,
+        Page::Layers => layers(ui, text, demo)?,
     }
     ui.close()?;
     area.end(ui)?;
@@ -495,6 +496,74 @@ fn hover_cards(ui: &mut Ui<'_>, text: &mut Text, k: u64) -> Out {
         text.label(ui, child(card, 3), title, Style::sans(1, mix(SOFT, TEXT, lift)))?;
         ui.close()?;
     }
+    ui.close()?;
+    Ok(())
+}
+
+const BEHIND: &str = "Every label on this page is pushed after the solve, like all text. The dialog's boxes sit on layer 1, so they cover this paragraph, and the page boxes emitted after the dialog stay under it too.";
+
+/// A page under a modal dialog on layer 1: a scrim dims it and swallows its
+/// clicks, the card covers its text.
+fn layers(ui: &mut Ui<'_>, text: &mut Text, demo: &mut Demo) -> Out {
+    let k = section(ui, text, "Under the dialog")?;
+    text.paragraph(ui, child(k, 2), BEHIND, Style::sans(2, TEXT), 600.0)?;
+    if button(ui, text, child(k, 3), "Open dialog", true)?.clicked {
+        demo.dialog = true;
+    }
+    if demo.dialog {
+        let base = ui.set_layer(1)?;
+        dialog(ui, text, demo)?;
+        ui.set_layer(base)?;
+    }
+    ui.close()?;
+    let k = section(ui, text, "Emitted after the dialog")?;
+    ui.open(child(k, 2), row(12.0), 0)?;
+    for (i, title) in TITLES.into_iter().take(3).enumerate() {
+        let card = seeded(k, 3, i as u64);
+        ui.open(
+            card,
+            row(0.0)
+                .w(SizeSpec::px(220.0))
+                .h(SizeSpec::px(64.0))
+                .pad_xy(14.0, 0.0),
+            CARD,
+        )?;
+        ui.shape(Shape::round(8));
+        text.label(ui, child(card, 1), title, Style::sans(1, SOFT))?;
+        ui.close()?;
+    }
+    ui.close()?;
+    ui.close()?;
+    Ok(())
+}
+
+fn dialog(ui: &mut Ui<'_>, text: &mut Text, demo: &mut Demo) -> Out {
+    let scrim = BoxSpec::leaf()
+        .w(SizeSpec::px(1400.0))
+        .h(SizeSpec::px(1200.0))
+        .absolute([-300.0, -200.0]);
+    ui.leaf(key("dialog.scrim"), scrim, 0x9a0e_0e10)?;
+    let card = BoxSpec::container(Axis::Y)
+        .w(SizeSpec::px(420.0))
+        .h(SizeSpec::children_sum())
+        .pad(24.0)
+        .gap(16.0)
+        .floating([120.0, 10.0]);
+    ui.open(key("dialog"), card, RAISED)?;
+    ui.shape(Shape::round(14));
+    text.label(
+        ui,
+        key("dialog.title"),
+        "Remove from library?",
+        Style::sans(4, TEXT),
+    )?;
+    let body = "This card and its text paint above the page, the page text under it included.";
+    text.paragraph(ui, key("dialog.body"), body, Style::sans(1, SOFT), 372.0)?;
+    ui.open(key("dialog.actions"), row(10.0).justify(Align::End), 0)?;
+    if button(ui, text, key("dialog.close"), "Close", false)?.clicked {
+        demo.dialog = false;
+    }
+    ui.close()?;
     ui.close()?;
     Ok(())
 }

@@ -216,7 +216,8 @@ pub enum Placement {
     /// the parent's sizing entirely. Tooltips, popups, menus. A floating box also
     /// escapes its ancestors' clip rects, which is the whole point of one.
     ///
-    /// Paint order is still emission order, so overlays must be emitted late.
+    /// Paint order is still emission order, so overlays must be emitted late
+    /// or lifted onto a higher layer by the UI above this crate.
     Floating([f32; 2]),
     /// Positioned and sized like [`Placement::Floating`], but clipped by its
     /// ancestors like a box in the flow. Decoration laid over a widget, a
@@ -595,10 +596,18 @@ impl<'a> BoxTable<'a> {
     /// A point inside a box but outside its clip rect is not a hit. Without that,
     /// a scrolled-away list row would still swallow clicks.
     pub fn hit(&self, p: [f32; 2]) -> Option<u64> {
-        let n = self.len as usize;
-        (0..n)
+        self.hit_in(p, 0, self.len)
+    }
+
+    /// [`BoxTable::hit`] over boxes `from..to` only, for a caller that paints
+    /// some ranges above others.
+    pub fn hit_in(&self, p: [f32; 2], from: u32, to: u32) -> Option<u64> {
+        let end = to.min(self.len) as usize;
+        (from as usize..end)
             .rev()
-            .find(|&i| !self.s.opts[i].passive && self.s.rect[i].contains(p) && self.s.clip[i].contains(p))
+            .find(|&i| {
+                !self.s.opts[i].passive && self.s.rect[i].contains(p) && self.s.clip[i].contains(p)
+            })
             .map(|i| self.s.key[i])
     }
 

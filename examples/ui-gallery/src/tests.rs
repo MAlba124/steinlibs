@@ -171,3 +171,70 @@ fn pressing_the_slider_moves_it_to_the_pointer() {
     click(&mut g, [264.0 + 130.0, 348.0]);
     assert!((g.demo.slider - 0.25).abs() < 0.01, "{}", g.demo.slider);
 }
+
+/// The Layers page's dialog card, its fill quad on layer 1.
+fn dialog_quad(g: &Gallery) -> Option<(usize, Quad)> {
+    g.quads()
+        .iter()
+        .copied()
+        .enumerate()
+        .find(|(_, q)| q.layer == 1 && q.color == palette::RAISED && !q.is_textured())
+}
+
+fn overlaps(a: Rect, b: Rect) -> bool {
+    a.min[0] < b.max[0] && b.min[0] < a.max[0] && a.min[1] < b.max[1] && b.min[1] < a.max[1]
+}
+
+#[test]
+fn a_dialog_covers_the_page_text_beneath_it() {
+    let Some(mut g) = gallery() else { return };
+    g.demo.page = Page::Layers;
+    frames(&mut g, 3, [-1.0, -1.0]);
+    let (at, card) = dialog_quad(&g).expect("the dialog is open");
+    let quads = g.quads();
+    let under = quads
+        .iter()
+        .position(|q| q.is_textured() && q.layer == 0 && overlaps(q.rect, card.rect))
+        .expect("page text lies under the card");
+    assert!(under < at, "page text {under} paints before the card {at}");
+    assert!(
+        quads[at..].iter().all(|q| q.layer == 1),
+        "nothing on the page paints after the dialog"
+    );
+    // Through the software painter, a page glyph under the card is gone.
+    let glyph = quads[under];
+    let (w, h) = (VIEW[0] as usize, VIEW[1] as usize);
+    let mut px = vec![0u32; w * h];
+    let (pixels, size) = g.atlas();
+    let atlas = stein_shell::paint::Atlas {
+        pixels,
+        size,
+        images: stein_shell::paint::Images::NONE,
+    };
+    stein_shell::paint::paint(stein_shell::Blend::Scalar, &mut px, w, quads, &atlas);
+    let inside = |r: Rect| {
+        (
+            r.min[1].max(card.rect.min[1]) as usize + 1,
+            r.min[0].max(card.rect.min[0]) as usize + 1,
+        )
+    };
+    let (y, x) = inside(glyph.rect);
+    assert_eq!(px[y * w + x] & 0xff_ffff, palette::RAISED & 0xff_ffff);
+}
+
+#[test]
+fn the_dialog_closes_and_the_page_under_it_answers_again() {
+    let Some(mut g) = gallery() else { return };
+    g.demo.page = Page::Layers;
+    frames(&mut g, 3, [-1.0, -1.0]);
+    let (_, card) = dialog_quad(&g).expect("open");
+    // The close button sits at the card's bottom right.
+    click(&mut g, [card.rect.max[0] - 60.0, card.rect.max[1] - 44.0]);
+    assert!(!g.demo.dialog, "closed");
+    frames(&mut g, 2, [-1.0, -1.0]);
+    assert!(dialog_quad(&g).is_none());
+    assert!(g.quads().iter().all(|q| q.layer == 0));
+    // The open button, under the scrim a moment ago, works again.
+    click(&mut g, [326.0, 194.0]);
+    assert!(g.demo.dialog, "reopened");
+}

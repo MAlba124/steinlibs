@@ -995,10 +995,19 @@ fn moving_focus_asks_for_a_frame() {
 
 #[test]
 fn an_ease_step_is_the_real_exponential_at_any_frame_length() {
-    for (rate, dt) in [(22.0f32, 1.0 / 60.0), (22.0, 1.0 / 240.0), (16.0, 0.1), (5.0, 0.004), (40.0, 0.05)] {
+    for (rate, dt) in [
+        (22.0f32, 1.0 / 60.0),
+        (22.0, 1.0 / 240.0),
+        (16.0, 0.1),
+        (5.0, 0.004),
+        (40.0, 0.05),
+    ] {
         let want = 1.0 - (-(rate * dt) as f64).exp() as f32;
         let got = ease_step(rate, dt);
-        assert!((got - want).abs() < 1e-5, "rate {rate} dt {dt}: {got} against {want}");
+        assert!(
+            (got - want).abs() < 1e-5,
+            "rate {rate} dt {dt}: {got} against {want}"
+        );
     }
     assert_eq!(ease_step(0.0, 0.1), 0.0);
     assert_eq!(ease_step(10.0, -1.0), 0.0);
@@ -1022,4 +1031,185 @@ fn an_animation_covers_the_same_ground_in_a_second_at_any_refresh_rate() {
     };
     let (slow, fast) = (after_a_second(60), after_a_second(240));
     assert!((slow - fast).abs() < 0.01, "60 Hz {slow}, 240 Hz {fast}");
+}
+
+// Layers.
+
+const GLYPH: [f32; 4] = [0.0, 0.0, 0.5, 0.5];
+const PAGE: u32 = 0xff11_1111;
+const DIALOG: u32 = 0xff22_2222;
+const PAGE_TEXT: u32 = 0xff33_3333;
+const DIALOG_TEXT: u32 = 0xff44_4444;
+
+/// A page with a label box, a dialog on layer 1 over it with its own label,
+/// then a page box emitted after the dialog. Text goes in after the solve,
+/// page text first, the way an application paints labels in table order.
+/// Returns the label boxes, page then dialog.
+fn layered_frame(u: &mut Ui<'_>, input: Input, page_text: u32) -> (u32, u32) {
+    u.begin_frame(input, [400.0, 300.0]);
+    u.open(1, panel(), PAGE).expect("fits");
+    u.leaf(2, button(), 0).expect("fits");
+    let page_label = u.last_index();
+    let base = u.set_layer(1).expect("room");
+    assert_eq!(base, 0);
+    let dialog = BoxSpec::container(Axis::Y)
+        .w(SizeSpec::px(200.0))
+        .h(SizeSpec::px(100.0))
+        .floating([0.0, 0.0]);
+    u.open(3, dialog, DIALOG).expect("fits");
+    u.leaf(4, button(), 0).expect("fits");
+    let dialog_label = u.last_index();
+    u.close().expect("balanced");
+    assert_eq!(u.set_layer(base).expect("room"), 1);
+    // Emitted after the dialog, still under it.
+    u.leaf(5, button(), RED).expect("fits");
+    u.close().expect("balanced");
+    u.end_frame().expect("closed");
+    for (label, color) in [(page_label, page_text), (dialog_label, DIALOG_TEXT)] {
+        let (rect, clip) = u.geometry_of(label).expect("solved");
+        u.push_quad(Quad::textured(rect, clip, color, GLYPH).on(u.layer_of(label)));
+    }
+    (page_label, dialog_label)
+}
+
+#[test]
+fn a_dialog_paints_over_the_text_and_boxes_of_the_page_under_it() {
+    ui!(u);
+    let (page_label, dialog_label) = layered_frame(&mut u, at(-1.0, -1.0, false), PAGE_TEXT);
+    assert_eq!(u.layer_of(page_label), 0);
+    assert_eq!(u.layer_of(dialog_label), 1);
+    let pushed: std::vec::Vec<u32> = u.quads().iter().map(|q| q.color).collect();
+    assert_eq!(
+        pushed,
+        [PAGE, DIALOG, RED, PAGE_TEXT, DIALOG_TEXT],
+        "push order before finish"
+    );
+    u.finish();
+    let painted: std::vec::Vec<(u32, u8)> = u.quads().iter().map(|q| (q.color, q.layer)).collect();
+    assert_eq!(
+        painted,
+        [
+            (PAGE, 0),
+            (RED, 0),
+            (PAGE_TEXT, 0),
+            (DIALOG, 1),
+            (DIALOG_TEXT, 1)
+        ],
+        "layer first, emission order within a layer"
+    );
+}
+
+#[test]
+fn an_idle_layered_frame_costs_nothing_and_a_change_damages_only_itself() {
+    ui!(u);
+    let idle = at(-1.0, -1.0, false);
+    layered_frame(&mut u, idle, PAGE_TEXT);
+    assert!(u.finish().needs_present, "the first frame is all new");
+    layered_frame(&mut u, idle, PAGE_TEXT);
+    let r = u.finish();
+    assert!(r.damage.is_empty(), "{:?}", r.damage.rects());
+    assert!(!r.needs_present);
+
+    let (page_label, _) = layered_frame(&mut u, idle, BLUE);
+    let r = u.finish();
+    let (rect, _) = u.geometry_of(page_label).expect("solved");
+    assert_eq!(r.damage.bounds(), Some(rect), "only the recoloured text");
+}
+
+#[test]
+fn going_from_layered_to_flat_and_back_damages_what_moved_in_paint_order() {
+    ui!(u);
+    let idle = at(-1.0, -1.0, false);
+    layered_frame(&mut u, idle, PAGE_TEXT);
+    u.finish();
+    // The same boxes all on layer 0: the dialog now sits under the red box.
+    u.begin_frame(idle, [400.0, 300.0]);
+    u.open(1, panel(), PAGE).expect("fits");
+    u.leaf(2, button(), 0).expect("fits");
+    u.leaf(5, button(), RED).expect("fits");
+    u.close().expect("balanced");
+    u.end_frame().expect("closed");
+    let r = u.finish();
+    assert!(!r.damage.is_empty());
+    assert_eq!(u.quads().len(), 2);
+    layered_frame(&mut u, idle, PAGE_TEXT);
+    let r = u.finish();
+    assert!(r.needs_present, "the dialog came back");
+    layered_frame(&mut u, idle, PAGE_TEXT);
+    assert!(!u.finish().needs_present, "and settles");
+}
+
+#[test]
+fn the_pointer_hits_the_dialog_before_a_page_box_emitted_after_it() {
+    ui!(u);
+    // Box 5 lies under the dialog and was emitted later, which would win on
+    // emission order alone.
+    let over = at(50.0, 60.0, false);
+    layered_frame(&mut u, over, PAGE_TEXT);
+    u.finish();
+    layered_frame(&mut u, over, PAGE_TEXT);
+    u.finish();
+    assert!(
+        u.peek_hovered(3) || u.peek_hovered(4),
+        "the dialog or its child takes the pointer"
+    );
+    assert!(!u.peek_hovered(5));
+    // Outside the dialog the page answers as before.
+    let below = at(50.0, 250.0, false);
+    layered_frame(&mut u, below, PAGE_TEXT);
+    u.finish();
+    layered_frame(&mut u, below, PAGE_TEXT);
+    assert!(u.peek_hovered(1));
+    u.finish();
+}
+
+#[test]
+fn layer_changes_with_nothing_between_them_cost_no_span() {
+    ui!(u);
+    u.begin_frame(at(-1.0, -1.0, false), [400.0, 300.0]);
+    u.open(1, panel(), 0).expect("fits");
+    for _ in 0..MAX_LAYER_SPANS * 2 {
+        u.set_layer(3).expect("an empty span is replaced");
+        u.set_layer(0).expect("and merged back");
+    }
+    assert_eq!(u.set_layer(200).expect("room"), 0);
+    assert_eq!(u.layer(), MAX_LAYER, "clamped");
+    u.leaf(2, button(), RED).expect("fits");
+    u.set_layer(0).expect("room");
+    u.close().expect("balanced");
+    u.end_frame().expect("closed");
+    assert_eq!(u.layer_of(0), 0);
+    assert_eq!(u.layer_of(1), MAX_LAYER);
+    u.finish();
+    assert_eq!(u.quads()[0].layer, MAX_LAYER);
+}
+
+#[test]
+fn too_many_layer_changes_are_an_error_not_a_wrong_picture() {
+    ui!(u);
+    u.begin_frame(at(-1.0, -1.0, false), [400.0, 300.0]);
+    // Root level leaves, so the box table holds one per span.
+    let mut result = Ok(0);
+    for i in 0..MAX_LAYER_SPANS {
+        u.leaf(10 + i as u64, BoxSpec::leaf(), 0).expect("fits");
+        result = u.set_layer((i % 2) as u8 ^ 1);
+        if result.is_err() {
+            break;
+        }
+    }
+    assert_eq!(result, Err(UiError::TooManyLayerChanges));
+}
+
+#[test]
+fn a_new_frame_starts_on_layer_zero() {
+    ui!(u);
+    u.begin_frame(at(-1.0, -1.0, false), [400.0, 300.0]);
+    u.set_layer(2).expect("room");
+    u.end_frame().expect("closed");
+    u.finish();
+    u.begin_frame(at(-1.0, -1.0, false), [400.0, 300.0]);
+    assert_eq!(u.layer(), 0);
+    u.leaf(1, button(), RED).expect("fits");
+    u.end_frame().expect("closed");
+    assert_eq!(u.layer_of(0), 0);
 }

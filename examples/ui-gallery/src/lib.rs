@@ -100,10 +100,11 @@ pub enum Page {
     Input,
     Motion,
     List,
+    Layers,
 }
 
 impl Page {
-    pub const ALL: [Page; 5] = [Page::Shapes, Page::Type, Page::Input, Page::Motion, Page::List];
+    pub const ALL: [Page; 6] = [Page::Shapes, Page::Type, Page::Input, Page::Motion, Page::List, Page::Layers];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -112,6 +113,7 @@ impl Page {
             Page::Input => "Input",
             Page::Motion => "Motion",
             Page::List => "List",
+            Page::Layers => "Layers",
         }
     }
 
@@ -140,6 +142,8 @@ pub struct Demo {
     pub keys: [u32; 8],
     pub key_count: usize,
     pub caret: Option<pages::CaretPaint>,
+    /// The Layers page's dialog is open.
+    pub dialog: bool,
 }
 
 impl Default for Demo {
@@ -162,6 +166,7 @@ impl Default for Demo {
             keys: [0; 8],
             key_count: 0,
             caret: None,
+            dialog: true,
         }
     }
 }

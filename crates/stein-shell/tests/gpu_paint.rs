@@ -411,3 +411,136 @@ fn a_scene_pass_shows_under_the_quads() {
     }
     assert_eq!(g.gpu().validation_errors(), 0);
 }
+
+/// A frame built through stein-ui: a page with two labels, one under a
+/// dialog on layer 1 and one beside it, text pushed after the solve in page
+/// order. Returns the frame in paint order and the two label rects.
+fn dialog_frame(w: u32, h: u32) -> (Vec<Quad>, Rect, Rect) {
+    use stein_layout::{Axis, BoxSpec, Insets, LayoutStorage, Options, SizeSpec};
+    use stein_ui::draw::CustomRegion;
+    use stein_ui::{Input, Ui, UiStorage, WidgetState};
+    const N: usize = 16;
+    let blank = Quad::solid(Rect::default(), Rect::default(), 0);
+    let (mut key, mut parent, mut subtree, mut stack) =
+        ([0u64; N], [0u32; N], [0u32; N], [0u32; N]);
+    let (mut size, mut axis) = ([[SizeSpec::px(0.0); 2]; N], [Axis::X; N]);
+    let (mut measured, mut computed, mut content) =
+        ([[0.0f32; 2]; N], [[0.0f32; 2]; N], [[0.0f32; 2]; N]);
+    let (mut pad, mut opts) = ([Insets::ZERO; N], [Options::default(); N]);
+    let (mut rects, mut clips) = ([Rect::default(); N], [Rect::default(); N]);
+    let (mut skeys, mut stouched) = ([0u64; N], [0u32; N]);
+    let mut svalues: [Option<WidgetState>; N] = [None; N];
+    let (mut quads, mut prev) = ([blank; 64], [blank; 64]);
+    let region = CustomRegion {
+        key: 0,
+        rect: Rect::default(),
+        clip: Rect::default(),
+    };
+    let (mut custom, mut kstack, mut fill) = ([region; 1], [0u64; N], [0u32; N]);
+    let mut shape = [Shape::NONE; N];
+    let storage = UiStorage {
+        layout: LayoutStorage {
+            key: &mut key,
+            parent: &mut parent,
+            subtree_end: &mut subtree,
+            size: &mut size,
+            axis: &mut axis,
+            measured: &mut measured,
+            pad: &mut pad,
+            opts: &mut opts,
+            computed: &mut computed,
+            content: &mut content,
+            rect: &mut rects,
+            clip: &mut clips,
+            stack: &mut stack,
+        },
+        state_keys: &mut skeys,
+        state_values: &mut svalues,
+        state_touched: &mut stouched,
+        quads: &mut quads,
+        prev_quads: &mut prev,
+        custom: &mut custom,
+        key_stack: &mut kstack,
+        fill: &mut fill,
+        shape: &mut shape,
+    };
+    let mut ui = Ui::new(storage).unwrap();
+    ui.begin_frame(Input::default(), [w as f32, h as f32]);
+    let label = BoxSpec::leaf().w(SizeSpec::px(20.0)).h(SizeSpec::px(10.0));
+    ui.open(
+        1,
+        BoxSpec::container(Axis::Y).fill().pad(4.0).gap(30.0),
+        0xff10_2030,
+    )
+    .unwrap();
+    ui.leaf(2, label, 0).unwrap();
+    let covered = ui.last_index();
+    ui.leaf(3, label, 0).unwrap();
+    let beside = ui.last_index();
+    let base = ui.set_layer(1).unwrap();
+    let dialog = BoxSpec::leaf()
+        .w(SizeSpec::px(40.0))
+        .h(SizeSpec::px(24.0))
+        .floating([-4.0, -4.0]);
+    ui.leaf(4, dialog, 0xff20_c040).unwrap();
+    ui.shape(Shape::round(4));
+    ui.set_layer(base).unwrap();
+    ui.close().unwrap();
+    ui.end_frame().unwrap();
+    for i in [covered, beside] {
+        let (r, c) = ui.geometry_of(i).unwrap();
+        ui.push_quad(Quad::textured(r, c, 0xffff_ffff, [0.0, 0.0, 1.0, 1.0]).on(ui.layer_of(i)));
+    }
+    ui.finish();
+    let (under, side) = (
+        ui.geometry_of(covered).unwrap().0,
+        ui.geometry_of(beside).unwrap().0,
+    );
+    (ui.quads().to_vec(), under, side)
+}
+
+/// Text pushed after the solve stays under a dialog on a higher layer, in
+/// both painters, and the text beside the dialog still shows.
+#[test]
+fn a_dialog_covers_the_text_under_it_in_both_painters() {
+    let (w, h) = (64u32, 64u32);
+    let (quads, under, beside) = dialog_frame(w, h);
+    let coverage = [255u8; 16];
+    let atlas = Atlas {
+        pixels: &coverage,
+        size: [4, 4],
+        images: Images::NONE,
+    };
+    let all = [[0, 0, w, h]];
+    // A glyph maps texels one to one, so the 4 by 4 patch lands at the top left.
+    let at = |px: &[u32], r: Rect| {
+        px[(r.min[1] as u32 + 1) as usize * w as usize + r.min[0] as usize + 1] & 0xff_ffff
+    };
+    let mut soft = vec![0u32; (w * h) as usize];
+    paint_regions(Blend::Scalar, &mut soft, w as usize, &quads, &atlas, &all);
+    assert_eq!(
+        at(&soft, under),
+        0x20_c040,
+        "software: the dialog is over the text"
+    );
+    assert_eq!(
+        at(&soft, beside),
+        0xff_ffff,
+        "software: the text beside it shows"
+    );
+    let Some(mut g) = open() else { return };
+    let mut hard = vec![0u32; (w * h) as usize];
+    g.paint(&mut hard, w as usize, [w, h], &quads, &atlas, &all)
+        .unwrap();
+    assert_eq!(
+        at(&hard, under),
+        0x20_c040,
+        "gpu: the dialog is over the text"
+    );
+    assert_eq!(
+        at(&hard, beside),
+        0xff_ffff,
+        "gpu: the text beside it shows"
+    );
+    assert_eq!(g.gpu().validation_errors(), 0);
+}

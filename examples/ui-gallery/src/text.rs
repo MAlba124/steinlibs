@@ -7,7 +7,8 @@
 //! Labels are rows in a table filled while the frame is emitted, their text
 //! appended to one frame buffer, so a frame allocates nothing once the
 //! scratch vectors have grown. Glyphs are pushed after `end_frame`, when every
-//! rect is known, and take part in the damage diff like any quad.
+//! rect is known, on their box's layer, and take part in the damage diff like
+//! any quad.
 
 use stein_layout::{BoxSpec, Rect, SizeSpec};
 use stein_text::{AtlasConfig, MonoAtlas, PositionedGlyph, ShapedGlyph, Shaper};
@@ -222,10 +223,12 @@ impl Text {
                 return Ok(());
             };
             let body = &text[label.start as usize..label.end as usize];
+            // On the layer of its box, so a dialog's text sits with the dialog.
+            let layer = ui.layer_of(label.box_index);
             if label.wrap {
-                self.draw_wrapped(ui, body, label.style, rect, clip)
+                self.draw_wrapped(ui, body, label.style, rect, clip, layer)
             } else {
-                self.draw_line(ui, body, label.style, rect, clip)
+                self.draw_line_on(ui, body, label.style, rect, clip, layer)
             }
         });
         self.frame_text = text;
@@ -235,6 +238,19 @@ impl Text {
 
     /// One line at `rect`'s top left, elided when wider than `rect`.
     pub fn draw_line(&mut self, ui: &mut Ui<'_>, text: &str, style: Style, rect: Rect, clip: Rect) -> Result<(), GalleryError> {
+        self.draw_line_on(ui, text, style, rect, clip, 0)
+    }
+
+    /// [`Text::draw_line`] on `layer`.
+    pub fn draw_line_on(
+        &mut self,
+        ui: &mut Ui<'_>,
+        text: &str,
+        style: Style,
+        rect: Rect,
+        clip: Rect,
+        layer: u8,
+    ) -> Result<(), GalleryError> {
         self.shape(style, text);
         let room = rect.width() + 0.5;
         if stein_text::advance_of(&self.run) > room {
@@ -243,7 +259,7 @@ impl Text {
         self.glyphs.clear();
         self.atlas
             .place_sized(self.size_ids[style.size], &self.run, rect.min, &mut self.glyphs)?;
-        push_glyphs(ui, &self.glyphs, style.color, clip);
+        push_glyphs(ui, &self.glyphs, style.color, clip, layer);
         Ok(())
     }
 
@@ -264,7 +280,15 @@ impl Text {
         self.run.extend_from_slice(&self.dots);
     }
 
-    fn draw_wrapped(&mut self, ui: &mut Ui<'_>, text: &str, style: Style, rect: Rect, clip: Rect) -> Result<(), GalleryError> {
+    fn draw_wrapped(
+        &mut self,
+        ui: &mut Ui<'_>,
+        text: &str,
+        style: Style,
+        rect: Rect,
+        clip: Rect,
+        layer: u8,
+    ) -> Result<(), GalleryError> {
         self.shape(style, text);
         stein_text::classify(text, &self.run, &mut self.flags);
         let line_h = self.line_height(style);
@@ -276,7 +300,7 @@ impl Text {
                 .place_sized(size, line.glyphs(&self.run), [rect.min[0], y], &mut self.glyphs)?;
             y += line_h;
         }
-        push_glyphs(ui, &self.glyphs, style.color, clip);
+        push_glyphs(ui, &self.glyphs, style.color, clip, layer);
         Ok(())
     }
 }
@@ -293,13 +317,13 @@ fn shape_into(shapers: &mut [Shaper<'static>], style: Style, text: &str, out: &m
     }
 }
 
-fn push_glyphs(ui: &mut Ui<'_>, glyphs: &[PositionedGlyph], color: u32, clip: Rect) {
+fn push_glyphs(ui: &mut Ui<'_>, glyphs: &[PositionedGlyph], color: u32, clip: Rect, layer: u8) {
     for g in glyphs {
         let rect = Rect {
             min: [g.dst[0], g.dst[1]],
             max: [g.dst[0] + g.dst[2], g.dst[1] + g.dst[3]],
         };
-        ui.push_quad(Quad::textured(rect, clip, color, g.uv));
+        ui.push_quad(Quad::textured(rect, clip, color, g.uv).on(layer));
     }
 }
 

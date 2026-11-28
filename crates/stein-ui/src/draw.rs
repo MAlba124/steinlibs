@@ -2,7 +2,16 @@
 //!
 //! Every visible box becomes a [`Quad`] carrying its own scissor rect, because
 //! layout already computed one per box and a flat list is what a GPU backend wants
-//! to batch. Painter order is emission order.
+//! to batch. Painter order is layer first, then emission order within a layer.
+//!
+//! # Layers
+//!
+//! Every quad carries a [`Quad::layer`]. Boxes take the layer that was current
+//! when they were emitted, see `Ui::set_layer`, and quads pushed after the solve
+//! carry whatever the caller put in them. `Ui::finish` orders the list by layer
+//! with a stable counting pass folded into the copy it already makes for the
+//! damage diff, so a dialog's boxes and text both sit above the page beneath,
+//! text included, in every painter. A frame on one layer pays nothing extra.
 //!
 //! # Why there is an escape hatch
 //!
@@ -39,7 +48,15 @@ pub struct Quad {
     /// Rounded corners and stroke. [`Shape::NONE`] is a plain rect, which keeps
     /// the exact pixel snapping solid quads always had. Glyphs ignore it.
     pub shape: Shape,
+    /// Paints above every lower layer, whatever the push order. Clamped to
+    /// [`MAX_LAYER`] when pushed.
+    pub layer: u8,
 }
+
+/// The highest layer. Anything above paints on it.
+pub const MAX_LAYER: u8 = 15;
+/// Number of layers, one counter each in the draw list.
+pub const LAYERS: usize = MAX_LAYER as usize + 1;
 
 /// The outline of a solid or image quad.
 ///
@@ -97,6 +114,7 @@ impl Quad {
             uv: [0.0; 4],
             image: false,
             shape: Shape::NONE,
+            layer: 0,
         }
     }
 
@@ -110,6 +128,7 @@ impl Quad {
             uv,
             image: false,
             shape: Shape::NONE,
+            layer: 0,
         }
     }
 
@@ -123,6 +142,7 @@ impl Quad {
             uv,
             image: true,
             shape: Shape::NONE,
+            layer: 0,
         }
     }
 
@@ -130,6 +150,13 @@ impl Quad {
     #[inline]
     pub const fn shaped(mut self, shape: Shape) -> Self {
         self.shape = shape;
+        self
+    }
+
+    /// The same quad on `layer`.
+    #[inline]
+    pub const fn on(mut self, layer: u8) -> Self {
+        self.layer = layer;
         self
     }
 
@@ -184,6 +211,10 @@ pub struct DrawList<'a> {
     /// Quads that did not fit. Silently dropping them would make a capacity bug
     /// look like a rendering bug.
     dropped: u32,
+    /// Quads per layer, what the ordering pass turns into offsets.
+    counts: [u32; LAYERS],
+    /// Bit per layer holding any quad.
+    used: u16,
 }
 
 impl<'a> DrawList<'a> {
@@ -192,12 +223,16 @@ impl<'a> DrawList<'a> {
             quads,
             len: 0,
             dropped: 0,
+            counts: [0; LAYERS],
+            used: 0,
         }
     }
 
     pub fn clear(&mut self) {
         self.len = 0;
         self.dropped = 0;
+        self.counts = [0; LAYERS];
+        self.used = 0;
     }
 
     pub fn len(&self) -> usize {
@@ -219,7 +254,7 @@ impl<'a> DrawList<'a> {
     /// Append, culling anything the scissor removes entirely. Returns false when
     /// the quad was refused for want of space, which the caller may want to know
     /// about and which [`DrawList::dropped`] also records.
-    pub fn push(&mut self, q: Quad) -> bool {
+    pub fn push(&mut self, mut q: Quad) -> bool {
         if !q.visible() {
             return true;
         }
@@ -227,6 +262,11 @@ impl<'a> DrawList<'a> {
             self.dropped += 1;
             return false;
         }
+        if q.layer > MAX_LAYER {
+            q.layer = MAX_LAYER;
+        }
+        self.counts[q.layer as usize] += 1;
+        self.used |= 1 << q.layer;
         self.quads[self.len as usize] = q;
         self.len += 1;
         true
@@ -234,6 +274,24 @@ impl<'a> DrawList<'a> {
 
     pub fn quads(&self) -> &[Quad] {
         &self.quads[..self.len as usize]
+    }
+
+    /// Quads per layer this frame.
+    pub fn layer_counts(&self) -> &[u32; LAYERS] {
+        &self.counts
+    }
+
+    /// More than one layer holds quads, so push order is not paint order.
+    pub fn layered(&self) -> bool {
+        self.used.count_ones() > 1
+    }
+
+    /// Replace the quads with `sorted`, the same quads in paint order.
+    pub(crate) fn overwrite(&mut self, sorted: &[Quad]) {
+        let n = self.len();
+        if sorted.len() == n {
+            self.quads[..n].copy_from_slice(sorted);
+        }
     }
 }
 
@@ -436,6 +494,47 @@ pub fn damage(prev: &[Quad], next: &[Quad]) -> Damage {
         acc.add(visible_rect(*q));
     }
     acc
+}
+
+/// Diff `next` in layer order against `prev`, writing each quad into its
+/// sorted slot of `prev` as it goes, so `prev[..next.len()]` ends as this
+/// frame in paint order. Each slot is read once before it is written, which
+/// is what lets the diff and the ordering share one pass. `counts` is quads
+/// per layer in `next`. Returns the damage, or `None` when `prev` is shorter
+/// than `next` or `counts` does not add up to it.
+pub fn damage_by_layer(
+    prev: &mut [Quad],
+    prev_len: usize,
+    next: &[Quad],
+    counts: &[u32; LAYERS],
+) -> Option<Damage> {
+    let total: usize = counts.iter().map(|c| *c as usize).sum();
+    if prev.len() < next.len() || total != next.len() {
+        return None;
+    }
+    let mut offsets = [0u32; LAYERS];
+    let mut run = 0;
+    for (offset, count) in offsets.iter_mut().zip(counts) {
+        *offset = run;
+        run += count;
+    }
+    let mut acc = Damage::new();
+    for q in next {
+        let layer = (q.layer as usize).min(LAYERS - 1);
+        let at = offsets[layer] as usize;
+        offsets[layer] += 1;
+        if at >= prev_len {
+            acc.add(visible_rect(*q));
+        } else if prev[at] != *q {
+            acc.add(visible_rect(prev[at]));
+            acc.add(visible_rect(*q));
+        }
+        prev[at] = *q;
+    }
+    for q in prev.iter().take(prev_len).skip(next.len()) {
+        acc.add(visible_rect(*q));
+    }
+    Some(acc)
 }
 
 fn visible_rect(q: Quad) -> Rect {
@@ -888,5 +987,113 @@ mod damage_tests {
                 d.rects()
             );
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod layer_tests {
+    use super::*;
+    use std::vec::Vec;
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+    }
+
+    fn frame(rng: &mut Rng, n: usize) -> Vec<Quad> {
+        (0..n)
+            .map(|_| {
+                let x = (rng.next() % 40) as f32 * 10.0;
+                let y = (rng.next() % 30) as f32 * 10.0;
+                let r = Rect {
+                    min: [x, y],
+                    max: [x + 12.0, y + 12.0],
+                };
+                let color = (rng.next() % 3) as u32;
+                Quad::solid(r, r, color).on((rng.next() % 4) as u8)
+            })
+            .collect()
+    }
+
+    fn counts(quads: &[Quad]) -> [u32; LAYERS] {
+        let mut out = [0; LAYERS];
+        for q in quads {
+            out[q.layer as usize] += 1;
+        }
+        out
+    }
+
+    fn stable_sorted(quads: &[Quad]) -> Vec<Quad> {
+        let mut out = quads.to_vec();
+        out.sort_by_key(|q| q.layer);
+        out
+    }
+
+    /// The ordering pass leaves `prev` as a stable sort of the frame, and
+    /// every quad that differs from last frame's at its painted position is
+    /// inside the damage.
+    #[test]
+    fn the_ordering_pass_is_a_stable_sort_and_its_damage_covers_every_change() {
+        let mut rng = Rng(0x00c0_ffee_1234);
+        let mut prev = std::vec![Quad::solid(Rect::default(), Rect::default(), 0); 256];
+        let mut prev_len = 0;
+        for round in 0..200 {
+            let len = (rng.next() % 200) as usize;
+            let next = frame(&mut rng, len);
+            let old = prev[..prev_len].to_vec();
+            let damage = damage_by_layer(&mut prev, prev_len, &next, &counts(&next)).expect("fits");
+            let want = stable_sorted(&next);
+            assert_eq!(&prev[..next.len()], &want[..], "round {round}");
+            let covered =
+                |r: Rect| r.width() <= 0.0 || damage.rects().iter().any(|e| covers(*e, r));
+            for (i, q) in want.iter().enumerate() {
+                if old.get(i) != Some(q) {
+                    assert!(covered(visible_rect(*q)), "round {round} new quad {i}");
+                    if let Some(o) = old.get(i) {
+                        assert!(covered(visible_rect(*o)), "round {round} old quad {i}");
+                    }
+                }
+            }
+            for (i, o) in old.iter().enumerate().skip(want.len()) {
+                assert!(covered(visible_rect(*o)), "round {round} gone quad {i}");
+            }
+            prev_len = next.len();
+        }
+    }
+
+    #[test]
+    fn counts_that_disagree_with_the_frame_are_refused() {
+        let mut rng = Rng(7);
+        let next = frame(&mut rng, 10);
+        let mut prev = std::vec![Quad::solid(Rect::default(), Rect::default(), 0); 10];
+        let mut wrong = counts(&next);
+        wrong[0] += 1;
+        assert!(damage_by_layer(&mut prev, 0, &next, &wrong).is_none());
+        assert!(damage_by_layer(&mut prev[..5], 0, &next, &counts(&next)).is_none());
+    }
+
+    #[test]
+    fn a_layer_past_the_top_is_clamped_when_pushed() {
+        let r = Rect {
+            min: [0.0, 0.0],
+            max: [4.0, 4.0],
+        };
+        let mut buf = [Quad::solid(r, r, 0); 4];
+        let mut list = DrawList::new(&mut buf);
+        list.push(Quad::solid(r, r, 1).on(200));
+        assert!(!list.layered(), "one layer");
+        list.push(Quad::solid(r, r, 2));
+        assert!(list.layered());
+        assert_eq!(list.quads()[0].layer, MAX_LAYER);
+        assert_eq!(list.layer_counts()[MAX_LAYER as usize], 1);
+        list.clear();
+        assert!(!list.layered());
     }
 }

@@ -18,8 +18,24 @@
 //! ui.close()?;
 //! ui.end_frame()?;             // solve layout, build quads for styled boxes
 //! ui.push_quad(..);            // whatever the application draws itself
-//! let frame = ui.finish();     // diff the whole draw list, decide to present
+//! let frame = ui.finish();     // order by layer, diff, decide to present
 //! if frame.needs_present { present(ui.quads()) }
+//! ```
+//!
+//! # Layers
+//!
+//! A dialog, menu or toast has to cover the page under it, text included,
+//! but text is pushed after the solve. [`Ui::set_layer`] puts every box
+//! emitted after it on a layer, and a quad pushed later names its own with
+//! [`Quad::on`], usually [`Ui::layer_of`] the box it paints into. Paint order
+//! is layer first, emission order within one, and hit testing agrees.
+//!
+//! ```text
+//! let base = ui.set_layer(1)?;   // the dialog and everything in it
+//! dialog(ui)?;
+//! ui.set_layer(base)?;
+//! ui.end_frame()?;
+//! ui.push_quad(glyph.on(ui.layer_of(label_box)));
 //! ```
 //!
 //! # The one honest lag
@@ -58,7 +74,7 @@ extern crate std;
 pub mod draw;
 pub mod key;
 
-use draw::{CustomRegion, Damage, DrawList, Quad, Shape};
+use draw::{CustomRegion, Damage, DrawList, MAX_LAYER, Quad, Shape};
 use stein_core::keyed::{KeyedError, KeyedStore};
 use stein_layout::{BoxSpec, BoxTable, LayoutError, LayoutStorage, Rect};
 
@@ -397,6 +413,8 @@ pub enum UiError {
     /// The quad and previous-quad buffers must match, since one is diffed
     /// against the other.
     MismatchedQuadBuffers,
+    /// More layer changes in one frame than [`MAX_LAYER_SPANS`].
+    TooManyLayerChanges,
 }
 
 impl From<LayoutError> for UiError {
@@ -483,6 +501,12 @@ pub struct Ui<'a> {
     repaint_requested: bool,
     /// Where the incremental state sweep resumes next frame.
     sweep_cursor: usize,
+    /// Layer new boxes go on.
+    layer: u8,
+    /// Where the layer changed, by box index, ascending. The first always
+    /// starts at box 0. Kept until the next frame's hit test has read it.
+    spans: [LayerSpan; MAX_LAYER_SPANS],
+    span_len: u32,
     /// Which widget keyboard input goes to. Survives frames, like any other
     /// identity in this design.
     focused: Option<u64>,
@@ -500,6 +524,16 @@ const MAX_CUSTOM_TRACKED: usize = 64;
 /// Focusable widgets per frame. A form with more than this many fields is a
 /// design problem before it is a capacity one.
 const MAX_FOCUSABLES: usize = 128;
+
+/// Layer changes per frame. An overlay costs two, one in and one back out.
+pub const MAX_LAYER_SPANS: usize = 64;
+
+/// Boxes from `first` on, up to the next span, sit on `layer`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LayerSpan {
+    first: u32,
+    layer: u8,
+}
 
 impl<'a> Ui<'a> {
     pub fn new(s: UiStorage<'a>) -> Result<Self, UiError> {
@@ -536,6 +570,9 @@ impl<'a> Ui<'a> {
             animating: false,
             repaint_requested: false,
             sweep_cursor: 0,
+            layer: 0,
+            spans: [LayerSpan::default(); MAX_LAYER_SPANS],
+            span_len: 1,
             focused: None,
             focusables: [0; MAX_FOCUSABLES],
             focusable_count: 0,
@@ -548,7 +585,7 @@ impl<'a> Ui<'a> {
     pub fn begin_frame(&mut self, input: Input, viewport: [f32; 2]) {
         // The box table still holds the previous frame, which is the only
         // geometry that exists at this point. See the module note on the lag.
-        self.hot = self.boxes.hit(input.pointer);
+        self.hot = self.hit(input.pointer);
 
         let down = input.pointer_down;
         self.pressed = None;
@@ -603,6 +640,73 @@ impl<'a> Ui<'a> {
         self.last_box = u32::MAX;
         self.focusable_count = 0;
         self.focus_moved = false;
+        self.layer = 0;
+        self.spans[0] = LayerSpan::default();
+        self.span_len = 1;
+    }
+
+    /// Topmost box under `p` on the highest layer that has one. One table
+    /// scan when the frame used a single layer.
+    fn hit(&self, p: [f32; 2]) -> Option<u64> {
+        let spans = &self.spans[..self.span_len as usize];
+        let top = spans.iter().map(|s| s.layer).max().unwrap_or(0);
+        if spans.iter().all(|s| s.layer == top) {
+            return self.boxes.hit(p);
+        }
+        let len = self.boxes.len() as u32;
+        let end_of = |at: usize| spans.get(at + 1).map_or(len, |s| s.first);
+        for layer in (0..=top).rev() {
+            let found = (0..spans.len())
+                .rev()
+                .filter(|at| spans[*at].layer == layer)
+                .find_map(|at| self.boxes.hit_in(p, spans[at].first, end_of(at)));
+            if found.is_some() {
+                return found;
+            }
+        }
+        None
+    }
+
+    /// Put every box emitted from here on `layer`, and return the layer it
+    /// replaces so a scope can put it back. Higher layers paint above lower
+    /// ones, text pushed after the solve included when it carries the layer,
+    /// and take the pointer first. Layers past [`MAX_LAYER`] are clamped. The
+    /// frame starts on 0.
+    pub fn set_layer(&mut self, layer: u8) -> Result<u8, UiError> {
+        let layer = layer.min(MAX_LAYER);
+        let was = self.layer;
+        if layer == was {
+            return Ok(was);
+        }
+        let first = self.boxes.len() as u32;
+        let n = self.span_len as usize;
+        if self.spans[n - 1].first == first {
+            // Nothing was emitted on the replaced layer, so its span goes.
+            self.spans[n - 1].layer = layer;
+            if n > 1 && self.spans[n - 2].layer == layer {
+                self.span_len -= 1;
+            }
+        } else if n >= MAX_LAYER_SPANS {
+            return Err(UiError::TooManyLayerChanges);
+        } else {
+            self.spans[n] = LayerSpan { first, layer };
+            self.span_len += 1;
+        }
+        self.layer = layer;
+        Ok(was)
+    }
+
+    /// The layer new boxes go on.
+    pub fn layer(&self) -> u8 {
+        self.layer
+    }
+
+    /// The layer box `i` was emitted on, what a quad painted into it after
+    /// the solve should carry.
+    pub fn layer_of(&self, i: u32) -> u8 {
+        let spans = &self.spans[..self.span_len as usize];
+        let at = spans.partition_point(|s| s.first <= i);
+        spans[at.saturating_sub(1)].layer
     }
 
     /// Register a widget as able to take keyboard focus, and report whether it
@@ -912,12 +1016,8 @@ impl<'a> Ui<'a> {
     ///
     /// Call after pushing whatever the application draws itself.
     pub fn finish(&mut self) -> FrameResult {
-        let damage = draw::damage(
-            &self.prev_quads[..self.prev_len as usize],
-            self.draw.quads(),
-        );
+        let damage = self.diff_and_remember();
         let dropped = self.draw.dropped();
-        self.remember_frame();
         self.sweep_state();
 
         FrameResult {
@@ -966,7 +1066,13 @@ impl<'a> Ui<'a> {
 
     fn build_quads(&mut self) {
         let custom = &self.custom_box[..self.custom_len as usize];
+        let spans = &self.spans[..self.span_len as usize];
+        let (mut next_span, mut layer) = (0, 0);
         for i in 0..self.boxes.len() as u32 {
+            while next_span < spans.len() && spans[next_span].first <= i {
+                layer = spans[next_span].layer;
+                next_span += 1;
+            }
             if custom.contains(&i) {
                 continue;
             }
@@ -980,7 +1086,8 @@ impl<'a> Ui<'a> {
                 continue;
             };
             let shape = self.shape.get(i as usize).copied().unwrap_or(Shape::NONE);
-            self.draw.push(Quad::solid(rect, clip, fill).shaped(shape));
+            self.draw
+                .push(Quad::solid(rect, clip, fill).shaped(shape).on(layer));
         }
     }
 
@@ -994,10 +1101,25 @@ impl<'a> Ui<'a> {
         self.sweep_cursor = next;
     }
 
-    fn remember_frame(&mut self) {
+    /// Diff this frame against the last and keep it for the next. A frame
+    /// on several layers is put in paint order on the way, in the copy that
+    /// keeps it, and the draw list takes the ordered copy back.
+    fn diff_and_remember(&mut self) -> Damage {
         let n = self.draw.len();
-        self.prev_quads[..n].copy_from_slice(self.draw.quads());
+        let prev_len = self.prev_len as usize;
         self.prev_len = n as u32;
+        if self.draw.layered() {
+            let counts = *self.draw.layer_counts();
+            let ordered =
+                draw::damage_by_layer(self.prev_quads, prev_len, self.draw.quads(), &counts);
+            if let Some(damage) = ordered {
+                self.draw.overwrite(&self.prev_quads[..n]);
+                return damage;
+            }
+        }
+        let damage = draw::damage(&self.prev_quads[..prev_len], self.draw.quads());
+        self.prev_quads[..n].copy_from_slice(self.draw.quads());
+        damage
     }
 
     /// Regions the application still has to paint. Valid after `end_frame`.
@@ -1005,10 +1127,10 @@ impl<'a> Ui<'a> {
         &self.custom[..self.custom_len as usize]
     }
 
-    /// Append to this frame's draw list. For filling custom regions after
-    /// `end_frame`; these land above every styled box, so a popup over a custom
-    /// region has to be drawn by the application too. A layer index per quad with
-    /// a counting sort is the fix when that starts to bite.
+    /// Append to this frame's draw list, for text, icons and custom regions
+    /// after `end_frame`. The quad paints above every box on its layer and
+    /// below every box on a higher one, so give it the layer of the box it
+    /// belongs to with [`Quad::on`] and [`Ui::layer_of`].
     pub fn push_quad(&mut self, q: Quad) -> bool {
         self.draw.push(q)
     }
