@@ -16,7 +16,7 @@
 use stein_layout::{Axis, BoxSpec, SizeSpec};
 use stein_theme::Theme;
 use stein_ui::key::{hash_str, seeded};
-use stein_ui::{Response, Ui};
+use stein_ui::{Response, Ui, WheelRoom};
 
 use crate::WidgetError;
 use crate::util::{clampf, fmax, fmin, load, store};
@@ -134,8 +134,8 @@ impl Tabs {
         if !offset.is_finite() {
             offset = 0.0;
         }
-        if style.scrollable && view.contains(ui.input().pointer) {
-            offset -= ui.input().wheel[1] / stein_ui::WHEEL_NOTCH * style.wheel_step;
+        if style.scrollable {
+            offset -= ui.peek_wheel(key)[1] / stein_ui::WHEEL_NOTCH * style.wheel_step;
         }
         st.user[OFFSET] = u64::from(fmax(offset, 0.0).to_bits());
         store(ui, key, st)?;
@@ -258,6 +258,8 @@ impl Tabs {
         st.user[OFFSET] = u64::from(offset.to_bits());
         st.user[REVEALED] = mark;
         store(ui, self.key, st)?;
+        // The vertical wheel moves the strip sideways, so the room is on y.
+        ui.offer_wheel(self.key, WheelRoom::along(1, offset, max))?;
         if settled {
             return Ok(());
         }

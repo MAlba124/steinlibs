@@ -583,6 +583,91 @@ fn nested_areas_give_the_wheel_to_the_inner_one_until_it_ends() {
     );
 }
 
+/// A 400x300 page holding a 200 wide bar of six 90 wide tabs at the top, a
+/// 400x100 text view of 1000 lines under it and rows to overflow. With
+/// `overlay` a shroud on layer 1 covers it all. Returns the page offset, the
+/// tabs offset and the text view's vertical offset.
+fn mixed_frame(u: &mut Ui, input: Input, overlay: bool) -> (f32, f32, f32) {
+    u.begin_frame(input, [400.0, 300.0]);
+    let size = [SizeSpec::px(400.0), SizeSpec::px(300.0)];
+    let page = ScrollArea::begin(u, SKEY, Axis::Y, size, instant()).expect("begin");
+    u.open(LKEY, BoxSpec::container(Axis::Y).w(SizeSpec::grow()), 0)
+        .expect("column");
+    let mut tabs = Tabs::begin(u, TBKEY, SizeSpec::px(200.0), TabsStyle::default()).expect("tabs");
+    for i in 0..6u64 {
+        tabs.item(u, i, 90.0).expect("tab");
+    }
+    let tabs_offset = tabs.offset();
+    tabs.end(u).expect("tabs end");
+    let size = [SizeSpec::px(400.0), SizeSpec::px(100.0)];
+    let style = TextViewStyle::default();
+    let text = TextView::begin(u, VKEY, size, 1_000, 40, metrics(), style).expect("text");
+    let text_offset = text.offset()[1];
+    text.end(u).expect("text end");
+    for i in 0..10u64 {
+        let row = BoxSpec::leaf().w(SizeSpec::grow()).h(SizeSpec::px(50.0));
+        u.leaf(indexed(LKEY, hash_str("row"), i), row, 0xff33_3344)
+            .expect("row");
+    }
+    if overlay {
+        let base = u.set_layer(1).expect("layer");
+        let shroud = BoxSpec::leaf()
+            .w(SizeSpec::px(400.0))
+            .h(SizeSpec::px(300.0))
+            .floating([0.0, 0.0]);
+        u.leaf(hash_str("shroud"), shroud, 0x8000_0000)
+            .expect("shroud");
+        u.set_layer(base).expect("layer");
+    }
+    u.close().expect("column");
+    let page = page.end(u).expect("end");
+    u.end_frame().expect("closed");
+    u.finish();
+    (page.offset(), tabs_offset, text_offset)
+}
+
+#[test]
+fn tabs_and_a_text_view_in_a_page_take_the_wheel_before_it() {
+    ui!(u);
+    let tab_y = TabsStyle::default().height * 0.5;
+    let text_y = TabsStyle::default().height + 50.0;
+    for _ in 0..3 {
+        mixed_frame(&mut u, at(100.0, tab_y, false), false);
+    }
+    let (page, _, text) = mixed_frame(&mut u, wheeled(200.0, text_y, -1.0), false);
+    assert_eq!((page, text), (0.0, 30.0), "three lines a notch");
+    mixed_frame(&mut u, wheeled(100.0, tab_y, -1.0), false);
+    let (page, tabs, _) = mixed_frame(&mut u, at(100.0, tab_y, false), false);
+    assert_eq!(page, 0.0, "the tabs took it");
+    assert_eq!(tabs, 60.0, "one notch of the bar");
+    // Once the tabs cannot move further the page takes the next notch.
+    let mut last = (0.0, 0.0, 0.0);
+    for _ in 0..20 {
+        last = mixed_frame(&mut u, wheeled(100.0, tab_y, -1.0), false);
+        if last.0 > 0.0 {
+            break;
+        }
+    }
+    let (page, tabs, text) = last;
+    assert_eq!(page, 60.0, "one notch of the page");
+    assert!(tabs > 60.0, "the tabs went first, {tabs}");
+    assert_eq!(text, 30.0);
+}
+
+#[test]
+fn an_overlay_takes_the_wheel_from_tabs_and_a_text_view() {
+    ui!(u);
+    let tab_y = TabsStyle::default().height * 0.5;
+    let text_y = TabsStyle::default().height + 50.0;
+    for _ in 0..3 {
+        mixed_frame(&mut u, at(100.0, tab_y, true), true);
+    }
+    mixed_frame(&mut u, wheeled(100.0, tab_y, -1.0), true);
+    mixed_frame(&mut u, wheeled(200.0, text_y, -1.0), true);
+    let (page, tabs, text) = mixed_frame(&mut u, at(200.0, text_y, false), true);
+    assert_eq!((page, tabs, text), (0.0, 0.0, 0.0));
+}
+
 // An 800x600 splitter with a filled leaf in each pane.
 
 const PKEY: u64 = 0x77;

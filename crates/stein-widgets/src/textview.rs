@@ -19,7 +19,7 @@
 use stein_layout::{Axis, BoxSpec, Rect, SizeSpec};
 use stein_theme::Theme;
 use stein_ui::key::{child, hash_str};
-use stein_ui::{Ui, keys};
+use stein_ui::{Ui, WheelRoom, keys};
 
 use crate::WidgetError;
 use crate::scroll::ScrollStyle;
@@ -257,17 +257,18 @@ impl TextView {
     }
 
     fn interact(&mut self, ui: &mut Ui) -> Result<(), WidgetError> {
-        let input = ui.input();
         let mut st = load(ui, self.key)?;
         self.offset = st.scroll;
         self.anchor = Caret::unpack(st.user[0]);
         self.head = Caret::unpack(st.user[1]);
         self.has_sel = st.user[2] & HAS_SEL != 0;
-        let inside = self.view.contains(input.pointer);
-        if inside {
-            self.offset[1] -= input.wheel[1] / stein_ui::WHEEL_NOTCH * self.style.wheel_lines * self.m.line_h;
-            self.offset[0] -= input.wheel[0] / stein_ui::WHEEL_NOTCH * self.style.wheel_lines * self.m.advance;
-        }
+        // The viewport is a leaf drawn into, so it is hot exactly when the
+        // pointer is on it and nothing on a higher layer covers it.
+        let inside = ui.peek_hovered(k_vp(self.key));
+        let wheel = ui.peek_wheel(self.key);
+        self.offset[1] -= wheel[1] / stein_ui::WHEEL_NOTCH * self.style.wheel_lines * self.m.line_h;
+        self.offset[0] -=
+            wheel[0] / stein_ui::WHEEL_NOTCH * self.style.wheel_lines * self.m.advance;
         self.drag_thumbs(ui, &mut st)?;
         if self.style.selectable {
             self.select(ui, &mut st, inside)?;
@@ -278,6 +279,11 @@ impl TextView {
         let max = self.max_scroll();
         self.offset[0] = clampf(self.offset[0], 0.0, max[0]);
         self.offset[1] = clampf(self.offset[1], 0.0, max[1]);
+        let room = WheelRoom {
+            start: [self.offset[0] > 0.0, self.offset[1] > 0.0],
+            end: [self.offset[0] < max[0], self.offset[1] < max[1]],
+        };
+        ui.offer_wheel(self.key, room)?;
         self.resolve_visible();
         st.scroll = self.offset;
         st.user[0] = self.anchor.pack();
