@@ -20,6 +20,7 @@ pub mod split;
 pub mod table;
 pub mod tabs;
 pub mod textview;
+pub mod vgrid;
 pub mod vlist;
 
 pub use field::{Cursor, Edit, Field, FieldStyle, field};
@@ -28,6 +29,7 @@ pub use split::{Splitter, SplitterStyle};
 pub use table::{Column, ColumnWidth, MAX_COLUMNS, Sort, Table, TableStyle};
 pub use tabs::{TabResponse, Tabs, TabsResult, TabsStyle};
 pub use textview::{Caret, LineRange, SelectionRects, TextMetrics, TextView, TextViewStyle};
+pub use vgrid::{GridLayout, GridSpec, GridWindow, VirtualGrid};
 pub use vlist::{VirtualList, VirtualRange};
 
 use stein_ui::UiError;
@@ -58,6 +60,10 @@ pub enum WidgetError {
     FieldInsetNegative,
     /// A text field's length past its buffer's capacity.
     FieldLengthOutOfRange,
+    /// A grid cell with a zero or negative minimum width.
+    CellNotPositive,
+    /// A negative gap or caption on a grid.
+    GridInsetNegative,
 }
 
 impl From<UiError> for WidgetError {
