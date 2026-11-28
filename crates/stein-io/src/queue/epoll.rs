@@ -125,6 +125,7 @@ impl Queue {
             | Op::Statx { .. }
             | Op::Rename { .. }
             | Op::Unlink { .. }
+            | Op::Mkdir { .. }
             | Op::Fsync { .. }
             | Op::SyncFileRange { .. }
             | Op::Fadvise { .. }
@@ -882,6 +883,7 @@ fn file(op: &Op) -> i32 {
             to,
         } => sys::rename(from_dir, from, to_dir, to),
         Op::Unlink { dir, path, rmdir } => sys::unlink(dir, path, rmdir),
+        Op::Mkdir { dir, path, mode } => sys::mkdir(dir, path, mode),
         Op::Fsync { fd, data_only } => sys::fsync(raw(fd), data_only),
         Op::SyncFileRange { fd, at, len, flags } => sys::sync_range(raw(fd), at, len, flags),
         Op::Fadvise {
@@ -908,6 +910,7 @@ mod sys {
     use std::net::SocketAddr;
     use std::os::fd::RawFd;
 
+    use rustix::fs::Mode;
     use rustix::net::SocketAddrAny;
     use rustix::net::addr::SocketAddrStorage;
 
@@ -1282,6 +1285,10 @@ mod sys {
     pub(super) fn unlink(dir: RawFd, p: Mem, rmdir: bool) -> i32 {
         let flags = if rmdir { libc::AT_REMOVEDIR } else { 0 };
         retry(|| unsafe { libc::unlinkat(dir, path(p), flags) } as isize)
+    }
+
+    pub(super) fn mkdir(dir: RawFd, p: Mem, mode: Mode) -> i32 {
+        retry(|| unsafe { libc::mkdirat(dir, path(p), mode.bits() as libc::mode_t) } as isize)
     }
 
     pub(super) fn close(fd: RawFd) -> i32 {

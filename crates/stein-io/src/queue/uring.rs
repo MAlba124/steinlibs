@@ -656,6 +656,9 @@ fn encode_path(
                 .flags(at)
                 .build()
         }
+        Op::Mkdir { dir, path, mode } => opcode::MkDirAt::new(types::Fd(dir), cstr(path))
+            .mode(mode.bits() as libc::mode_t)
+            .build(),
         _ => return Err(IoError::Unsupported),
     };
     Ok(e.user_data(key.0).flags(flags))

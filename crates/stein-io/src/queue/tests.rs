@@ -119,6 +119,7 @@ both!(
     a_ring_from_the_store_takes_receives,
     the_descriptor_signals_a_due_timeout,
     a_file_is_written_read_stat_renamed_and_unlinked,
+    a_directory_is_made_and_removed,
     a_connection_carries_bytes_and_its_end,
     datagrams_carry_their_source,
     timeouts_fire_in_order_and_a_cancelled_one_says_so,
@@ -137,6 +138,35 @@ both!(
     punted_reads_land_where_they_were_asked,
     a_punted_push_lands_alone_and_in_a_chain,
 );
+
+fn a_directory_is_made_and_removed(want: Want) {
+    let mut q = queue(want);
+    let d = tmp("dir", want);
+    let _ = std::fs::remove_dir_all(&d);
+    let mut p = path(&d);
+    let make = |p: &mut Vec<u8>| Op::Mkdir {
+        dir: crate::CWD,
+        path: mem(p),
+        mode: Mode::from_raw_mode(0o700),
+    };
+    assert_eq!(one(&mut q, make(&mut p), 1).result(), Ok(0));
+    assert!(std::fs::metadata(&d).expect("made").is_dir());
+    assert_eq!(one(&mut q, make(&mut p), 2).result(), Err(Errno::EXIST));
+    let gone = Op::Unlink {
+        dir: crate::CWD,
+        path: mem(&mut p),
+        rmdir: true,
+    };
+    assert_eq!(one(&mut q, gone, 3).result(), Ok(0));
+    let mut bare = *b"no terminator";
+    let bad = Op::Mkdir {
+        dir: crate::CWD,
+        path: mem(&mut bare),
+        mode: Mode::empty(),
+    };
+    assert!(q.push(bad, 4).is_err(), "a path is a terminated string");
+    assert_eq!(q.in_flight(), 0);
+}
 
 fn a_file_is_written_read_stat_renamed_and_unlinked(want: Want) {
     let mut q = queue(want);

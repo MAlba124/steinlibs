@@ -40,6 +40,7 @@ pub enum Kind {
     Truncate,
     Rename,
     Unlink,
+    Mkdir,
     /// Read directory names into a region. Blocks the caller.
     List,
     /// Read a file into a region range.
@@ -200,6 +201,7 @@ impl fmt::Display for Kind {
             Kind::Truncate => "truncate",
             Kind::Rename => "rename",
             Kind::Unlink => "unlink",
+            Kind::Mkdir => "mkdir",
             Kind::List => "list",
             Kind::ReadMem => "readmem",
             Kind::WriteMem => "writemem",

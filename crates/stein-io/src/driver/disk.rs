@@ -544,6 +544,20 @@ impl Io {
         Ok(id)
     }
 
+    /// `mkdirat`, `path` against `dir`. Completes with `Ok(0)`, `EEXIST` when the
+    /// name is taken. Needs kernel 5.15 on the ring.
+    pub fn mkdir(&mut self, dir: RawFd, path: &[u8], mode: Mode) -> Result<OpId, IoError> {
+        self.call(|io| io.mkdir_in(dir, path, mode))
+    }
+
+    fn mkdir_in(&mut self, dir: RawFd, path: &[u8], mode: Mode) -> Result<OpId, IoError> {
+        let bid = self.path_buf(path, 0)?;
+        let (id, bid) = self.insert_path(Op::new(Kind::Mkdir, dir), bid)?;
+        let path = self.buffer(bid, 0, path.len() as u32 + 1);
+        self.submit(id, queue::Op::Mkdir { dir, path, mode })?;
+        Ok(id)
+    }
+
     /// Pack whole entries into a region range for [`crate::dir::entries`]. Zero means done.
     /// `EINVAL` if one name does not fit. Blocks, no async getdents exists.
     /// [`IoError::RegionBusy`] if an op in flight names the range.
@@ -610,7 +624,7 @@ impl Io {
         if let Some(slot) = self.ops.get_mut(id) {
             slot.buf = None;
         }
-        if matches!(op.kind, Kind::Rename | Kind::Unlink) {
+        if matches!(op.kind, Kind::Rename | Kind::Unlink | Kind::Mkdir) {
             // Named its directory while in flight, its completion names no descriptor.
             self.set_fd(id, -1);
         }

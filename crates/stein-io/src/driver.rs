@@ -762,7 +762,9 @@ impl Io {
             | Kind::Post => self.done_plain(id, c.res),
             // Poll result is the event mask, not a count.
             Kind::Ready => self.done_plain(id, c.res.min(0)),
-            Kind::Rename | Kind::Unlink | Kind::SetSockOpt => self.done_path(id, op, c.res),
+            Kind::Rename | Kind::Unlink | Kind::Mkdir | Kind::SetSockOpt => {
+                self.done_path(id, op, c.res)
+            }
             Kind::RecvInto => self.done_recv_into(id, op, c.res),
             Kind::RecvMsg => self.done_recvmsg(id, op, c),
             _ => (),

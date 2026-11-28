@@ -320,6 +320,12 @@ pub enum Op {
         path: Mem,
         rmdir: bool,
     },
+    /// `mkdirat(2)`, `path` NUL terminated. Needs kernel 5.15 on the ring.
+    Mkdir {
+        dir: RawFd,
+        path: Mem,
+        mode: Mode,
+    },
     /// Pushed by [`Queue::close`] only.
     Close {
         fd: Closing,
@@ -1519,7 +1525,10 @@ fn mems(op: &Op) -> [Mem; 2] {
         | Op::RecvFrom { mem, .. }
         | Op::RecvAll { mem, .. } => [mem, e],
         Op::SendMsg { mem, control, .. } => [mem, control],
-        Op::Open { path, .. } | Op::Open2 { path, .. } | Op::Unlink { path, .. } => [path, e],
+        Op::Open { path, .. }
+        | Op::Open2 { path, .. }
+        | Op::Unlink { path, .. }
+        | Op::Mkdir { path, .. } => [path, e],
         Op::Statx { path, out, .. } => [path, out],
         Op::Rename { from, to, .. } => [from, to],
         Op::SetSockOpt { value, .. } => [value, e],
@@ -1547,6 +1556,7 @@ fn paths(op: &Op) -> [Mem; 2] {
         Op::Open { path, .. }
         | Op::Open2 { path, .. }
         | Op::Unlink { path, .. }
+        | Op::Mkdir { path, .. }
         | Op::Statx { path, .. } => [path, e],
         Op::Rename { from, to, .. } => [from, to],
         _ => [e, e],
@@ -1592,9 +1602,10 @@ fn check_shape(op: &Op) -> Result<(), IoError> {
         Ok(())
     };
     match op {
-        Op::Open { path: p, .. } | Op::Open2 { path: p, .. } | Op::Unlink { path: p, .. } => {
-            path(p)
-        }
+        Op::Open { path: p, .. }
+        | Op::Open2 { path: p, .. }
+        | Op::Unlink { path: p, .. }
+        | Op::Mkdir { path: p, .. } => path(p),
         Op::Statx { path: p, out, .. } if out.len() >= STATX_LEN => path(p),
         Op::Statx { out, .. } => Err(IoError::OutOfRegion {
             at: 0,

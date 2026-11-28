@@ -298,6 +298,42 @@ fn check_names_are_changed_and_removed(back: Backend) {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+fn check_a_directory_is_made_against_a_dir_fd(back: Backend) {
+    let (d, path) = scratch_dir("mkdir", back);
+    driver!(io, back, ops = 8, bufs = 4, size = 512);
+    let dir = open_dir(&mut io, &path);
+    let id = io
+        .mkdir(dir, b"sub", Mode::from_raw_mode(0o750))
+        .expect("mkdir");
+    assert_eq!(finish(&mut io, id, Kind::Mkdir), Ok(0));
+    let meta = std::fs::metadata(d.join("sub")).expect("made");
+    assert!(meta.is_dir());
+    let id = io
+        .mkdir(dir, b"sub", Mode::from_raw_mode(0o750))
+        .expect("mkdir");
+    assert_eq!(finish(&mut io, id, Kind::Mkdir), Err(Errno::EXIST));
+    let c = {
+        io.mkdir(dir, b"sub/deeper", Mode::from_raw_mode(0o750))
+            .expect("mkdir");
+        pump(&mut io).expect("completion")
+    };
+    assert_eq!(
+        (c.kind, c.result, c.fd),
+        (Kind::Mkdir, Ok(0), -1),
+        "names no descriptor"
+    );
+    assert!(d.join("sub/deeper").is_dir());
+    let long = vec![b'x'; 600];
+    assert!(matches!(
+        io.mkdir(dir, &long, Mode::empty()),
+        Err(IoError::PathTooLong { .. })
+    ));
+    assert!(io.close(dir));
+    assert_eq!(io.bufs().available(), 4, "a path buffer leaked");
+    assert_eq!(io.in_flight(), 0);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 fn check_a_directory_lists_into_a_region(back: Backend) {
     const FILES: usize = 300;
     let (d, path) = scratch_dir("list", back);
@@ -411,6 +447,7 @@ both! {
     regions_are_few => check_regions_are_few,
     a_file_is_synced_cut_renamed_and_removed => check_a_file_is_synced_cut_renamed_and_removed,
     names_are_changed_and_removed => check_names_are_changed_and_removed,
+    a_directory_is_made_against_a_dir_fd => check_a_directory_is_made_against_a_dir_fd,
     a_region_keeps_to_its_bounds => check_a_region_keeps_to_its_bounds,
     a_directory_lists_into_a_region => check_a_directory_lists_into_a_region,
     slots_are_held_until_taken => check_slots_are_held_until_taken,
