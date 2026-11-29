@@ -375,16 +375,6 @@ fn images_match_the_software_painter() {
 /// a sub rect, tinted, translucent, clipped and rounded, painted by both
 /// painters over the same garbage. Returns the largest channel gap.
 fn compare_pictures(g: &mut GpuPaint, table: &ImageTable, ids: [ImageId; 2], seed: u64) -> u8 {
-    let (w, h) = (160u32, 120u32);
-    let images = Images {
-        table,
-        ..Images::NONE
-    };
-    let atlas = Atlas {
-        pixels: &[],
-        size: [0, 0],
-        images,
-    };
     let [first, second] = ids;
     let quads = [
         Quad::picture(
@@ -438,14 +428,30 @@ fn compare_pictures(g: &mut GpuPaint, table: &ImageTable, ids: [ImageId; 2], see
             [0.5, 0.0, 0.5, 1.0],
         ),
     ];
+    compare_quads(g, table, &quads, seed)
+}
+
+/// `quads` painted by both painters over the same garbage on a 160 by 120
+/// canvas. Returns the largest channel gap.
+fn compare_quads(g: &mut GpuPaint, table: &ImageTable, quads: &[Quad], seed: u64) -> u8 {
+    let (w, h) = (160u32, 120u32);
+    let images = Images {
+        table,
+        ..Images::NONE
+    };
+    let atlas = Atlas {
+        pixels: &[],
+        size: [0, 0],
+        images,
+    };
     let garbage: Vec<u32> = {
         let mut rng = Rng(seed);
         (0..w * h).map(|_| rng.next() as u32).collect()
     };
     let (mut soft, mut hard) = (garbage.clone(), garbage);
     let all = [[0, 0, w, h]];
-    paint_regions(Blend::Scalar, &mut soft, w as usize, &quads, &atlas, &all);
-    g.paint(&mut hard, w as usize, [w, h], &quads, &atlas, &all)
+    paint_regions(Blend::Scalar, &mut soft, w as usize, quads, &atlas, &all);
+    g.paint(&mut hard, w as usize, [w, h], quads, &atlas, &all)
         .unwrap();
     let mut worst = 0;
     for (index, (software, gpu)) in soft.iter().zip(&hard).enumerate() {
@@ -470,6 +476,101 @@ fn pictures_match_the_software_painter() {
     let second = table.create([9, 7], &texels(32, 9 * 7)).unwrap();
     let worst = compare_pictures(&mut g, &table, [first, second], 1);
     eprintln!("pictures: at most {worst} levels apart");
+    assert_eq!(g.gpu().validation_errors(), 0);
+}
+
+/// Pictures drawn smaller than their image, by whole and fractional
+/// factors, squeezed more on one axis than the other, a sub rect, rounded,
+/// down to a pixel, so the GPU's trilinear sampler over its blitted mips
+/// meets the software painter's over its own.
+#[test]
+fn minified_pictures_match_the_software_painter() {
+    let Some(mut g) = open() else { return };
+    let mut table = ImageTable::new(16, 1 << 20);
+    let noise = table.create([64, 48], &texels(41, 64 * 48)).unwrap();
+    // Smooth, so a small lod difference shows as a small colour one
+    let ramp: Vec<u8> = (0..60 * 60)
+        .flat_map(|index| {
+            let (column, row) = (index % 60, index / 60);
+            [(column * 4) as u8, (row * 4) as u8, 128, 255]
+        })
+        .collect();
+    let smooth = table.create([60, 60], &ramp).unwrap();
+    let quads = [
+        Quad::picture(
+            rect(2.0, 2.0, 32.0, 24.0),
+            NO_CLIP,
+            0xffff_ffff,
+            noise,
+            Quad::WHOLE,
+        ),
+        Quad::picture(
+            rect(40.0, 2.0, 20.0, 15.0),
+            NO_CLIP,
+            0xffff_ffff,
+            noise,
+            Quad::WHOLE,
+        ),
+        Quad::picture(
+            rect(64.0, 2.0, 31.0, 9.0),
+            NO_CLIP,
+            0xffff_ffff,
+            noise,
+            Quad::WHOLE,
+        ),
+        Quad::picture(
+            rect(100.0, 2.5, 7.0, 7.0),
+            NO_CLIP,
+            0xff80_c040,
+            noise,
+            [0.25, 0.0, 0.5, 0.5],
+        ),
+        Quad::picture(
+            rect(120.0, 2.0, 3.0, 2.0),
+            NO_CLIP,
+            0xffff_ffff,
+            noise,
+            Quad::WHOLE,
+        ),
+        Quad::picture(
+            rect(130.0, 2.0, 1.0, 1.0),
+            NO_CLIP,
+            0xffff_ffff,
+            noise,
+            Quad::WHOLE,
+        ),
+        Quad::picture(
+            rect(2.0, 40.0, 37.0, 37.0),
+            NO_CLIP,
+            0xffff_ffff,
+            smooth,
+            Quad::WHOLE,
+        )
+        .shaped(Shape::round(9)),
+        Quad::picture(
+            rect(50.25, 40.5, 23.0, 41.0),
+            NO_CLIP,
+            0xffff_ffff,
+            smooth,
+            Quad::WHOLE,
+        ),
+        Quad::picture(
+            rect(80.0, 40.0, 60.0, 60.0),
+            rect(90.0, 50.0, 30.0, 30.0),
+            0x80ff_ffff,
+            smooth,
+            Quad::WHOLE,
+        ),
+        Quad::picture(
+            rect(80.0, 105.0, 12.0, 12.0),
+            NO_CLIP,
+            0xffff_ffff,
+            smooth,
+            [0.5, 0.5, 0.5, 0.5],
+        ),
+    ];
+    let worst = compare_quads(&mut g, &table, &quads, 7);
+    eprintln!("minified pictures: at most {worst} levels apart");
     assert_eq!(g.gpu().validation_errors(), 0);
 }
 

@@ -2,7 +2,9 @@
 //!
 //! `cargo run -p stein-shell --example bars -- [--bottom] [--popup] [--grab]`
 //!
-//! Clicking a bar opens a popup at the pointer showing an RGBA checker;
+//! Clicking a bar opens a popup at the pointer showing an RGBA checker from
+//! the atlas and, beside it, a 512 pixel image of fine rings drawn at 64,
+//! smooth through its GPU made mips where one mip alone would moire;
 //! clicking the popup closes it. `--popup` opens one off the first bar at
 //! start that animates for a while and then closes itself. `--grab` makes
 //! popups grab, so a click on another client dismisses them; examples/click.rs
@@ -11,7 +13,7 @@
 
 use stein_layout::Rect;
 use stein_shell::layer::bar;
-use stein_shell::{Images, MultiScene, Output, Popup, Role, Side, Want};
+use stein_shell::{ImageId, ImageTable, Images, MultiScene, Output, Popup, Role, Side, Want};
 use stein_ui::draw::{Damage, Quad};
 use stein_ui::{Button, Input};
 
@@ -41,6 +43,9 @@ struct Bars {
     /// Frames the popup has been built, for the one that closes itself.
     age: Option<u32>,
     checker: Vec<u8>,
+    /// One image, the rings, drawn far smaller than it is.
+    table: ImageTable,
+    rings: ImageId,
 }
 
 impl Bars {
@@ -151,6 +156,7 @@ impl Bars {
             max: viewport,
         };
         let age = self.age.unwrap_or(0);
+        let image = self.rings;
         let v = self.view(POPUP);
         v.quads.clear();
         v.quads.push(Quad::solid(all, all, MENU));
@@ -160,6 +166,12 @@ impl Bars {
         };
         v.quads
             .push(Quad::image(pic, all, 0xffff_ffff, [0.0, 0.0, 1.0, 1.0]));
+        let rings = Rect {
+            min: [80.0, 8.0],
+            max: [144.0, 72.0],
+        };
+        v.quads
+            .push(Quad::picture(rings, all, 0xffff_ffff, image, Quad::WHOLE));
         // A bar that grows while the popup lives, so it redraws each frame.
         let w = (age as f32 * 1.5).min(viewport[0] - 16.0);
         let meter = Rect {
@@ -256,7 +268,7 @@ impl MultiScene for Bars {
             pixels: &self.checker,
             size: [8, 8],
             version: 1,
-            table: &stein_shell::image::NO_IMAGES,
+            table: &self.table,
         }
     }
 
@@ -281,9 +293,37 @@ fn checker() -> Vec<u8> {
     px
 }
 
+/// Side of the rings image.
+const RINGS: u32 = 512;
+
+/// Black and white rings a few pixels apart, RGBA.
+fn rings() -> Vec<u8> {
+    let centre = RINGS as f32 * 0.5;
+    (0..RINGS * RINGS)
+        .flat_map(|index| {
+            let x = (index % RINGS) as f32 + 0.5 - centre;
+            let y = (index / RINGS) as f32 + 0.5 - centre;
+            let level = if (x * x + y * y).sqrt() as u32 / 3 % 2 == 0 {
+                255
+            } else {
+                0
+            };
+            [level, level, level, 255]
+        })
+        .collect()
+}
+
 fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |f: &str| args.iter().any(|a| a == f);
+    let mut table = ImageTable::new(1, 4 << 20);
+    let rings = match table.create([RINGS, RINGS], &rings()) {
+        Ok(id) => id,
+        Err(e) => {
+            eprintln!("bars: {e}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
     let scene = Bars {
         bottom: has("--bottom"),
         grab: has("--grab"),
@@ -293,6 +333,8 @@ fn main() -> std::process::ExitCode {
         popup: None,
         age: has("--popup").then_some(0),
         checker: checker(),
+        table,
+        rings,
     };
     match stein_shell::run_multi(Box::new(scene)) {
         Ok(()) => std::process::ExitCode::SUCCESS,

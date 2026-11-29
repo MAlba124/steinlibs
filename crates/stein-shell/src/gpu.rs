@@ -26,7 +26,11 @@
 //! compared with what is on the GPU slot by slot: an image freed has its
 //! texture destroyed at this frame's timeline point, so after anything
 //! that could still read it, and an image created is uploaded once,
-//! through a staging heap holding only the new images' bytes. The slot
+//! through a staging heap holding only the new images' bytes. Only the
+//! first mip goes up: the rest of the chain is blitted down from it on the
+//! GPU, all new images in one [`Commands::generate_mips`], and the linear
+//! clamp sampler is trilinear, so an image drawn at any smaller size is
+//! averaged rather than aliased. The slot
 //! writes happen after begin_frame waited for the previous frame, the one
 //! frame in flight, so no frame in flight reads a slot being rewritten. A
 //! quad naming an image the GPU does not hold draws nothing.
@@ -133,9 +137,12 @@ struct Pictures {
     textures: Vec<Option<PictureTex>>,
     staging: Option<Buf>,
     uploads: Uploads,
+    /// This frame's new textures, whose mips are generated together.
+    fresh: Vec<Texture>,
 }
 
-/// Images uploaded and their bytes, since the painter opened.
+/// Images uploaded and their bytes, since the painter opened. The bytes
+/// are each image's first mip, the rest are made on the GPU.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Uploads {
     pub images: u64,
@@ -641,6 +648,7 @@ impl GpuPaint {
         }
         let (heap, base) = self.fit_staging(need)?;
         let mut offset = 0u64;
+        self.pictures.fresh.clear();
         for index in 0..slots {
             let Some((id, image)) = table.slot(index as u32) else {
                 continue;
@@ -664,11 +672,15 @@ impl GpuPaint {
             };
             self.cmds
                 .upload(range, tex.texture, Region::d2([0, 0], image.size));
+            self.pictures.fresh.push(tex.texture);
             self.pictures.ids[index] = id;
             self.pictures.uploads.images += 1;
             self.pictures.uploads.bytes += bytes;
             offset += staged_len(&image);
         }
+        self.cmds
+            .barrier(Stage::TRANSFER, Stage::TRANSFER, Hazard::NONE);
+        self.cmds.generate_mips(&self.pictures.fresh);
         self.cmds
             .barrier(Stage::TRANSFER, Stage::FRAGMENT, Hazard::NONE);
         Ok(())
@@ -775,9 +787,10 @@ fn staged_len(image: &Image<'_>) -> u64 {
     (image.pixels.len() as u64).next_multiple_of(16)
 }
 
+/// A texture with a full mip chain, blitted down from the first mip.
 fn picture_tex(gpu: &mut Gpu, size: [u32; 2]) -> Result<PictureTex, GpuError> {
-    let usage = Usage::SAMPLED.with(Usage::COPY_DST);
-    let desc = TextureDesc::d2(size, Format::Rgba8Unorm, usage);
+    let usage = Usage::SAMPLED.with(Usage::COPY_DST).with(Usage::COPY_SRC);
+    let desc = TextureDesc::d2(size, Format::Rgba8Unorm, usage).with_mip_chain();
     let (bytes, _) = gpu.texture_footprint(&desc)?;
     let heap = gpu.create_heap(&HeapDesc {
         kind: MemoryKind::Textures,

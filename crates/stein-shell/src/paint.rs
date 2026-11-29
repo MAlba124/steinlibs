@@ -1,7 +1,7 @@
 //! Software painter. Quads in, pixels out.
 
 use crate::blend::{self, Blend, Span};
-use crate::image::{Image, ImageTable, NO_IMAGES};
+use crate::image::{Image, ImageTable, NO_IMAGES, taps};
 use stein_ui::draw::{Damage, Quad};
 
 // SEAM: stein-layout produces the quads, this turns them into pixels. It is the
@@ -480,9 +480,9 @@ fn blend_image(
     });
 }
 
-/// A picture quad, its image stretched over the quad linear sampled as
-/// the GPU's linear clamp sampler does, otherwise as [`blend_image`]. A
-/// stale id draws nothing.
+/// A picture quad, its image stretched over the quad trilinear sampled as
+/// the GPU's linear clamp sampler does over the image's mips, otherwise as
+/// [`blend_image`]. A stale id draws nothing.
 fn blend_picture(
     bd: Backdrop,
     pixels: &mut [u32],
@@ -495,11 +495,45 @@ fn blend_picture(
         return;
     };
     let ext = extent(quad);
+    let (level, blend) = mip_lod(image.size, quad.uv, ext);
+    let finer = table.mip(quad.picture, level).unwrap_or(image);
+    let coarser = match blend > 0.0 {
+        true => table.mip(quad.picture, level + 1).unwrap_or(finer),
+        false => finer,
+    };
     blend_sampled(bd, pixels, stride_px, height, quad, |centre_x, centre_y| {
         let along = quad.uv[0] + (centre_x - quad.rect.min[0]) / ext[0] * quad.uv[2];
         let down = quad.uv[1] + (centre_y - quad.rect.min[1]) / ext[1] * quad.uv[3];
-        bilinear(&image, along, down)
+        let near = bilinear(&finer, along, down);
+        if blend == 0.0 {
+            return near.map(|value| (value + 0.5) as u8);
+        }
+        let far = bilinear(&coarser, along, down);
+        let mut out = [0u8; 4];
+        for (channel, value) in out.iter_mut().enumerate() {
+            *value = (near[channel] * (1.0 - blend) + far[channel] * blend + 0.5) as u8;
+        }
+        out
     });
+}
+
+/// The mip a quad of `extent` pixels showing `uv` of an image of `size`
+/// samples and the weight of the next one, as Vulkan picks them for an
+/// axis aligned quad: the level of detail is log2 of the texels per pixel
+/// along the axis that has more, the integer part the mip, the fraction
+/// the blend. Below 1 texel per pixel the first mip, not blended.
+fn mip_lod(size: [u32; 2], uv: [f32; 4], extent: [f32; 2]) -> (u8, f32) {
+    let across = size[0] as f32 * uv[2] / extent[0];
+    let down = size[1] as f32 * uv[3] / extent[1];
+    let lod = across.max(down).log2();
+    let last = f32::from(stein_gpu::mip_levels([size[0], size[1], 1]) - 1);
+    if lod.is_nan() || lod <= 0.0 {
+        return (0, 0.0);
+    }
+    if lod >= last {
+        return (last as u8, 0.0);
+    }
+    (lod as u8, lod.fract())
 }
 
 /// The quad's size, never zero.
@@ -512,9 +546,9 @@ fn extent(quad: &Quad) -> [f32; 2] {
 
 /// Linear filtered RGBA at normalised `along`, `down`, clamped to the
 /// edge, the Vulkan rule: texel centres at half integers, the four nearest
-/// weighted.
+/// weighted. Unrounded, so a trilinear blend rounds once.
 #[inline]
-fn bilinear(image: &Image<'_>, along: f32, down: f32) -> [u8; 4] {
+fn bilinear(image: &Image<'_>, along: f32, down: f32) -> [f32; 4] {
     let [width, rows] = image.size;
     let (left, right, weight_x) = taps(along * width as f32 - 0.5, width);
     let (top, bottom, weight_y) = taps(down * rows as f32 - 0.5, rows);
@@ -527,26 +561,15 @@ fn bilinear(image: &Image<'_>, along: f32, down: f32) -> [u8; 4] {
         at(right, bottom),
     ];
     let texels = image.pixels;
-    let mut out = [0u8; 4];
+    let mut out = [0f32; 4];
     for (channel, value) in out.iter_mut().enumerate() {
         let [top_left, top_right, bottom_left, bottom_right] =
             corners.map(|at| f32::from(texels[at + channel]));
         let upper = top_left * (1.0 - weight_x) + top_right * weight_x;
         let lower = bottom_left * (1.0 - weight_x) + bottom_right * weight_x;
-        *value = (upper * (1.0 - weight_y) + lower * weight_y + 0.5) as u8;
+        *value = upper * (1.0 - weight_y) + lower * weight_y;
     }
     out
-}
-
-/// The two texels either side of `at` in texel space and the weight of
-/// the second, clamped into `0..count`.
-#[inline]
-fn taps(at: f32, count: u32) -> (usize, usize, f32) {
-    let floor = at.floor();
-    let last = count as f32 - 1.0;
-    let first = floor.clamp(0.0, last) as usize;
-    let second = (floor + 1.0).clamp(0.0, last) as usize;
-    (first, second, at - floor)
 }
 
 /// The pixels a textured quad covers, each blended with the texel
@@ -1302,6 +1325,56 @@ mod images {
         let out = draw_pictures(&[quad], 4, 1, &table);
         let grey = |level: u32| level << 16 | level << 8 | level;
         assert_eq!(out, vec![grey(0), grey(64), grey(191), grey(255)]);
+    }
+
+    #[test]
+    fn a_shrunk_picture_samples_its_mips() {
+        let mut table = ImageTable::new(4, 1 << 10);
+        // Black and white texels by turns, 8 by 8
+        let checker: Vec<u8> = (0..64)
+            .flat_map(|index| match (index % 8 + index / 8) % 2 {
+                0 => [0, 0, 0, 255],
+                _ => [255, 255, 255, 255],
+            })
+            .collect();
+        let id = table.create([8, 8], &checker).unwrap();
+        // 8 texels to 3 pixels blends mips 1 and 2, both grey, where the
+        // first mip alone shows the pattern
+        let quad = Quad::picture(r(0.0, 0.0, 3.0, 3.0), ALL, 0xffff_ffff, id, Quad::WHOLE);
+        let out = draw_pictures(&[quad], 3, 3, &table);
+        for pixel in out {
+            let level = pixel & 0xff;
+            assert!(level.abs_diff(128) <= 1, "{pixel:#x}");
+        }
+    }
+
+    #[test]
+    fn the_lod_is_log2_of_the_texels_per_pixel_on_the_squeezed_axis() {
+        assert_eq!(mip_lod([64, 64], Quad::WHOLE, [64.0, 64.0]), (0, 0.0));
+        assert_eq!(
+            mip_lod([64, 64], Quad::WHOLE, [200.0, 200.0]),
+            (0, 0.0),
+            "magnified"
+        );
+        assert_eq!(mip_lod([64, 64], Quad::WHOLE, [16.0, 16.0]), (2, 0.0));
+        assert_eq!(
+            mip_lod([64, 64], Quad::WHOLE, [64.0, 8.0]),
+            (3, 0.0),
+            "the squeezed axis"
+        );
+        assert_eq!(
+            mip_lod([64, 64], [0.0, 0.0, 0.5, 0.5], [16.0, 16.0]),
+            (1, 0.0),
+            "a sub rect"
+        );
+        let (level, blend) = mip_lod([64, 64], Quad::WHOLE, [24.0, 24.0]);
+        assert_eq!(level, 1);
+        assert!((blend - (64.0f32 / 24.0).log2().fract()).abs() < 1e-6);
+        assert_eq!(
+            mip_lod([64, 32], Quad::WHOLE, [0.5, 0.5]),
+            (6, 0.0),
+            "clamped to the last"
+        );
     }
 
     #[test]

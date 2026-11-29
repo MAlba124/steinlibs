@@ -10,14 +10,25 @@
 //! free list. It is what the software painter reads and what the GPU
 //! painter mirrors. The GPU side compares ids slot by slot each frame, so a
 //! frame where nothing was created or freed uploads nothing, and a new
-//! image costs exactly its own bytes. Images never change in place; make a
-//! new one and free the old.
+//! image uploads exactly its own bytes. Images never change in place; make
+//! a new one and free the old.
+//!
+//! Every image has a full mip chain, each mip the one above halved by the
+//! rule a linear blit follows (`halve`). The GPU painter uploads only
+//! the first mip and blits the rest on the GPU. The software painter asks
+//! [`ImageTable::mip`], which builds the chain on the CPU the first time,
+//! so a table only ever painted on the GPU never holds it.
 //!
 //! Counts and bytes are capped when the table is made, and every refusal is
-//! an [`ImageError`].
+//! an [`ImageError`]. An image costs its whole chain, [`chain_bytes`], about
+//! 4/3 of its pixels: what its texture takes on the GPU, and what the CPU
+//! holds once the software painter drew it.
 
 use core::fmt;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use stein_gpu::{mip_levels, mip_size};
 
 pub use stein_ui::draw::ImageId;
 
@@ -84,6 +95,8 @@ pub struct ImageTable {
     /// `[0, 0]` for a free slot.
     sizes: Vec<[u32; 2]>,
     pixels: Vec<Vec<u8>>,
+    /// Mips 1.. packed after one another, built on first ask.
+    mips: Vec<OnceLock<Vec<u8>>>,
     free: Vec<u32>,
 }
 
@@ -106,12 +119,13 @@ impl ImageTable {
             generations: Vec::new(),
             sizes: Vec::new(),
             pixels: Vec::new(),
+            mips: Vec::new(),
             free: Vec::new(),
         }
     }
 
     /// Copy `rgba`, straight alpha, `size[0] * size[1] * 4` bytes, into a
-    /// new image.
+    /// new image. It costs [`chain_bytes`] of the budget.
     pub fn create(&mut self, size: [u32; 2], rgba: &[u8]) -> Result<ImageId, ImageError> {
         let [width, height] = size;
         if width == 0 || height == 0 {
@@ -125,12 +139,10 @@ impl ImageTable {
             need,
             got: rgba.len(),
         })?;
+        let cost = chain_bytes(size);
         let free = self.max_bytes - self.bytes;
-        if need as u64 > free {
-            return Err(ImageError::OverBudget {
-                need: need as u64,
-                free,
-            });
+        if cost > free {
+            return Err(ImageError::OverBudget { need: cost, free });
         }
         let index = match self.free.pop() {
             Some(index) => index,
@@ -138,6 +150,7 @@ impl ImageTable {
                 self.generations.push(1);
                 self.sizes.push([0, 0]);
                 self.pixels.push(Vec::new());
+                self.mips.push(OnceLock::new());
                 self.sizes.len() as u32 - 1
             }
             None => {
@@ -152,7 +165,8 @@ impl ImageTable {
         let slot = index as usize;
         self.sizes[slot] = size;
         self.pixels[slot] = source.to_vec();
-        self.bytes += need as u64;
+        self.mips[slot] = OnceLock::new();
+        self.bytes += cost;
         Ok(ImageId::new(index as u16, self.generations[slot]))
     }
 
@@ -160,10 +174,10 @@ impl ImageTable {
     /// draw nothing; the GPU texture goes once no frame in flight reads it.
     pub fn free(&mut self, id: ImageId) -> Result<(), ImageError> {
         let slot = self.live(id).ok_or(ImageError::Stale(id))?;
-        let [width, height] = self.sizes[slot];
-        self.bytes -= u64::from(width) * u64::from(height) * 4;
+        self.bytes -= chain_bytes(self.sizes[slot]);
         self.sizes[slot] = [0, 0];
         self.pixels[slot] = Vec::new();
+        self.mips[slot] = OnceLock::new();
         // Never 0, so a live id is never ImageId::NONE
         self.generations[slot] = match self.generations[slot].wrapping_add(1) {
             0 => 1,
@@ -181,6 +195,29 @@ impl ImageTable {
         })
     }
 
+    /// Mip `level` of an image, the last one past the end of its chain.
+    /// Mip 0 is [`ImageTable::get`]. The first ask for any other builds
+    /// the whole chain on the CPU, see the module notes.
+    pub fn mip(&self, id: ImageId, level: u8) -> Option<Image<'_>> {
+        let slot = self.live(id)?;
+        let full = [self.sizes[slot][0], self.sizes[slot][1], 1];
+        let base = &self.pixels[slot];
+        let level = level.min(mip_levels(full) - 1);
+        if level == 0 {
+            return Some(Image {
+                size: self.sizes[slot],
+                pixels: base,
+            });
+        }
+        let chain = self.mips[slot].get_or_init(|| build_chain(full, base));
+        let offset: usize = (1..level).map(|above| mip_len(full, above)).sum();
+        let [width, height, _] = mip_size(full, level);
+        Some(Image {
+            size: [width, height],
+            pixels: chain.get(offset..offset + mip_len(full, level))?,
+        })
+    }
+
     /// Images held.
     pub fn len(&self) -> usize {
         self.sizes.len() - self.free.len()
@@ -190,7 +227,7 @@ impl ImageTable {
         self.len() == 0
     }
 
-    /// Pixel bytes held.
+    /// Bytes the images cost, each its whole mip chain.
     pub fn bytes(&self) -> u64 {
         self.bytes
     }
@@ -235,6 +272,91 @@ impl ImageTable {
             self.generations.get(slot) == Some(&id.generation()) && self.sizes[slot] != [0, 0];
         live.then_some(slot)
     }
+}
+
+/// Bytes an image of `size` costs with every mip, RGBA8.
+pub fn chain_bytes(size: [u32; 2]) -> u64 {
+    let full = [size[0], size[1], 1];
+    (0..mip_levels(full))
+        .map(|level| mip_len(full, level) as u64)
+        .sum()
+}
+
+/// Bytes of mip `level` of an RGBA8 image of `full`.
+fn mip_len(full: [u32; 3], level: u8) -> usize {
+    let [width, height, _] = mip_size(full, level);
+    width as usize * height as usize * 4
+}
+
+/// Mips 1.. of `base`, each halved from the one above, packed.
+fn build_chain(full: [u32; 3], base: &[u8]) -> Vec<u8> {
+    let rest = (1..mip_levels(full))
+        .map(|level| mip_len(full, level))
+        .sum();
+    let mut chain = vec![0u8; rest];
+    let mut above_at = 0usize;
+    let mut at = 0usize;
+    for level in 1..mip_levels(full) {
+        let [from_width, from_height, _] = mip_size(full, level - 1);
+        let [width, height, _] = mip_size(full, level);
+        let (done, out) = chain.split_at_mut(at);
+        let above = if level == 1 { base } else { &done[above_at..] };
+        let len = mip_len(full, level);
+        halve(
+            above,
+            [from_width, from_height],
+            [width, height],
+            &mut out[..len],
+        );
+        above_at = at;
+        at += len;
+    }
+    chain
+}
+
+/// `above`, RGBA8 of size `from`, into `out` of size `to`, each texel the
+/// bilinear sample of `above` at its centre, edges clamped. What a linear
+/// filtered vkCmdBlitImage does, and for an even side exactly the 2 by 2
+/// average.
+fn halve(above: &[u8], from: [u32; 2], to: [u32; 2], out: &mut [u8]) {
+    let stride = from[0] as usize * 4;
+    let columns: Vec<(usize, usize, f32)> = (0..to[0])
+        .map(|column| {
+            taps(
+                (column as f32 + 0.5) * from[0] as f32 / to[0] as f32 - 0.5,
+                from[0],
+            )
+        })
+        .collect();
+    for (row, line) in out.chunks_exact_mut(to[0] as usize * 4).enumerate() {
+        let down = (row as f32 + 0.5) * from[1] as f32 / to[1] as f32 - 0.5;
+        let (top, bottom, weight_y) = taps(down, from[1]);
+        let upper_row = &above[top * stride..][..stride];
+        let lower_row = &above[bottom * stride..][..stride];
+        for (texel, &(left, right, weight_x)) in
+            line.as_chunks_mut::<4>().0.iter_mut().zip(&columns)
+        {
+            for (channel, value) in texel.iter_mut().enumerate() {
+                let at = |line: &[u8], column: usize| f32::from(line[column * 4 + channel]);
+                let upper =
+                    at(upper_row, left) * (1.0 - weight_x) + at(upper_row, right) * weight_x;
+                let lower =
+                    at(lower_row, left) * (1.0 - weight_x) + at(lower_row, right) * weight_x;
+                *value = (upper * (1.0 - weight_y) + lower * weight_y + 0.5) as u8;
+            }
+        }
+    }
+}
+
+/// The two texels either side of `at` in texel space and the weight of
+/// the second, clamped into `0..count`.
+#[inline]
+pub(crate) fn taps(at: f32, count: u32) -> (usize, usize, f32) {
+    let floor = at.floor();
+    let last = count as f32 - 1.0;
+    let first = floor.clamp(0.0, last) as usize;
+    let second = (floor + 1.0).clamp(0.0, last) as usize;
+    (first, second, at - floor)
 }
 
 #[cfg(test)]
