@@ -21,6 +21,16 @@
 //! Image quads sample one RGBA texture in [`IMAGE_SLOT`], uploaded through
 //! a staging heap whenever the scene's image atlas changes version.
 //!
+//! Picture quads sample their own texture, one per image of the scene's
+//! [`ImageTable`], slot `PICTURE_SLOT + index`. Each frame the table is
+//! compared with what is on the GPU slot by slot: an image freed has its
+//! texture destroyed at this frame's timeline point, so after anything
+//! that could still read it, and an image created is uploaded once,
+//! through a staging heap holding only the new images' bytes. The slot
+//! writes happen after begin_frame waited for the previous frame, the one
+//! frame in flight, so no frame in flight reads a slot being rewritten. A
+//! quad naming an image the GPU does not hold draws nothing.
+//!
 //! Swapchains belong to the caller, one per wl_surface, and are passed in
 //! to [`GpuPaint::present`]; [`GpuPaint::forget`] destroys one before its
 //! surface goes.
@@ -38,7 +48,7 @@ use stein_gpu::{
     Hazard, Heap, HeapDesc, Load, MAX_COLOR, MemoryKind, Pass, RING_GRAIN, Region, Ring, Stage,
     Store, Surface, SurfaceDesc, SwapState, Target, Texture, TextureDesc, TextureSlot, Usage,
 };
-use stein_ui::draw::Quad;
+use stein_ui::draw::{ImageId, Quad};
 use wayland_client::protocol::wl_registry;
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
@@ -47,6 +57,7 @@ use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_feedback_
 };
 use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::{self, ZwpLinuxDmabufV1};
 
+use crate::image::{Image, ImageTable, MAX_IMAGES};
 use crate::multi::MultiScene;
 use crate::paint::{Atlas, BG, Backdrop, Images};
 
@@ -100,6 +111,35 @@ struct ImageTex {
     heap: Heap,
     texture: Texture,
     staging: Buf,
+}
+
+/// The first texture slot of the image table, after [`IMAGE_SLOT`].
+pub const PICTURE_SLOT: u32 = 1;
+
+/// One image of the table on the GPU, in a heap of its own.
+#[derive(Clone, Copy)]
+struct PictureTex {
+    texture: Texture,
+    heap: Heap,
+}
+
+/// What the GPU holds of an image table, slot for slot.
+#[derive(Default)]
+struct Pictures {
+    /// The tag of the table mirrored.
+    tag: u64,
+    /// The id each slot was uploaded for, NONE when it holds nothing.
+    ids: Vec<ImageId>,
+    textures: Vec<Option<PictureTex>>,
+    staging: Option<Buf>,
+    uploads: Uploads,
+}
+
+/// Images uploaded and their bytes, since the painter opened.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Uploads {
+    pub images: u64,
+    pub bytes: u64,
 }
 
 /// An upload this frame records before its pass.
@@ -168,6 +208,7 @@ pub struct GpuPaint {
     canvas: Option<Canvas>,
     cmds: Commands,
     images: Option<ImageTex>,
+    pictures: Pictures,
 }
 
 impl Drop for GpuPaint {
@@ -185,7 +226,9 @@ impl GpuPaint {
         let desc = GpuDesc {
             adapter,
             frames: FRAMES,
-            texture_slots: 16,
+            texture_slots: PICTURE_SLOT + MAX_IMAGES,
+            // A heap per image, the rest for the painter's own.
+            max_heaps: 64 + MAX_IMAGES,
             ..GpuDesc::default()
         };
         let mut gpu = Gpu::open(&desc)?;
@@ -200,11 +243,22 @@ impl GpuPaint {
             canvas: None,
             cmds: Commands::with_capacity(16, 256, 1),
             images: None,
+            pictures: Pictures::default(),
         })
     }
 
     pub fn gpu(&self) -> &Gpu {
         &self.gpu
+    }
+
+    /// Images of the table uploaded so far and their bytes.
+    pub fn uploads(&self) -> Uploads {
+        self.pictures.uploads
+    }
+
+    /// Images of the table the GPU holds now.
+    pub fn pictures_held(&self) -> usize {
+        self.pictures.textures.iter().flatten().count()
     }
 
     /// Whether [`GpuPaint::present`] can work on this device.
@@ -327,9 +381,13 @@ impl GpuPaint {
         self.ring.begin_frame(frame.slot)?;
         let upload = self.prepare_images(&atlas.images)?;
         record_upload(&mut self.cmds, upload);
+        self.sync_pictures(atlas.images.table)?;
         let atlas = self.upload_atlas(atlas)?;
         let mapped = self.gpu.mapped_mut(self.ring_heap)?;
-        let list = self.ring.push_iter(mapped, quads.iter().map(gpu_quad))?;
+        let ids = &self.pictures.ids;
+        let list = self
+            .ring
+            .push_iter(mapped, quads.iter().map(|quad| checked_quad(ids, quad)))?;
         Ok(Staged { list, atlas })
     }
 
@@ -552,6 +610,106 @@ impl GpuPaint {
         self.gpu.destroy_heap(old.staging.heap, now)
     }
 
+    /// Bring the GPU's images in line with `table`, see the module notes.
+    /// Destroys what was freed, then uploads what is new in one batch of
+    /// copies ahead of the pass.
+    fn sync_pictures(&mut self, table: &ImageTable) -> Result<(), PaintError> {
+        if self.pictures.tag != table.tag() {
+            for index in 0..self.pictures.ids.len() {
+                self.drop_picture(index)?;
+            }
+            self.pictures.tag = table.tag();
+        }
+        let slots = table.slots() as usize;
+        if self.pictures.ids.len() < slots {
+            self.pictures.ids.resize(slots, ImageId::NONE);
+            self.pictures.textures.resize(slots, None);
+        }
+        let mut need = 0u64;
+        for index in 0..self.pictures.ids.len() {
+            let held = table.slot(index as u32);
+            if self.pictures.ids[index] == held.map_or(ImageId::NONE, |(id, _)| id) {
+                continue;
+            }
+            self.drop_picture(index)?;
+            if let Some((_, image)) = held {
+                need += staged_len(&image);
+            }
+        }
+        if need == 0 {
+            return Ok(());
+        }
+        let (heap, base) = self.fit_staging(need)?;
+        let mut offset = 0u64;
+        for index in 0..slots {
+            let Some((id, image)) = table.slot(index as u32) else {
+                continue;
+            };
+            if self.pictures.ids[index] == id {
+                continue;
+            }
+            let tex = picture_tex(&mut self.gpu, image.size)?;
+            self.pictures.textures[index] = Some(tex);
+            self.gpu
+                .set_slot(TextureSlot(PICTURE_SLOT + index as u32), tex.texture)?;
+            let bytes = image.pixels.len() as u64;
+            let mapped = self.gpu.mapped_mut(heap)?;
+            mapped
+                .get_mut(offset as usize..(offset + bytes) as usize)
+                .ok_or(PaintError::ShortBuffer)?
+                .copy_from_slice(image.pixels);
+            let range = GpuRange {
+                ptr: base.offset(offset),
+                bytes,
+            };
+            self.cmds
+                .upload(range, tex.texture, Region::d2([0, 0], image.size));
+            self.pictures.ids[index] = id;
+            self.pictures.uploads.images += 1;
+            self.pictures.uploads.bytes += bytes;
+            offset += staged_len(&image);
+        }
+        self.cmds
+            .barrier(Stage::TRANSFER, Stage::FRAGMENT, Hazard::NONE);
+        Ok(())
+    }
+
+    /// Destroy slot `index`'s texture once this frame is done with it.
+    fn drop_picture(&mut self, index: usize) -> Result<(), GpuError> {
+        if let Some(id) = self.pictures.ids.get_mut(index) {
+            *id = ImageId::NONE;
+        }
+        let Some(tex) = self.pictures.textures.get_mut(index).and_then(Option::take) else {
+            return Ok(());
+        };
+        let now = self.gpu.last_point();
+        self.gpu.destroy_texture(tex.texture, now)?;
+        self.gpu.destroy_heap(tex.heap, now)
+    }
+
+    /// The staging heap, grown to hold `need` bytes, and its address.
+    fn fit_staging(&mut self, need: u64) -> Result<(Heap, GpuPtr), GpuError> {
+        if let Some(staging) = self
+            .pictures
+            .staging
+            .as_ref()
+            .filter(|staging| staging.bytes >= need)
+        {
+            return Ok((staging.heap, staging.base));
+        }
+        if let Some(old) = self.pictures.staging.take() {
+            self.gpu.destroy_heap(old.heap, self.gpu.last_point())?;
+        }
+        let staging = buf(
+            &mut self.gpu,
+            MemoryKind::Mapped,
+            need.next_power_of_two().max(1 << 16),
+        )?;
+        let found = (staging.heap, staging.base);
+        self.pictures.staging = Some(staging);
+        Ok(found)
+    }
+
     /// Copy the atlas bytes into their heap and say where they are.
     fn upload_atlas(&mut self, atlas: &Atlas<'_>) -> Result<QuadAtlas, PaintError> {
         let Some(buf) = self.atlas.as_ref() else {
@@ -577,21 +735,60 @@ impl GpuPaint {
 
 /// A software quad as the shader reads it.
 pub fn gpu_quad(q: &Quad) -> GpuQuad {
+    let (slot, kind) = if q.is_textured() {
+        (IMAGE_SLOT, QuadKind::Coverage)
+    } else if q.is_picture() {
+        (
+            TextureSlot(PICTURE_SLOT + q.picture.index()),
+            QuadKind::ImageLinear,
+        )
+    } else if q.is_image() {
+        (IMAGE_SLOT, QuadKind::Image)
+    } else {
+        (IMAGE_SLOT, QuadKind::Solid)
+    };
     GpuQuad {
         rect: [q.rect.min[0], q.rect.min[1], q.rect.max[0], q.rect.max[1]],
         clip: [q.clip.min[0], q.clip.min[1], q.clip.max[0], q.clip.max[1]],
         uv: q.uv,
         color: q.color,
-        slot: IMAGE_SLOT,
-        kind: if q.is_textured() {
-            QuadKind::Coverage
-        } else if q.is_image() {
-            QuadKind::Image
-        } else {
-            QuadKind::Solid
-        },
+        slot,
+        kind,
         radius: q.shape.radius,
         stroke: q.shape.stroke,
+    }
+}
+
+/// [`gpu_quad`], with a picture the GPU does not hold under that id
+/// collapsed to nothing, so a stale id never samples another image.
+fn checked_quad(held: &[ImageId], quad: &Quad) -> GpuQuad {
+    let mut out = gpu_quad(quad);
+    if quad.is_picture() && held.get(quad.picture.index() as usize) != Some(&quad.picture) {
+        out.rect = [0.0; 4];
+    }
+    out
+}
+
+/// Bytes an image takes in the staging heap, rounded so the next starts
+/// aligned.
+fn staged_len(image: &Image<'_>) -> u64 {
+    (image.pixels.len() as u64).next_multiple_of(16)
+}
+
+fn picture_tex(gpu: &mut Gpu, size: [u32; 2]) -> Result<PictureTex, GpuError> {
+    let usage = Usage::SAMPLED.with(Usage::COPY_DST);
+    let desc = TextureDesc::d2(size, Format::Rgba8Unorm, usage);
+    let (bytes, _) = gpu.texture_footprint(&desc)?;
+    let heap = gpu.create_heap(&HeapDesc {
+        kind: MemoryKind::Textures,
+        bytes,
+    })?;
+    match gpu.create_texture(&desc, heap, 0) {
+        Ok(texture) => Ok(PictureTex { texture, heap }),
+        Err(err) => {
+            let _ = gpu.destroy_heap(heap, gpu.last_point());
+            Err(err)
+        }
     }
 }
 

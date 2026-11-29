@@ -7,8 +7,9 @@ use stein_gpu::{Adapter, GpuError};
 use stein_layout::Rect;
 use stein_shell::Blend;
 use stein_shell::gpu::{GpuPaint, PaintError};
+use stein_shell::image::{ImageTable, NO_IMAGES};
 use stein_shell::paint::{Atlas, Backdrop, Images, paint_regions, paint_regions_on};
-use stein_ui::draw::{Quad, Shape};
+use stein_ui::draw::{ImageId, Quad, Shape};
 
 fn adapter() -> Adapter {
     match std::env::var("STEIN_GPU_ADAPTER")
@@ -330,6 +331,7 @@ fn compare_images(g: &mut GpuPaint, pixels: &[u8], version: u64) {
         pixels,
         size,
         version,
+        table: &NO_IMAGES,
     };
     let atlas = Atlas {
         pixels: &[],
@@ -366,6 +368,182 @@ fn images_match_the_software_painter() {
     // New pixels under a new version must reach the GPU, the old texture
     // would fail the comparison.
     compare_images(&mut g, &texels(22, 16 * 8), 2);
+    assert_eq!(g.gpu().validation_errors(), 0);
+}
+
+/// Picture quads of two images, at 1:1, scaled up and down by fractions,
+/// a sub rect, tinted, translucent, clipped and rounded, painted by both
+/// painters over the same garbage. Returns the largest channel gap.
+fn compare_pictures(g: &mut GpuPaint, table: &ImageTable, ids: [ImageId; 2], seed: u64) -> u8 {
+    let (w, h) = (160u32, 120u32);
+    let images = Images {
+        table,
+        ..Images::NONE
+    };
+    let atlas = Atlas {
+        pixels: &[],
+        size: [0, 0],
+        images,
+    };
+    let [first, second] = ids;
+    let quads = [
+        Quad::picture(
+            rect(2.0, 2.0, 16.0, 12.0),
+            NO_CLIP,
+            0xffff_ffff,
+            first,
+            Quad::WHOLE,
+        ),
+        Quad::picture(
+            rect(20.0, 2.0, 37.0, 29.0),
+            NO_CLIP,
+            0xffff_ffff,
+            first,
+            Quad::WHOLE,
+        ),
+        Quad::picture(
+            rect(60.0, 2.5, 9.0, 7.0),
+            NO_CLIP,
+            0xffff_ffff,
+            second,
+            Quad::WHOLE,
+        ),
+        Quad::picture(
+            rect(2.0, 40.0, 50.0, 50.0),
+            NO_CLIP,
+            0xff80_c040,
+            second,
+            [0.25, 0.25, 0.5, 0.5],
+        ),
+        Quad::picture(
+            rect(60.0, 40.0, 48.0, 30.0),
+            rect(70.0, 45.0, 20.0, 15.0),
+            0x80ff_ffff,
+            first,
+            Quad::WHOLE,
+        ),
+        Quad::picture(
+            rect(110.0, 10.0, 44.0, 44.0),
+            NO_CLIP,
+            0xffff_ffff,
+            second,
+            Quad::WHOLE,
+        )
+        .shaped(Shape::round(9)),
+        Quad::picture(
+            rect(110.5, 60.25, 40.0, 50.0),
+            NO_CLIP,
+            0,
+            first,
+            [0.5, 0.0, 0.5, 1.0],
+        ),
+    ];
+    let garbage: Vec<u32> = {
+        let mut rng = Rng(seed);
+        (0..w * h).map(|_| rng.next() as u32).collect()
+    };
+    let (mut soft, mut hard) = (garbage.clone(), garbage);
+    let all = [[0, 0, w, h]];
+    paint_regions(Blend::Scalar, &mut soft, w as usize, &quads, &atlas, &all);
+    g.paint(&mut hard, w as usize, [w, h], &quads, &atlas, &all)
+        .unwrap();
+    let mut worst = 0;
+    for (index, (software, gpu)) in soft.iter().zip(&hard).enumerate() {
+        let (column, row) = (index % w as usize, index / w as usize);
+        let gap = diff(Backdrop::Opaque, *software, *gpu);
+        // The filter weights are 8 bit on the GPU and float here, then the
+        // tint and blend each round once more
+        assert!(
+            gap <= 3,
+            "pixel {column},{row}: software {software:#010x} gpu {gpu:#010x}"
+        );
+        worst = worst.max(gap);
+    }
+    worst
+}
+
+#[test]
+fn pictures_match_the_software_painter() {
+    let Some(mut g) = open() else { return };
+    let mut table = ImageTable::new(16, 1 << 20);
+    let first = table.create([16, 12], &texels(31, 16 * 12)).unwrap();
+    let second = table.create([9, 7], &texels(32, 9 * 7)).unwrap();
+    let worst = compare_pictures(&mut g, &table, [first, second], 1);
+    eprintln!("pictures: at most {worst} levels apart");
+    assert_eq!(g.gpu().validation_errors(), 0);
+}
+
+/// One image's bytes go up when it is made, nothing when nothing changed,
+/// and a freed slot reused by another image shows the new pixels.
+#[test]
+fn pictures_upload_once_and_their_slots_are_reused() {
+    let Some(mut g) = open() else { return };
+    let (w, h) = (40u32, 20u32);
+    let all = [[0, 0, w, h]];
+    let mut table = ImageTable::new(16, 1 << 20);
+    let red = table.create([4, 4], &[255, 0, 0, 255].repeat(16)).unwrap();
+    let draw = |g: &mut GpuPaint, table: &ImageTable, id: ImageId| {
+        let images = Images {
+            table,
+            ..Images::NONE
+        };
+        let atlas = Atlas {
+            pixels: &[],
+            size: [0, 0],
+            images,
+        };
+        let quad = Quad::picture(
+            rect(0.0, 0.0, 8.0, 8.0),
+            NO_CLIP,
+            0xffff_ffff,
+            id,
+            Quad::WHOLE,
+        );
+        let mut px = vec![0u32; (w * h) as usize];
+        g.paint(&mut px, w as usize, [w, h], &[quad], &atlas, &all)
+            .unwrap();
+        px[(4 * w + 4) as usize] & 0xff_ffff
+    };
+    assert_eq!(draw(&mut g, &table, red), 0xff_0000);
+    assert_eq!(g.uploads().images, 1);
+    assert_eq!(g.uploads().bytes, 4 * 4 * 4, "that image's bytes, no more");
+    assert_eq!(draw(&mut g, &table, red), 0xff_0000);
+    assert_eq!(g.uploads().images, 1, "nothing changed, nothing uploaded");
+
+    let green = table.create([2, 2], &[0, 255, 0, 255].repeat(4)).unwrap();
+    assert_eq!(draw(&mut g, &table, green), 0x00_ff00);
+    assert_eq!(
+        g.uploads().bytes,
+        4 * 4 * 4 + 2 * 2 * 4,
+        "only the new image"
+    );
+    assert_eq!(g.pictures_held(), 2);
+
+    table.free(red).unwrap();
+    let stale = draw(&mut g, &table, red);
+    assert_eq!(stale, stein_shell::paint::BG, "a freed id draws nothing");
+    assert_eq!(g.pictures_held(), 1, "its texture went");
+    let blue = table.create([3, 3], &[0, 0, 255, 255].repeat(9)).unwrap();
+    assert_eq!(blue.index(), red.index(), "the slot came back");
+    assert_eq!(
+        draw(&mut g, &table, blue),
+        0x00_00ff,
+        "under its new pixels"
+    );
+    assert_eq!(
+        draw(&mut g, &table, red),
+        stein_shell::paint::BG,
+        "the old id stays stale"
+    );
+    assert_eq!(g.uploads().images, 3);
+
+    // Another table replaces this one's textures wholesale
+    let mut other = ImageTable::new(4, 1 << 10);
+    let white = other.create([1, 1], &[255; 4]).unwrap();
+    assert_eq!(draw(&mut g, &other, white), 0xff_ffff);
+    assert_eq!(g.pictures_held(), 1);
+    assert_eq!(draw(&mut g, &NO_IMAGES, white), stein_shell::paint::BG);
+    assert_eq!(g.pictures_held(), 0);
     assert_eq!(g.gpu().validation_errors(), 0);
 }
 

@@ -12,7 +12,7 @@ struct Quad {
     vec4 uv;    // u v w h, normalised
     uint color; // ARGB, top byte alpha
     uint slot;  // texture table index, image quads
-    uint kind;  // 0 solid, 1 coverage, 2 image, stroke in bits 8..16
+    uint kind;  // 0 solid, 1 coverage, 2 image, 3 linear image, stroke in bits 8..16
     uint radius; // corner radii as bytes, top left lowest
 };
 

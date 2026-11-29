@@ -222,6 +222,7 @@ fn a_rounded_image_drops_the_texels_outside_its_corners() {
             pixels: &texels,
             size: [4, 4],
             version: 1,
+            table: &crate::image::NO_IMAGES,
         },
     };
     let (w, h) = (24, 24);

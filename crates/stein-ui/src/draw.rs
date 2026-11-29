@@ -32,10 +32,10 @@ use stein_layout::Rect;
 ///
 /// Solid fills, glyphs and images are the same primitive. A glyph is a quad
 /// whose `uv` names a patch of the coverage atlas, multiplied by `color`; an
-/// image names a patch of the RGBA image atlas instead, tinted by `color`;
-/// everything else has a zero-area `uv` and is a flat fill. One primitive
-/// means one pipeline, one vertex format and one batch, which is what the
-/// backend wants.
+/// image names a patch of the RGBA image atlas instead, tinted by `color`,
+/// or of its own image when `picture` names one; everything else has a
+/// zero-area `uv` and is a flat fill. One primitive means one pipeline, one
+/// vertex format and one batch, which is what the backend wants.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Quad {
     pub rect: Rect,
@@ -45,12 +45,41 @@ pub struct Quad {
     pub uv: [f32; 4],
     /// `uv` is in the image atlas rather than the coverage atlas.
     pub image: bool,
+    /// With `image`, `uv` is in this image instead of the atlas, sampled
+    /// linear. [`ImageId::NONE`] for everything else.
+    pub picture: ImageId,
     /// Rounded corners and stroke. [`Shape::NONE`] is a plain rect, which keeps
     /// the exact pixel snapping solid quads always had. Glyphs ignore it.
     pub shape: Shape,
     /// Paints above every lower layer, whatever the push order. Clamped to
     /// [`MAX_LAYER`] when pushed.
     pub layer: u8,
+}
+
+/// An image of its own, an entry of the shell's image table. Index in the
+/// low 16 bits, generation in the high 16, which is never 0 for a live
+/// image, so an id outliving its image draws nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ImageId(pub u32);
+
+impl ImageId {
+    pub const NONE: ImageId = ImageId(0);
+
+    pub const fn new(index: u16, generation: u16) -> ImageId {
+        ImageId(index as u32 | (generation as u32) << 16)
+    }
+
+    pub const fn index(self) -> u32 {
+        self.0 & 0xffff
+    }
+
+    pub const fn generation(self) -> u16 {
+        (self.0 >> 16) as u16
+    }
+
+    pub const fn is_none(self) -> bool {
+        self.0 == 0
+    }
 }
 
 /// The highest layer. Anything above paints on it.
@@ -113,6 +142,7 @@ impl Quad {
             color,
             uv: [0.0; 4],
             image: false,
+            picture: ImageId::NONE,
             shape: Shape::NONE,
             layer: 0,
         }
@@ -127,6 +157,7 @@ impl Quad {
             color,
             uv,
             image: false,
+            picture: ImageId::NONE,
             shape: Shape::NONE,
             layer: 0,
         }
@@ -141,10 +172,36 @@ impl Quad {
             color,
             uv,
             image: true,
+            picture: ImageId::NONE,
             shape: Shape::NONE,
             layer: 0,
         }
     }
+
+    /// A patch of `picture` stretched over `rect`, sampled linear. `uv` is
+    /// normalised in the image, [`Quad::WHOLE`] for all of it. `color` tints
+    /// it as for [`Quad::image`].
+    pub const fn picture(
+        rect: Rect,
+        clip: Rect,
+        color: u32,
+        picture: ImageId,
+        uv: [f32; 4],
+    ) -> Self {
+        Quad {
+            rect,
+            clip,
+            color,
+            uv,
+            image: true,
+            picture,
+            shape: Shape::NONE,
+            layer: 0,
+        }
+    }
+
+    /// The uv of a whole image.
+    pub const WHOLE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 
     /// The same quad with `shape` as its outline.
     #[inline]
@@ -166,10 +223,16 @@ impl Quad {
         !self.image && self.uv[2] > 0.0 && self.uv[3] > 0.0
     }
 
-    /// Samples the image atlas.
+    /// Samples the image atlas or an image of its own.
     #[inline]
     pub fn is_image(&self) -> bool {
         self.image && self.uv[2] > 0.0 && self.uv[3] > 0.0
+    }
+
+    /// Samples an image of its own, see [`Quad::picture`].
+    #[inline]
+    pub fn is_picture(&self) -> bool {
+        self.is_image() && !self.picture.is_none()
     }
 }
 

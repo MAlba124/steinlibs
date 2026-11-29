@@ -36,8 +36,10 @@ layout(set = 0, binding = 0) uniform sampler samplers[4];
 layout(set = 0, binding = 1) uniform texture2D textures[];
 
 const uint NEAREST_CLAMP = 0u; // stein_gpu::Sampler::NearestClamp
+const uint LINEAR_CLAMP = 1u; // stein_gpu::Sampler::LinearClamp
 const uint SOLID = 0u;
 const uint COVERAGE = 1u;
+const uint IMAGE_LINEAR = 3u;
 
 layout(location = 0) in vec2 v_uv;
 layout(location = 1) in vec4 v_color;
@@ -97,7 +99,13 @@ void main() {
         return;
     }
     // Slots differ per quad, so the index is not uniform across a wave.
-    vec4 t = texture(sampler2D(textures[nonuniformEXT(v_slot)], samplers[NEAREST_CLAMP]), v_uv);
+    // A branch per sampler keeps each sampler index constant.
+    vec4 t;
+    if (v_kind == IMAGE_LINEAR) {
+        t = texture(sampler2D(textures[nonuniformEXT(v_slot)], samplers[LINEAR_CLAMP]), v_uv);
+    } else {
+        t = texture(sampler2D(textures[nonuniformEXT(v_slot)], samplers[NEAREST_CLAMP]), v_uv);
+    }
     o_color = t * v_color;
     if (shaped) {
         o_color.a *= alpha_byte(shape_coverage(), 255.0);

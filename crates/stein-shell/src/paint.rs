@@ -1,6 +1,7 @@
 //! Software painter. Quads in, pixels out.
 
 use crate::blend::{self, Blend, Span};
+use crate::image::{Image, ImageTable, NO_IMAGES};
 use stein_ui::draw::{Damage, Quad};
 
 // SEAM: stein-layout produces the quads, this turns them into pixels. It is the
@@ -10,7 +11,7 @@ use stein_ui::draw::{Damage, Quad};
 // container stops at the container's edge instead of painting over whatever is
 // below it. A GPU backend replaces this function and nothing else.
 /// What textured quads sample: the glyph atlas, 8-bit coverage, row major,
-/// and the image atlas.
+/// the image atlas and the image table.
 pub struct Atlas<'a> {
     pub pixels: &'a [u8],
     pub size: [u32; 2],
@@ -19,19 +20,44 @@ pub struct Atlas<'a> {
 
 /// An RGBA8 image atlas, straight alpha, row major. `version` changes
 /// whenever the pixels do, which is what tells a GPU to upload again.
-#[derive(Clone, Copy, Debug)]
+///
+/// And the images of their own that picture quads name, see
+/// [`crate::image`]. Those need no version, each is uploaded once.
+#[derive(Clone, Copy)]
 pub struct Images<'a> {
     pub pixels: &'a [u8],
     pub size: [u32; 2],
     pub version: u64,
+    pub table: &'a ImageTable,
 }
 
-impl Images<'_> {
+impl core::fmt::Debug for Images<'_> {
+    fn fmt(&self, out: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        out.debug_struct("Images")
+            .field("size", &self.size)
+            .field("version", &self.version)
+            .field("table", &self.table.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> Images<'a> {
     pub const NONE: Images<'static> = Images {
         pixels: &[],
         size: [0, 0],
         version: 0,
+        table: &NO_IMAGES,
     };
+
+    /// An atlas with no image table.
+    pub const fn atlas(pixels: &'a [u8], size: [u32; 2], version: u64) -> Images<'a> {
+        Images {
+            pixels,
+            size,
+            version,
+            table: &NO_IMAGES,
+        }
+    }
 
     /// Whether the pixels cover the stated size.
     pub fn is_usable(&self) -> bool {
@@ -298,6 +324,8 @@ fn paint_lifted(p: &Painter<'_>, pixels: &mut [u32], region: [u32; 4], lift: f32
         };
         if q.is_textured() {
             blend_glyph(blend, bd, pixels, stride_px, height, &q, atlas);
+        } else if q.is_picture() {
+            blend_picture(bd, pixels, stride_px, height, &q, atlas.images.table);
         } else if q.is_image() {
             blend_image(bd, pixels, stride_px, height, &q, &atlas.images);
         } else if q.shape.is_none() {
@@ -415,46 +443,159 @@ fn texel(p: f32, origin: f32, extent: f32, uv0: f32, uvw: f32, n: u32) -> usize 
 /// Stretch a patch of the image atlas over the quad, nearest sampled,
 /// tinted by the colour and blended by the texel's alpha times the
 /// colour's. What quad.frag does for an image quad.
-fn blend_image(bd: Backdrop, pixels: &mut [u32], stride_px: usize, height: usize, q: &Quad, img: &Images<'_>) {
+fn blend_image(
+    bd: Backdrop,
+    pixels: &mut [u32],
+    stride_px: usize,
+    height: usize,
+    quad: &Quad,
+    img: &Images<'_>,
+) {
     if !img.is_usable() {
         return;
     }
-    let [iw, ih] = img.size;
-    let shaped = !q.shape.is_none();
-    let (x0, y0, x1, y1) = if shaped {
-        match crate::round::bounds(q, stride_px, height) {
-            Some([x0, y0, x1, y1]) => (x0, y0, x1, y1),
+    let [width, rows] = img.size;
+    let ext = extent(quad);
+    blend_sampled(bd, pixels, stride_px, height, quad, |centre_x, centre_y| {
+        let column = texel(
+            centre_x,
+            quad.rect.min[0],
+            ext[0],
+            quad.uv[0],
+            quad.uv[2],
+            width,
+        );
+        let row = texel(
+            centre_y,
+            quad.rect.min[1],
+            ext[1],
+            quad.uv[1],
+            quad.uv[3],
+            rows,
+        );
+        let at = (row * width as usize + column) * 4;
+        let mut out = [0u8; 4];
+        out.copy_from_slice(&img.pixels[at..at + 4]);
+        out
+    });
+}
+
+/// A picture quad, its image stretched over the quad linear sampled as
+/// the GPU's linear clamp sampler does, otherwise as [`blend_image`]. A
+/// stale id draws nothing.
+fn blend_picture(
+    bd: Backdrop,
+    pixels: &mut [u32],
+    stride_px: usize,
+    height: usize,
+    quad: &Quad,
+    table: &ImageTable,
+) {
+    let Some(image) = table.get(quad.picture) else {
+        return;
+    };
+    let ext = extent(quad);
+    blend_sampled(bd, pixels, stride_px, height, quad, |centre_x, centre_y| {
+        let along = quad.uv[0] + (centre_x - quad.rect.min[0]) / ext[0] * quad.uv[2];
+        let down = quad.uv[1] + (centre_y - quad.rect.min[1]) / ext[1] * quad.uv[3];
+        bilinear(&image, along, down)
+    });
+}
+
+/// The quad's size, never zero.
+fn extent(quad: &Quad) -> [f32; 2] {
+    [
+        (quad.rect.max[0] - quad.rect.min[0]).max(1e-6),
+        (quad.rect.max[1] - quad.rect.min[1]).max(1e-6),
+    ]
+}
+
+/// Linear filtered RGBA at normalised `along`, `down`, clamped to the
+/// edge, the Vulkan rule: texel centres at half integers, the four nearest
+/// weighted.
+#[inline]
+fn bilinear(image: &Image<'_>, along: f32, down: f32) -> [u8; 4] {
+    let [width, rows] = image.size;
+    let (left, right, weight_x) = taps(along * width as f32 - 0.5, width);
+    let (top, bottom, weight_y) = taps(down * rows as f32 - 0.5, rows);
+    let stride = width as usize * 4;
+    let at = |column: usize, row: usize| row * stride + column * 4;
+    let corners = [
+        at(left, top),
+        at(right, top),
+        at(left, bottom),
+        at(right, bottom),
+    ];
+    let texels = image.pixels;
+    let mut out = [0u8; 4];
+    for (channel, value) in out.iter_mut().enumerate() {
+        let [top_left, top_right, bottom_left, bottom_right] =
+            corners.map(|at| f32::from(texels[at + channel]));
+        let upper = top_left * (1.0 - weight_x) + top_right * weight_x;
+        let lower = bottom_left * (1.0 - weight_x) + bottom_right * weight_x;
+        *value = (upper * (1.0 - weight_y) + lower * weight_y + 0.5) as u8;
+    }
+    out
+}
+
+/// The two texels either side of `at` in texel space and the weight of
+/// the second, clamped into `0..count`.
+#[inline]
+fn taps(at: f32, count: u32) -> (usize, usize, f32) {
+    let floor = at.floor();
+    let last = count as f32 - 1.0;
+    let first = floor.clamp(0.0, last) as usize;
+    let second = (floor + 1.0).clamp(0.0, last) as usize;
+    (first, second, at - floor)
+}
+
+/// The pixels a textured quad covers, each blended with the texel
+/// `sample` gives for its centre, tinted, times the shape's coverage when
+/// it has one. What quad.frag does for both image kinds.
+fn blend_sampled(
+    bd: Backdrop,
+    pixels: &mut [u32],
+    stride_px: usize,
+    height: usize,
+    quad: &Quad,
+    sample: impl Fn(f32, f32) -> [u8; 4],
+) {
+    let shaped = !quad.shape.is_none();
+    let [left, top, right, bottom] = if shaped {
+        match crate::round::bounds(quad, stride_px, height) {
+            Some(bounds) => bounds,
             None => return,
         }
     } else {
-        let lo = [q.rect.min[0].max(q.clip.min[0]), q.rect.min[1].max(q.clip.min[1])];
-        let hi = [q.rect.max[0].min(q.clip.max[0]), q.rect.max[1].min(q.clip.max[1])];
-        let (x0, x1) = centres(lo[0], hi[0], stride_px);
-        let (y0, y1) = centres(lo[1], hi[1], height);
-        (x0, y0, x1, y1)
+        let lo = [
+            quad.rect.min[0].max(quad.clip.min[0]),
+            quad.rect.min[1].max(quad.clip.min[1]),
+        ];
+        let hi = [
+            quad.rect.max[0].min(quad.clip.max[0]),
+            quad.rect.max[1].min(quad.clip.max[1]),
+        ];
+        let (left, right) = centres(lo[0], hi[0], stride_px);
+        let (top, bottom) = centres(lo[1], hi[1], height);
+        [left, top, right, bottom]
     };
-    let outline = crate::round::Outline::of(q);
-    let ext = [
-        (q.rect.max[0] - q.rect.min[0]).max(1e-6),
-        (q.rect.max[1] - q.rect.min[1]).max(1e-6),
-    ];
-    let tint = Tint::of(q.color);
-    for y in y0..y1 {
-        let ty = texel(y as f32 + 0.5, q.rect.min[1], ext[1], q.uv[1], q.uv[3], ih);
-        let row = &img.pixels[ty * iw as usize * 4..(ty + 1) * iw as usize * 4];
-        let dst = &mut pixels[y * stride_px..y * stride_px + x1.max(x0)];
-        for (x, d) in dst.iter_mut().enumerate().skip(x0) {
-            let cov = if shaped {
-                let dist = outline.distance([x as f32 + 0.5, y as f32 + 0.5]);
-                match crate::round::alpha_byte(outline.coverage(dist), 255.0) {
+    let outline = crate::round::Outline::of(quad);
+    let tint = Tint::of(quad.color);
+    for row in top..bottom {
+        let centre_y = row as f32 + 0.5;
+        let line = &mut pixels[row * stride_px..row * stride_px + right.max(left)];
+        for (column, dst) in line.iter_mut().enumerate().skip(left) {
+            let centre = [column as f32 + 0.5, centre_y];
+            let coverage = if shaped {
+                match crate::round::alpha_byte(outline.coverage(outline.distance(centre)), 255.0) {
                     0 => continue,
-                    c => u32::from(c),
+                    value => u32::from(value),
                 }
             } else {
                 255
             };
-            let tx = texel(x as f32 + 0.5, q.rect.min[0], ext[0], q.uv[0], q.uv[2], iw);
-            *d = tint.over(bd, *d, &row[tx * 4..tx * 4 + 4], cov);
+            let texel = sample(centre[0], centre[1]);
+            *dst = tint.over(bd, *dst, &texel, coverage);
         }
     }
 }
@@ -830,6 +971,7 @@ mod blend_paths {
                 pixels: &image_px,
                 size: [iw, ih],
                 version: 1,
+                table: &crate::image::NO_IMAGES,
             },
         };
         let mut quads = Vec::new();
@@ -1024,9 +1166,11 @@ mod multi_region {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod images {
     use super::*;
     use stein_layout::Rect;
+    use stein_ui::draw::ImageId;
 
     fn r(x: f32, y: f32, w: f32, h: f32) -> Rect {
         Rect {
@@ -1054,6 +1198,7 @@ mod images {
                 pixels: px,
                 size: [2, 2],
                 version: 1,
+                table: &crate::image::NO_IMAGES,
             },
         }
     }
@@ -1117,6 +1262,71 @@ mod images {
         let q = Quad::image(r(0.0, 0.0, 2.0, 2.0), ALL, 0xffff_ffff, [0.0, 0.0, 1.0, 1.0]);
         let out = draw(&[q], 2, 2, &PX[..8]);
         assert!(out.iter().all(|&p| p == 0x0011_1111));
+    }
+
+    fn draw_pictures(quads: &[Quad], width: usize, height: usize, table: &ImageTable) -> Vec<u32> {
+        let images = Images {
+            table,
+            ..Images::NONE
+        };
+        let atlas = Atlas {
+            pixels: &[],
+            size: [0, 0],
+            images,
+        };
+        let mut out = vec![0x0011_1111; width * height];
+        paint(Blend::Scalar, &mut out, width, quads, &atlas);
+        out
+    }
+
+    #[test]
+    fn a_picture_at_one_to_one_copies_its_texels() {
+        let mut table = ImageTable::new(4, 1 << 10);
+        let id = table.create([2, 2], &PX).unwrap();
+        let quad = Quad::picture(r(1.0, 1.0, 2.0, 2.0), ALL, 0xffff_ffff, id, Quad::WHOLE);
+        let out = draw_pictures(&[quad], 4, 4, &table);
+        assert_eq!(out[4 + 1], 0x00ff_0000);
+        assert_eq!(out[4 + 2], 0x0000_ff00);
+        assert_eq!(out[8 + 1], 0x0000_00ff);
+        assert_eq!(out[8 + 2], 0x0011_1111, "alpha 0 leaves what was there");
+        assert!(quad.is_picture() && quad.is_image() && !quad.is_textured());
+    }
+
+    #[test]
+    fn a_scaled_picture_is_linear_filtered_and_clamped_at_the_edges() {
+        let mut table = ImageTable::new(4, 1 << 10);
+        let id = table
+            .create([2, 1], &[0, 0, 0, 255, 255, 255, 255, 255])
+            .unwrap();
+        let quad = Quad::picture(r(0.0, 0.0, 4.0, 1.0), ALL, 0xffff_ffff, id, Quad::WHOLE);
+        let out = draw_pictures(&[quad], 4, 1, &table);
+        let grey = |level: u32| level << 16 | level << 8 | level;
+        assert_eq!(out, vec![grey(0), grey(64), grey(191), grey(255)]);
+    }
+
+    #[test]
+    fn a_stale_or_unknown_picture_draws_nothing() {
+        let mut table = ImageTable::new(4, 1 << 10);
+        let id = table.create([2, 2], &PX).unwrap();
+        table.free(id).unwrap();
+        let quad = Quad::picture(r(0.0, 0.0, 2.0, 2.0), ALL, 0xffff_ffff, id, Quad::WHOLE);
+        assert!(
+            draw_pictures(&[quad], 2, 2, &table)
+                .iter()
+                .all(|&p| p == 0x0011_1111)
+        );
+        let unknown = Quad::picture(
+            r(0.0, 0.0, 2.0, 2.0),
+            ALL,
+            0xffff_ffff,
+            ImageId::new(3, 1),
+            Quad::WHOLE,
+        );
+        assert!(
+            draw_pictures(&[unknown], 2, 2, &table)
+                .iter()
+                .all(|&p| p == 0x0011_1111)
+        );
     }
 
     #[test]

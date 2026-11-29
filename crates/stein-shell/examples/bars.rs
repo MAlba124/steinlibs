@@ -256,6 +256,7 @@ impl MultiScene for Bars {
             pixels: &self.checker,
             size: [8, 8],
             version: 1,
+            table: &stein_shell::image::NO_IMAGES,
         }
     }
 

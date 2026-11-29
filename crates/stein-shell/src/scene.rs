@@ -100,6 +100,9 @@ pub trait Scene: 'static {
     /// RGBA atlas that image quads sample. Bump its version when the
     /// pixels change, and damage what shows them: the quads alone do not
     /// differ.
+    ///
+    /// Also the scene's image table, which picture quads name by id. Those
+    /// need no version: a new image is a new id, so the quads differ.
     fn images(&self) -> Images<'_> {
         Images::NONE
     }

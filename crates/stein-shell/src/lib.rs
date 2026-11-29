@@ -29,6 +29,7 @@ macro_rules! trace {
 pub mod blend;
 pub mod clipboard;
 pub mod gpu;
+pub mod image;
 mod input;
 pub mod keyboard;
 pub mod layer;
@@ -46,6 +47,7 @@ pub mod video;
 
 pub use blend::Blend;
 pub use gpu::{Begun, GpuCtx, GpuPaint, PaintError, Presenting};
+pub use image::{ImageError, ImageId, ImageTable};
 pub use keyboard::{Keyboard, KeyboardError};
 pub use layer::{Anchor, Keys, Layer, LayerError, Level};
 pub use multi::{MultiScene, Output, Popup, Role, Side, Want};

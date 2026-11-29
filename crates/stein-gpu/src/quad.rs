@@ -51,8 +51,11 @@ pub enum QuadKind {
     Solid = 0,
     /// Atlas bytes are coverage, times colour.
     Coverage = 1,
-    /// RGBA texture times colour.
+    /// RGBA texture times colour, nearest sampled.
     Image = 2,
+    /// RGBA texture times colour, linear sampled, for images drawn at any
+    /// scale.
+    ImageLinear = 3,
 }
 
 /// One quad as the shader reads it. 64 bytes, 16 aligned.
