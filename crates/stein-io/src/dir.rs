@@ -7,7 +7,7 @@
 use core::mem::MaybeUninit;
 
 use rustix::fs::FileType;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use rustix::fs::RawDir;
 use rustix::io::Errno;
 use std::os::fd::BorrowedFd;
@@ -21,7 +21,7 @@ pub struct DirEntry<'a> {
 
 /// Call `f` for every entry of the directory behind `fd`. Advances the
 /// descriptor, so listing twice needs a fresh open.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn list(
     fd: BorrowedFd<'_>,
     buf: &mut [MaybeUninit<u8>],
@@ -50,7 +50,7 @@ pub const NAME_MAX: usize = 255;
 /// Pack as many whole entries as fit into `out`, as [`entries`] reads them.
 /// Returns bytes written, zero at end. The descriptor is left at the first
 /// entry that did not fit. `EINVAL` if none fit.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn pack(fd: BorrowedFd<'_>, out: &mut [u8]) -> Result<usize, Errno> {
     use rustix::fs::{SeekFrom, seek, tell};
     let mut raw = [MaybeUninit::<u8>::uninit(); 4096];

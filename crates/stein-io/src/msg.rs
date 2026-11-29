@@ -33,7 +33,7 @@ pub const NAME_ROOM: usize = crate::queue::ADDR_LEN;
 pub const HEAD_NAMED: usize = OUT_LEN + NAME_ROOM + CONTROL_ROOM;
 
 /// `cmsg_len`, a `size_t` on Linux and a `socklen_t` on Apple targets.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 type CmsgLen = usize;
 #[cfg(target_vendor = "apple")]
 type CmsgLen = u32;
@@ -41,7 +41,7 @@ type CmsgLen = u32;
 /// `cmsg_len` width.
 const LEN: usize = size_of::<CmsgLen>();
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn widen(len: CmsgLen) -> usize {
     len
 }
@@ -52,7 +52,7 @@ fn widen(len: CmsgLen) -> usize {
 }
 
 /// Control message alignment, a `size_t` on Linux and four bytes on Apple targets.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub const CMSG_ALIGN: usize = size_of::<usize>();
 #[cfg(target_vendor = "apple")]
 pub const CMSG_ALIGN: usize = 4;

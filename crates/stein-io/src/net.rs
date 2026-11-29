@@ -20,7 +20,7 @@ fn socket(addr: SocketAddr, kind: SocketType) -> Result<OwnedFd, Errno> {
 }
 
 /// A non-blocking, close-on-exec socket.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn socket_of(family: AddressFamily, kind: SocketType) -> Result<OwnedFd, Errno> {
     use rustix::net::SocketFlags;
     net::socket_with(
@@ -65,7 +65,7 @@ pub fn tcp_listen_with(addr: SocketAddr, reuse_port: bool, backlog: i32) -> Resu
 }
 
 /// Accept one connection, non-blocking and close-on-exec.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn accept(listener: impl AsFd) -> Result<OwnedFd, Errno> {
     use rustix::net::SocketFlags;
     net::accept_with(listener, SocketFlags::NONBLOCK | SocketFlags::CLOEXEC)
@@ -147,7 +147,7 @@ pub fn unix_connect(to: UnixAddr<'_>) -> Result<(OwnedFd, Started), Errno> {
     Ok((fd, started))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn abstract_name(name: &[u8]) -> Result<SocketAddrUnix, Errno> {
     SocketAddrUnix::new_abstract_name(name)
 }

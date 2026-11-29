@@ -1,4 +1,6 @@
 //! `epoll` poller for the readiness backend in `ready`, and the Linux syscalls it runs.
+//! Android apps run under a seccomp filter that kills on calls bionic did not wrap at the
+//! app's API level, so there the newer ones are emulated or refused.
 //!
 //! Descriptors are watched edge triggered for both directions with `EPOLLRDHUP`. A
 //! `timerfd` in the set is armed to the earliest deadline, so the epoll fd wakes for it.
@@ -225,6 +227,7 @@ pub(super) mod sys {
     /// `preadv2` or `pwritev2` at the position with `RWF_NOWAIT`, so a blocking pipe or
     /// socket gives `EAGAIN` rather than blocking. `EOPNOTSUPP` for a file without a
     /// non-blocking path.
+    #[cfg(target_os = "linux")]
     pub(in crate::queue) fn nowait(fd: RawFd, m: Mem, write: bool) -> i32 {
         let iov = libc::iovec {
             iov_base: m.ptr().cast(),
@@ -256,6 +259,7 @@ pub(super) mod sys {
         retry(|| unsafe { libc::accept4(fd, name, len, flags) } as isize)
     }
 
+    #[cfg(target_os = "linux")]
     pub(in crate::queue) fn open2(
         dir: RawFd,
         p: Mem,
@@ -269,6 +273,7 @@ pub(super) mod sys {
         retry(|| unsafe { libc::syscall(libc::SYS_openat2, dir, path(p), how, size) } as isize)
     }
 
+    #[cfg(target_os = "linux")]
     pub(in crate::queue) fn statx(dir: RawFd, p: Mem, out: Mem, follow: bool) -> i32 {
         let flags = crate::queue::uring::statx_flags(p.is_empty(), follow);
         let buf = out.ptr().cast::<libc::statx>();
@@ -276,9 +281,91 @@ pub(super) mod sys {
         retry(|| unsafe { libc::statx(dir, path(p), flags, mask, buf) } as isize)
     }
 
+    #[cfg(target_os = "linux")]
     pub(in crate::queue) fn sync_range(fd: RawFd, at: u64, len: u32, flags: u32) -> i32 {
         let (at, len) = (at as libc::off64_t, len as libc::off64_t);
         retry(|| unsafe { libc::sync_file_range(fd, at, len, flags) } as isize)
+    }
+
+    /// No `preadv2` before Android 13, the caller polls instead.
+    #[cfg(target_os = "android")]
+    pub(in crate::queue) fn nowait(_fd: RawFd, _m: Mem, _write: bool) -> i32 {
+        -libc::EOPNOTSUPP
+    }
+
+    /// No `openat2` before Android 12, as on a kernel older than 5.6.
+    #[cfg(target_os = "android")]
+    pub(in crate::queue) fn open2(
+        _dir: RawFd,
+        _p: Mem,
+        _flags: OFlags,
+        _mode: Mode,
+        _resolve: ResolveFlags,
+    ) -> i32 {
+        -libc::ENOSYS
+    }
+
+    /// `fstatat(2)` into a `struct statx` at `out`, which holds `STATX_LEN` bytes. No
+    /// mount id.
+    #[cfg(target_os = "android")]
+    pub(in crate::queue) fn statx(dir: RawFd, p: Mem, out: Mem, follow: bool) -> i32 {
+        let mut st = core::mem::MaybeUninit::<libc::stat>::uninit();
+        let at = st.as_mut_ptr();
+        let empty = if p.is_empty() { libc::AT_EMPTY_PATH } else { 0 };
+        let flags = empty | if follow { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
+        let r = retry(|| unsafe { libc::fstatat(dir, path(p), at, flags) } as isize);
+        if r < 0 {
+            return r;
+        }
+        // SAFETY: the stat succeeded and filled it.
+        let st = unsafe { st.assume_init() };
+        let sx = from_stat(&st);
+        // SAFETY: `check_shape` made `out` at least `STATX_LEN`, a statx fits, unaligned.
+        unsafe { core::ptr::write_unaligned(out.ptr().cast::<libc::statx>(), sx) };
+        0
+    }
+
+    #[cfg(target_os = "android")]
+    fn stamp(sec: i64, nsec: i64) -> libc::statx_timestamp {
+        // SAFETY: integers, all zeros is valid.
+        let mut at: libc::statx_timestamp = unsafe { core::mem::zeroed() };
+        at.tv_sec = sec;
+        at.tv_nsec = u32::try_from(nsec).unwrap_or(0);
+        at
+    }
+
+    /// A `struct stat` in statx shape. The field types differ between 32 and 64 bit Android.
+    #[cfg(target_os = "android")]
+    #[allow(clippy::unnecessary_cast)]
+    fn from_stat(st: &libc::stat) -> libc::statx {
+        let dev = st.st_dev as u64;
+        let rdev = st.st_rdev as u64;
+        // SAFETY: integers, all zeros is valid.
+        let mut sx: libc::statx = unsafe { core::mem::zeroed() };
+        sx.stx_mask = crate::queue::STATX_BASIC_STATS;
+        sx.stx_blksize = st.st_blksize as u32;
+        sx.stx_nlink = st.st_nlink as u32;
+        sx.stx_uid = st.st_uid;
+        sx.stx_gid = st.st_gid;
+        sx.stx_mode = st.st_mode as u16;
+        sx.stx_ino = st.st_ino as u64;
+        sx.stx_size = st.st_size as u64;
+        sx.stx_blocks = st.st_blocks as u64;
+        sx.stx_atime = stamp(st.st_atime as i64, st.st_atime_nsec as i64);
+        sx.stx_ctime = stamp(st.st_ctime as i64, st.st_ctime_nsec as i64);
+        sx.stx_mtime = stamp(st.st_mtime as i64, st.st_mtime_nsec as i64);
+        sx.stx_rdev_major = rustix::fs::major(rdev);
+        sx.stx_rdev_minor = rustix::fs::minor(rdev);
+        sx.stx_dev_major = rustix::fs::major(dev);
+        sx.stx_dev_minor = rustix::fs::minor(dev);
+        sx
+    }
+
+    /// Bionic wraps it from API 26, the libc crate does not bind it.
+    #[cfg(target_os = "android")]
+    pub(in crate::queue) fn sync_range(fd: RawFd, at: u64, len: u32, flags: u32) -> i32 {
+        let (at, len) = (at as libc::off64_t, len as libc::off64_t);
+        retry(|| unsafe { libc::syscall(libc::SYS_sync_file_range, fd, at, len, flags) } as isize)
     }
 
     /// Returns the error itself, as `posix_fadvise` does not set `errno`.

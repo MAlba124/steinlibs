@@ -1,4 +1,4 @@
-//! Completion-based io over `io_uring` or epoll on Linux, kqueue on Apple targets.
+//! Completion-based io over `io_uring` or epoll on Linux, epoll on Android, kqueue on Apple.
 //!
 //! The driver owns all buffers. Operations name regions by id, so callers never hold `&mut`
 //! to memory the kernel may write.

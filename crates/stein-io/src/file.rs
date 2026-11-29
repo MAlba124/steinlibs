@@ -78,7 +78,7 @@ pub fn meta(bytes: &[u8]) -> Option<FileMeta> {
 }
 
 /// `makedev` widened as std's `MetadataExt::dev`, which sign-extends Darwin's `i32`.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn makedev(major: u32, minor: u32) -> u64 {
     rustix::fs::makedev(major, minor)
 }
@@ -90,7 +90,7 @@ fn makedev(major: u32, minor: u32) -> u64 {
 }
 
 /// Major and minor of a [`FileMeta::dev`].
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn split_dev(dev: u64) -> (u32, u32) {
     (rustix::fs::major(dev), rustix::fs::minor(dev))
 }
@@ -109,6 +109,22 @@ pub(crate) fn stat_now(fd: BorrowedFd<'_>) -> Result<FileMeta, Errno> {
     let mask = StatxFlags::from_bits_retain(crate::queue::STATX_MASK);
     let sx = rustix::fs::statx(fd, "", AtFlags::EMPTY_PATH, mask)?;
     Ok(from_statx(&sx))
+}
+
+/// Stat an open descriptor now, as [`meta`] would read it. `fstat`, as app seccomp before
+/// Android 11 kills on `statx`. No mount id.
+#[cfg(target_os = "android")]
+pub(crate) fn stat_now(fd: BorrowedFd<'_>) -> Result<FileMeta, Errno> {
+    let st = rustix::fs::fstat(fd)?;
+    Ok(FileMeta {
+        mode: st.st_mode as u16,
+        size: st.st_size as u64,
+        mtime_sec: st.st_mtime as i64,
+        mtime_nsec: u32::try_from(st.st_mtime_nsec).unwrap_or(0),
+        ino: st.st_ino as u64,
+        dev: st.st_dev as u64,
+        mnt_id: None,
+    })
 }
 
 /// Stat an open descriptor now, as [`meta`] would read it. No mount id on Darwin.

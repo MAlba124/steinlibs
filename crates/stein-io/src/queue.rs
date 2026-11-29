@@ -1,5 +1,5 @@
 //! Completion queue over owned slots and caller-vouched memory. `io_uring` or `epoll` on
-//! Linux, `kqueue` on Apple targets.
+//! Linux, `epoll` on Android, `kqueue` on Apple targets.
 //!
 //! Every operation ends with exactly one completion without [`F_MORE`]. Its slot and
 //! the memory it names belong to the kernel until that completion is taken.
@@ -16,7 +16,7 @@ use std::os::fd::{BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub use rustix::fs::ResolveFlags;
 use rustix::fs::{Mode, OFlags};
 use rustix::io::Errno;
@@ -24,12 +24,12 @@ use rustix::io::Errno;
 use crate::error::IoError;
 use crate::pinned::Pinned;
 
-#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
-compile_error!("stein-io runs on Linux and Apple targets");
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+compile_error!("stein-io runs on Linux, Android and Apple targets");
 
 #[cfg(target_vendor = "apple")]
 mod compat;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod epoll;
 mod hold;
 #[cfg(target_vendor = "apple")]
@@ -41,13 +41,13 @@ mod uring;
 
 #[cfg(target_vendor = "apple")]
 pub use compat::{ResolveFlags, Statx, StatxTimestamp};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use epoll as poller;
 #[cfg(target_vendor = "apple")]
 use kqueue as poller;
 #[cfg(any(feature = "driver", test))]
 pub(crate) use poller::fds;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub use rustix::fs::{Statx, StatxTimestamp};
 pub use slot::Owned;
 
@@ -427,7 +427,7 @@ pub enum Backend {
 
 impl Backend {
     /// This target's readiness backend.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub const READINESS: Backend = Backend::Epoll;
     /// This target's readiness backend.
     #[cfg(target_vendor = "apple")]
@@ -458,7 +458,7 @@ pub enum Want {
 
 impl Want {
     /// This target's readiness backend, see [`Backend::READINESS`].
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub const READINESS: Want = Want::Epoll;
     /// This target's readiness backend, see [`Backend::READINESS`].
     #[cfg(target_vendor = "apple")]
@@ -1608,6 +1608,15 @@ fn start(setup: &Setup, slots: u32) -> Result<Engine, IoError> {
     }
 }
 
+/// Apps run under a seccomp filter that kills on `io_uring_setup`, so no ring is tried.
+#[cfg(target_os = "android")]
+fn start(setup: &Setup, _slots: u32) -> Result<Engine, IoError> {
+    match setup.want {
+        Want::Epoll | Want::Any => Ok(Engine::Ready(poller::Poll::new()?)),
+        Want::Uring | Want::Kqueue => Err(IoError::Unsupported),
+    }
+}
+
 #[cfg(target_vendor = "apple")]
 fn start(setup: &Setup, _slots: u32) -> Result<Engine, IoError> {
     match setup.want {
@@ -1857,7 +1866,7 @@ pub fn statx_of(bytes: &[u8]) -> Option<Statx> {
 }
 
 /// Address family of a `sockaddr`, a `u16` on Linux.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn family_of(bytes: &[u8]) -> Option<i32> {
     Some(u16::from_ne_bytes(bytes.get(0..2)?.try_into().ok()?).into())
 }
