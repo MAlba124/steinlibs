@@ -14,7 +14,7 @@ fn main() {
     println!("stein-io, {TURNS} turns of a write and a read, best of {RUNS}\n");
     println!("{:<8}  {:>12}  {:>12}", "backend", "ns a turn", "worst run");
     let only = std::env::args().nth(1);
-    for back in [Backend::Epoll, Backend::Uring] {
+    for back in [Backend::READINESS, Backend::Uring] {
         let name = format!("{back:?}").to_lowercase();
         if only.as_ref().is_some_and(|o| *o != name) {
             continue;

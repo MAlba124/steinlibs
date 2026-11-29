@@ -114,7 +114,7 @@ pub struct Io {
     held: Vec<Option<Held>>,
     /// Held memory the kernel may still read after a cancel, keyed by user data.
     held_quarantine: Vec<(u64, Shared)>,
-    /// The eventfd [`Waker`]s write, polled under [`WAKE`].
+    /// The descriptor [`Waker`]s wake, polled under [`WAKE`].
     wake: Option<OwnedFd>,
     /// How long the drop waits for the queue to drain.
     drain: Duration,
@@ -146,6 +146,7 @@ impl Io {
         let want = match want {
             Backend::Epoll => Want::Epoll,
             Backend::Uring => Want::Uring,
+            Backend::Kqueue => Want::Kqueue,
         };
         Io::start(
             store,
@@ -672,7 +673,7 @@ impl Io {
 
     /// Harvest what the readiness backend finished inline.
     fn settle_now(&mut self) {
-        if self.q.backend() == Backend::Epoll && self.q.ready() {
+        if self.q.backend() == Backend::READINESS && self.q.ready() {
             self.harvest();
         }
     }
@@ -1061,7 +1062,7 @@ fn result_of(res: i32) -> Result<u32, Errno> {
 pub(crate) const CLOSING: u64 = (u32::MAX as u64) << 32;
 /// User data of the readiness backend mailbox poll.
 pub(crate) const MAIL: u64 = u64::MAX;
-/// User data of the [`Waker`] eventfd poll. No close carries an fd this high.
+/// User data of the [`Waker`] descriptor poll. No close carries an fd this high.
 pub(crate) const WAKE: u64 = u64::MAX - 1;
 /// No queue entry.
 pub(crate) const NO_KEY: u64 = u64::MAX;

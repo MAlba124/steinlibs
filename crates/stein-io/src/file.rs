@@ -1,6 +1,12 @@
-//! [`crate::op::Kind::Stat`] buffer layout, the head of `struct statx` on both backends.
+//! [`crate::op::Kind::Stat`] buffer layout, the head of `struct statx` on every backend.
+//! The `kqueue` backend writes Linux's layout too.
 
-use rustix::fs::{FileType, Statx, StatxFlags};
+use std::os::fd::BorrowedFd;
+
+use rustix::fs::FileType;
+use rustix::io::Errno;
+
+use crate::queue::Statx;
 
 /// Bytes of the statx head [`meta`] reads. Ends after `stx_mnt_id` at 144.
 pub const META_LEN: u32 = 152;
@@ -21,7 +27,9 @@ pub struct FileMeta {
 
 impl FileMeta {
     pub fn file_type(&self) -> FileType {
-        FileType::from_raw_mode(self.mode as u32)
+        // `RawMode` is `u32` on Linux and `u16` on Apple targets.
+        let mode = self.mode as rustix::fs::RawMode;
+        FileType::from_raw_mode(mode)
     }
 
     pub fn is_regular(&self) -> bool {
@@ -47,7 +55,7 @@ const AT_MTIME: usize = 112;
 const AT_DEV_MAJOR: usize = 136;
 const AT_DEV_MINOR: usize = 140;
 const AT_MNT_ID: usize = 144;
-const MNT_ID: u32 = StatxFlags::MNT_ID.bits();
+const MNT_ID: u32 = crate::queue::STATX_MNT_ID;
 
 /// Parse a stat buffer. `None` if shorter than [`META_LEN`].
 pub fn meta(bytes: &[u8]) -> Option<FileMeta> {
@@ -64,8 +72,57 @@ pub fn meta(bytes: &[u8]) -> Option<FileMeta> {
         mtime_sec: i64::from_ne_bytes(take(bytes, AT_MTIME)?),
         mtime_nsec: u32::from_ne_bytes(take(bytes, AT_MTIME + 8)?),
         ino: u64::from_ne_bytes(take(bytes, AT_INO)?),
-        dev: rustix::fs::makedev(major, minor),
+        dev: makedev(major, minor),
         mnt_id: (mask & MNT_ID != 0).then_some(mnt_id),
+    })
+}
+
+/// `makedev` widened as std's `MetadataExt::dev`, which sign-extends Darwin's `i32`.
+#[cfg(target_os = "linux")]
+fn makedev(major: u32, minor: u32) -> u64 {
+    rustix::fs::makedev(major, minor)
+}
+
+/// `makedev` widened as std's `MetadataExt::dev`, which sign-extends Darwin's `i32`.
+#[cfg(target_vendor = "apple")]
+fn makedev(major: u32, minor: u32) -> u64 {
+    rustix::fs::makedev(major, minor) as u64
+}
+
+/// Major and minor of a [`FileMeta::dev`].
+#[cfg(target_os = "linux")]
+fn split_dev(dev: u64) -> (u32, u32) {
+    (rustix::fs::major(dev), rustix::fs::minor(dev))
+}
+
+/// Major and minor of a [`FileMeta::dev`].
+#[cfg(target_vendor = "apple")]
+fn split_dev(dev: u64) -> (u32, u32) {
+    let dev = dev as i32;
+    (rustix::fs::major(dev), rustix::fs::minor(dev))
+}
+
+/// Stat an open descriptor now, as [`meta`] would read it.
+#[cfg(target_os = "linux")]
+pub(crate) fn stat_now(fd: BorrowedFd<'_>) -> Result<FileMeta, Errno> {
+    use rustix::fs::{AtFlags, StatxFlags};
+    let mask = StatxFlags::from_bits_retain(crate::queue::STATX_MASK);
+    let sx = rustix::fs::statx(fd, "", AtFlags::EMPTY_PATH, mask)?;
+    Ok(from_statx(&sx))
+}
+
+/// Stat an open descriptor now, as [`meta`] would read it. No mount id on Darwin.
+#[cfg(target_vendor = "apple")]
+pub(crate) fn stat_now(fd: BorrowedFd<'_>) -> Result<FileMeta, Errno> {
+    let st = rustix::fs::fstat(fd)?;
+    Ok(FileMeta {
+        mode: st.st_mode,
+        size: st.st_size as u64,
+        mtime_sec: st.st_mtime,
+        mtime_nsec: u32::try_from(st.st_mtime_nsec).unwrap_or(0),
+        ino: st.st_ino,
+        dev: st.st_dev as u64,
+        mnt_id: None,
     })
 }
 
@@ -77,7 +134,7 @@ pub fn from_statx(sx: &Statx) -> FileMeta {
         mtime_sec: sx.stx_mtime.tv_sec,
         mtime_nsec: sx.stx_mtime.tv_nsec,
         ino: sx.stx_ino,
-        dev: rustix::fs::makedev(sx.stx_dev_major, sx.stx_dev_minor),
+        dev: makedev(sx.stx_dev_major, sx.stx_dev_minor),
         mnt_id: (sx.stx_mask & MNT_ID != 0).then_some(sx.stx_mnt_id),
     }
 }
@@ -102,8 +159,9 @@ pub fn encode(m: &FileMeta, out: &mut [u8]) {
     put(out, AT_SIZE, &m.size.to_ne_bytes());
     put(out, AT_MTIME, &m.mtime_sec.to_ne_bytes());
     put(out, AT_MTIME + 8, &m.mtime_nsec.to_ne_bytes());
-    put(out, AT_DEV_MAJOR, &rustix::fs::major(m.dev).to_ne_bytes());
-    put(out, AT_DEV_MINOR, &rustix::fs::minor(m.dev).to_ne_bytes());
+    let (major, minor) = split_dev(m.dev);
+    put(out, AT_DEV_MAJOR, &major.to_ne_bytes());
+    put(out, AT_DEV_MINOR, &minor.to_ne_bytes());
     put(out, AT_MNT_ID, &m.mnt_id.unwrap_or(0).to_ne_bytes());
 }
 

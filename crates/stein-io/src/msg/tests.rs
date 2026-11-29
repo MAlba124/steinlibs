@@ -48,9 +48,13 @@ fn the_layout_is_the_kernels() {
         kind: 2,
         data: &[9, 8, 7],
     };
-    assert_eq!(encode(&mut room, c), Some(CMSG_HDR + 8));
-    assert_eq!(&room[..8], &(CMSG_HDR + 3).to_ne_bytes());
-    assert_eq!(&room[CMSG_HDR..CMSG_HDR + 8], &[9, 8, 7, 0, 0, 0, 0, 0]);
+    let padded = (CMSG_HDR + 3).next_multiple_of(CMSG_ALIGN);
+    assert_eq!(encode(&mut room, c), Some(padded));
+    assert_eq!(&room[..LEN], &(CMSG_HDR as CmsgLen + 3).to_ne_bytes());
+    assert_eq!(
+        &room[CMSG_HDR..padded],
+        &[9, 8, 7, 0, 0, 0, 0, 0][..padded - CMSG_HDR]
+    );
 }
 
 #[test]
@@ -82,9 +86,9 @@ fn a_short_or_lying_buffer_is_not_trusted() {
     assert_eq!(parse(&b).unwrap().payload, b"xy");
     // A message longer than the room, or shorter than its own header.
     let mut room = [0u8; CONTROL_ROOM];
-    room[..8].copy_from_slice(&500usize.to_ne_bytes());
+    room[..LEN].copy_from_slice(&(500 as CmsgLen).to_ne_bytes());
     assert_eq!(first(&room), None);
-    room[..8].copy_from_slice(&3usize.to_ne_bytes());
+    room[..LEN].copy_from_slice(&(3 as CmsgLen).to_ne_bytes());
     assert_eq!(first(&room), None);
 }
 
@@ -106,9 +110,10 @@ fn every_control_message_is_walked() {
         kind: libc::IP_TOS,
         data: &[2],
     };
+    // `UDP_GRO` by number, the walk only carries it.
     let gro = Control {
-        level: libc::SOL_UDP,
-        kind: libc::UDP_GRO,
+        level: libc::IPPROTO_UDP,
+        kind: 104,
         data: &1400i32.to_ne_bytes(),
     };
     let a = encode(&mut room, tos).unwrap();
@@ -121,12 +126,24 @@ fn every_control_message_is_walked() {
     assert_eq!(controls(&[]).count(), 0);
 }
 
+/// The family of a `sockaddr_in`, a `u16` on Linux.
+#[cfg(target_os = "linux")]
+fn family(name: &mut [u8; 16]) {
+    name[..2].copy_from_slice(&(libc::AF_INET as u16).to_ne_bytes());
+}
+
+/// Length then family bytes on Apple targets.
+#[cfg(target_vendor = "apple")]
+fn family(name: &mut [u8; 16]) {
+    name[..2].copy_from_slice(&[16, libc::AF_INET as u8]);
+}
+
 #[test]
 fn a_named_buffer_reads_sender_controls_and_payload() {
     let payload = b"named";
     let mut b = vec![0u8; HEAD_NAMED + payload.len()];
     let mut name = [0u8; 16];
-    name[..2].copy_from_slice(&(libc::AF_INET as u16).to_ne_bytes());
+    family(&mut name);
     name[2..4].copy_from_slice(&4433u16.to_be_bytes());
     name[4..8].copy_from_slice(&[127, 0, 0, 1]);
     b[OUT_LEN..OUT_LEN + 16].copy_from_slice(&name);

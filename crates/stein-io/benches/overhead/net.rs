@@ -602,6 +602,8 @@ fn stein_io(ctx: &mut Ctx, s: &Set, back: Backend, multi: bool) -> Result<(), Be
         (Backend::Uring, true) => "io-uring-multi",
         (Backend::Epoll, false) => "io-epoll",
         (Backend::Epoll, true) => "io-epoll-multi",
+        (Backend::Kqueue, false) => "io-kqueue",
+        (Backend::Kqueue, true) => "io-kqueue-multi",
     };
     if !ctx.wants(s.w, name) {
         return Ok(());

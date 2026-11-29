@@ -1,15 +1,14 @@
 //! Cross-thread wakeups. Values posted into another driver's completion queue.
-//! `MSG_RING` between rings, an 8-byte-per-value pipe for an epoll target.
+//! `MSG_RING` between rings, an 8-byte-per-value pipe for a readiness target.
 //!
-//! A [`Waker`] wakes a driver from any thread, one without a driver of its own too. An
-//! eventfd the driver polls, its wakes merged into one [`Kind::Wake`] until the next look.
+//! A [`Waker`] wakes a driver from any thread, one without a driver of its own too. A
+//! descriptor the driver polls, an eventfd on Linux and a kqueue with an `EVFILT_USER`
+//! event on Apple targets, its wakes merged into one [`Kind::Wake`] until the next look.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rustix::event::{EventfdFlags, eventfd};
-use rustix::pipe::PipeFlags;
-
 use super::*;
+use crate::queue::fds;
 
 /// Handle to send to another thread. Owns its fd, so it may outlive the target.
 #[derive(Debug)]
@@ -38,7 +37,7 @@ impl Peer {
         self.fd
     }
 
-    /// A ring target, posted to with `MSG_RING`, else an epoll target's pipe.
+    /// A ring target, posted to with `MSG_RING`, else a readiness target's pipe.
     pub fn is_ring(&self) -> bool {
         self.ring
     }
@@ -47,16 +46,15 @@ impl Peer {
 /// Values read off the pipe per batch.
 const MAIL_BATCH: usize = 64;
 
-/// Wakes one driver from any thread. Clones share the eventfd, which outlives the driver,
-/// so a wake after it is gone does nothing.
+/// Wakes one driver from any thread. Clones share the wake descriptor, which outlives the
+/// driver, so a wake after it is gone does nothing.
 #[derive(Clone, Debug)]
 pub struct Waker(Arc<OwnedFd>);
 
 impl Waker {
     /// The driver gets a [`Kind::Wake`] completion, one for every wake before it looks.
     pub fn wake(&self) {
-        // A full counter is a wake already pending.
-        let _ = rustix::io::write(&*self.0, &1u64.to_ne_bytes());
+        fds::wake(self.0.as_fd());
     }
 }
 
@@ -82,8 +80,7 @@ impl Io {
     }
 
     fn start_mail(&mut self) -> Result<(), IoError> {
-        let flags = PipeFlags::CLOEXEC | PipeFlags::NONBLOCK;
-        let (rx, tx) = rustix::pipe::pipe_with(flags).map_err(IoError::Kernel)?;
+        let (rx, tx) = fds::pipe(true).map_err(IoError::Kernel)?;
         let fd = rx.as_raw_fd();
         self.mail = Some((rx, tx));
         self.arm_mail(fd).inspect_err(|_| self.drop_mail())
@@ -97,7 +94,7 @@ impl Io {
         }
     }
 
-    /// Stop polling the waker's eventfd. The next [`Io::waker`] starts a new one.
+    /// Stop polling the wake descriptor. The next [`Io::waker`] starts a new one.
     fn drop_wake(&mut self) {
         if let Some(fd) = self.wake.take() {
             self.q.forget(fd.as_raw_fd());
@@ -114,11 +111,10 @@ impl Io {
         self.q.push_apart(poll, MAIL).map(drop)
     }
 
-    /// A waker for this driver, its eventfd made and polled on the first call.
+    /// A waker for this driver, its wake descriptor made and polled on the first call.
     pub fn waker(&mut self) -> Result<Waker, IoError> {
         if self.wake.is_none() {
-            let flags = EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK;
-            let fd = eventfd(0, flags).map_err(IoError::Kernel)?;
+            let fd = fds::waker().map_err(IoError::Kernel)?;
             self.arm_wake(fd.as_raw_fd())?;
             self.wake = Some(fd);
         }
@@ -138,9 +134,9 @@ impl Io {
         self.q.push_apart(poll, WAKE).map(drop)
     }
 
-    /// Drains the eventfd, delivers one [`Kind::Wake`] and polls again. A failed poll, or
-    /// a poll that cannot be pushed again, is delivered as the error and the eventfd goes,
-    /// so no later wake is lost unseen. The next [`Io::waker`] starts over.
+    /// Drains the wake descriptor, delivers one [`Kind::Wake`] and polls again. A failed
+    /// poll, or a poll that cannot be pushed again, is delivered as the error and the
+    /// descriptor goes, so no later wake is lost unseen. The next [`Io::waker`] starts over.
     fn woken(&mut self, res: i32) {
         let Some(f) = &self.wake else {
             return;
@@ -149,8 +145,7 @@ impl Io {
         let mut result = if res < 0 {
             Err(Errno::from_raw_os_error(-res))
         } else {
-            let mut n = [0u8; 8];
-            let _ = rustix::io::read(f, &mut n);
+            fds::drain(f.as_fd());
             Ok(0)
         };
         if result.is_ok() {
@@ -267,7 +262,7 @@ impl Io {
         }
     }
 
-    /// Completions dropped for lack of kernel memory. Always zero on epoll.
+    /// Completions dropped for lack of kernel memory. Always zero on readiness backends.
     pub fn cq_overflow(&mut self) -> u32 {
         self.q.overflow()
     }

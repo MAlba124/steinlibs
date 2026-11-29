@@ -342,6 +342,8 @@ fn stein_io(
         (Backend::Uring, true) => "io-uring-region",
         (Backend::Epoll, false) => "io-epoll",
         (Backend::Epoll, true) => "io-epoll-region",
+        (Backend::Kqueue, false) => "io-kqueue",
+        (Backend::Kqueue, true) => "io-kqueue-region",
     };
     if !ctx.wants(w, name) {
         return Ok(());

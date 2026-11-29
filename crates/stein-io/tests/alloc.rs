@@ -3,7 +3,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::io::{Read, Write};
+#[cfg(target_os = "linux")]
+use std::io::Read;
+use std::io::Write;
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::RawFd;
 use std::time::{Duration, Instant};
@@ -61,6 +63,8 @@ struct Bench {
     msg_sock: RawFd,
     msg_peer: TcpStream,
     msg_op: OpId,
+    /// Splice goes through it, Linux only.
+    #[cfg(target_os = "linux")]
     pipe: (RawFd, RawFd),
     udp: (RawFd, RawFd),
     udp_op: OpId,
@@ -99,6 +103,7 @@ fn bench(back: Backend) -> Bench {
     let (sock, peer) = pair(&mut io);
     let (msg_sock, msg_peer) = pair(&mut io);
     let msg_op = io.recv_msg(msg_sock).expect("recv_msg");
+    #[cfg(target_os = "linux")]
     let pipe = io.pipe().expect("pipe");
     let rx = io.bind_udp("127.0.0.1:0".parse().unwrap()).expect("bind");
     let tx = io
@@ -119,6 +124,7 @@ fn bench(back: Backend) -> Bench {
         msg_sock,
         msg_peer,
         msg_op,
+        #[cfg(target_os = "linux")]
         pipe,
         udp: (rx, tx),
         udp_op,
@@ -206,8 +212,8 @@ fn sockets(b: &mut Bench, round: usize) {
     let io = &mut b.io;
     let value = (round as i32 & 1).to_ne_bytes();
     io.chain();
-    let first = option(io, b.sock, 6, 1, &value);
-    let second = option(io, b.sock, 1, 9, &value);
+    let first = option(io, b.sock, libc::IPPROTO_TCP, libc::TCP_NODELAY, &value);
+    let second = option(io, b.sock, libc::SOL_SOCKET, libc::SO_KEEPALIVE, &value);
     ok(io, first);
     ok(io, second);
 
@@ -233,23 +239,26 @@ fn sockets(b: &mut Bench, round: usize) {
     assert!(c.is_final());
     b.msg_op = io.recv_msg(b.msg_sock).expect("recv_msg");
 
-    // File to socket through the pipe.
-    let id = io
-        .open_with(b.dir, b"body", OFlags::RDONLY, Mode::empty())
-        .expect("open");
-    let file = ok(io, id) as RawFd;
-    io.chain();
-    let into = io.splice(file, 0, b.pipe.1, 4).expect("splice in");
-    let out = io
-        .splice(b.pipe.0, stein_io::APPEND, b.sock, 4)
-        .expect("splice out");
-    assert_eq!(ok(io, into), 4);
-    assert_eq!(ok(io, out), 4);
-    let mut four = [0u8; 4];
-    b.peer.read_exact(&mut four).expect("read");
+    // File to socket through the pipe. Splice is Linux only.
+    #[cfg(target_os = "linux")]
+    {
+        let id = io
+            .open_with(b.dir, b"body", OFlags::RDONLY, Mode::empty())
+            .expect("open");
+        let file = ok(io, id) as RawFd;
+        io.chain();
+        let into = io.splice(file, 0, b.pipe.1, 4).expect("splice in");
+        let out = io
+            .splice(b.pipe.0, stein_io::APPEND, b.sock, 4)
+            .expect("splice out");
+        assert_eq!(ok(io, into), 4);
+        assert_eq!(ok(io, out), 4);
+        let mut four = [0u8; 4];
+        b.peer.read_exact(&mut four).expect("read");
+        assert!(io.close(file));
+    }
     let id = io.ready(b.sock, true).expect("ready");
     ok(io, id);
-    assert!(io.close(file));
 
     if b.back == Backend::Uring {
         datagram(b);
@@ -303,7 +312,7 @@ fn round(b: &mut Bench, n: usize) {
 
 #[test]
 fn the_new_operations_do_not_allocate() {
-    let mut backs = vec![bench(Backend::Epoll)];
+    let mut backs = vec![bench(Backend::READINESS)];
     let probe = Io::with_backend(storage(8, 16), SIZE as u32, Backend::Uring);
     if probe.is_ok() {
         backs.push(bench(Backend::Uring));

@@ -177,6 +177,8 @@ fn check_a_repeating_receive_delivers_more_than_once(back: Backend) {
     }
 }
 
+// eventfd is Linux only, the waker tests cover the same on kqueue.
+#[cfg(target_os = "linux")]
 fn check_another_thread_reaches_the_loop_through_an_eventfd(back: Backend) {
     use rustix::event::{EventfdFlags, eventfd};
     driver!(io, back, ops = 8, bufs = 2, size = 64);
@@ -455,7 +457,7 @@ fn the_default_prefers_completion_where_it_is_available() {
     let want = if has_uring {
         Backend::Uring
     } else {
-        Backend::Epoll
+        Backend::READINESS
     };
     assert_eq!(io.backend(), want, "the default chose the wrong backend");
 }
@@ -563,9 +565,32 @@ fn check_datagrams_round_trip(back: Backend) {
     io.release(buf);
 }
 
-/// Epoll, plus uring if it starts.
+/// Lift the soft descriptor limit to the hard one, at most 8192, once. Darwin starts at
+/// 256, fewer than the busiest tests hold.
+fn raise_fd_limit() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let mut lim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: a local the call fills.
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } != 0 {
+            return;
+        }
+        let want = lim.rlim_max.min(8192);
+        if lim.rlim_cur < want {
+            lim.rlim_cur = want;
+            // SAFETY: as above. A refusal leaves the old limit.
+            unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lim) };
+        }
+    });
+}
+
+/// The readiness backend, plus uring if it starts.
 fn backends() -> Vec<Backend> {
-    let mut v = vec![Backend::Epoll];
+    raise_fd_limit();
+    let mut v = vec![Backend::READINESS];
     let probe = Io::with_backend(Storage::new(4, 4), 64, Backend::Uring);
     if probe.is_ok() {
         v.push(Backend::Uring);
@@ -622,6 +647,7 @@ fn a_repeating_receive_delivers_more_than_once() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn another_thread_reaches_the_loop_through_an_eventfd() {
     for b in backends() {
@@ -1263,6 +1289,7 @@ fn unconnected_datagrams_carry_their_addresses() {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn sockopt_int(io: &mut Io, fd: RawFd, level: i32, name: i32, v: i32) {
     let b = io.alloc().expect("buffer");
     io.buf_mut(&b)[..4].copy_from_slice(&v.to_ne_bytes());
@@ -1271,6 +1298,8 @@ fn sockopt_int(io: &mut Io, fd: RawFd, level: i32, name: i32, v: i32) {
     assert_eq!((c.op, c.result), (id, Ok(0)));
 }
 
+// UDP_SEGMENT and UDP_GRO are Linux only.
+#[cfg(target_os = "linux")]
 fn check_named_messages_carry_sender_and_every_control(back: Backend) {
     driver!(io, back, ops = 8, bufs = 32, size = 512);
     let rx = io
@@ -1334,6 +1363,7 @@ fn check_named_messages_carry_sender_and_every_control(back: Backend) {
     assert!(io.close(tx));
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn named_messages_carry_sender_and_every_control() {
     for b in backends() {
@@ -1425,7 +1455,7 @@ fn a_unix_socket_carries_bytes_both_ways() {
 
 #[test]
 fn a_unix_socket_nobody_listens_on_is_refused() {
-    driver!(io, Backend::Epoll, ops = 8, bufs = 4, size = 64);
+    driver!(io, Backend::READINESS, ops = 8, bufs = 4, size = 64);
     let p = std::env::temp_dir().join(format!("stein-io-nobody-{}", std::process::id()));
     let _ = std::fs::remove_file(&p);
     io.connect_unix(net::UnixAddr::Path(&path_bytes(&p)))

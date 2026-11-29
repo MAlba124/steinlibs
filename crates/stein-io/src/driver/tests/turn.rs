@@ -17,7 +17,7 @@ const BUFS: usize = 16;
 fn start(how: Start, ops: usize) -> Io {
     let store = Storage::new(ops, BUFS);
     let io = match how {
-        Start::Epoll => Io::with_backend(store, 512, Backend::Epoll),
+        Start::Epoll => Io::with_backend(store, 512, Backend::READINESS),
         Start::Ring => Io::with_backend(store, 512, Backend::Uring),
         Start::Core => Io::single_issuer(store, 512),
     }
@@ -54,8 +54,7 @@ struct Tell {
 
 impl Tell {
     fn new(io: &mut Io) -> Tell {
-        let flags = rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK;
-        let (r, w) = rustix::pipe::pipe_with(flags).expect("pipe");
+        let (r, w) = crate::queue::fds::pipe(true).expect("pipe");
         Tell { w: io.own(w), r }
     }
 

@@ -2,12 +2,11 @@
 //! it asked for, and a plain send completes short while a linked one goes whole.
 
 use super::*;
-use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
+use rustix::net::SocketType;
 use std::os::fd::OwnedFd;
 
 fn pair() -> (OwnedFd, OwnedFd) {
-    let flags = SocketFlags::CLOEXEC | SocketFlags::NONBLOCK;
-    socketpair(AddressFamily::UNIX, SocketType::STREAM, flags, None).expect("socketpair")
+    crate::queue::fds::socketpair(SocketType::STREAM)
 }
 
 /// Ticks until `user` completes or `limit` passes.
@@ -61,6 +60,8 @@ fn a_combined_poll_fires_on_writable_alone(want: Want) {
 
 /// A poll for the peer's shutdown alone sat on the write list, so the read side edge
 /// that carries it never ran the poll. A receive waits on the same descriptor.
+/// `POLLRDHUP` is Linux only.
+#[cfg(target_os = "linux")]
 fn a_shutdown_poll_fires_beside_a_receive(want: Want) {
     let (a, b) = pair();
     // Full, so the edge carries no writable bit either.
@@ -147,6 +148,7 @@ fn a_linked_send_goes_whole(want: Want) {
 
 both!(
     a_combined_poll_fires_on_writable_alone,
+    #[cfg(target_os = "linux")]
     a_shutdown_poll_fires_beside_a_receive,
     a_plain_send_completes_short,
     a_linked_send_goes_whole,

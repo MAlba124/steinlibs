@@ -40,8 +40,7 @@ fn check_a_region_range_in_flight_is_out_of_reach(back: Backend) {
         .add_region(vec![0u8; 256].into_boxed_slice())
         .expect("region");
     // Non-blocking, as the readiness backend reads at submission.
-    let flags = rustix::pipe::PipeFlags::NONBLOCK | rustix::pipe::PipeFlags::CLOEXEC;
-    let (rx, w) = rustix::pipe::pipe_with(flags).expect("pipe");
+    let (rx, w) = crate::queue::fds::pipe(true).expect("pipe");
     let rx = io.own(rx);
     let read = io.read_mem(rx, APPEND, r, 100, 50).expect("read_mem");
     io.flush().expect("flush");
@@ -116,7 +115,7 @@ fn check_a_failed_poll_of_its_own_is_not_rearmed(back: Backend) {
     assert_eq!((c.kind, c.result), (Kind::Wake, Err(Errno::BADF)));
     assert!(io.wake.is_none());
     assert!(io.next_completion().is_none());
-    if back != Backend::Epoll {
+    if back != Backend::READINESS {
         return;
     }
     let _m = io.mailbox().expect("mailbox");
@@ -286,30 +285,36 @@ fn a_waker_on_a_high_fd_wakes_the_readiness_backend() {
     if !raise_nofile(HOLD as u64 + 256) {
         return;
     }
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let null = std::fs::File::open("/dev/null").expect("null");
-        let hold: Vec<OwnedFd> = (0..HOLD)
-            .map(|_| OwnedFd::from(null.try_clone().expect("dup")))
-            .collect();
-        let mut io = Io::with_backend(Storage::new(8, 8), 64, Backend::Epoll).expect("driver");
-        let w = io.waker().expect("waker");
-        let high = io.wake.as_ref().map_or(0, |f| f.as_raw_fd());
-        let first = io
-            .tick(Some(Duration::from_millis(10)))
-            .map(|_| io.next_completion());
-        w.wake();
-        let woke = pump(&mut io).map(|c| (c.kind, c.result));
-        let _ = tx.send((high, first.is_ok(), woke));
-        drop(hold);
-    });
-    let (high, ticked, woke) = rx.recv_timeout(LIMIT).expect("harvest spun");
-    assert!(
-        high as usize >= FD_ROOM,
-        "the eventfd {high} is not past the table"
-    );
-    assert!(ticked);
-    assert_eq!(woke, Some((Kind::Wake, Ok(0))));
+    // Tests on other threads close descriptors too, so a waker that took a freed low
+    // number tries again.
+    for _ in 0..10 {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let null = std::fs::File::open("/dev/null").expect("null");
+            let hold: Vec<OwnedFd> = (0..HOLD)
+                .map(|_| OwnedFd::from(null.try_clone().expect("dup")))
+                .collect();
+            let mut io =
+                Io::with_backend(Storage::new(8, 8), 64, Backend::READINESS).expect("driver");
+            let w = io.waker().expect("waker");
+            let high = io.wake.as_ref().map_or(0, |f| f.as_raw_fd());
+            let first = io
+                .tick(Some(Duration::from_millis(10)))
+                .map(|_| io.next_completion());
+            w.wake();
+            let woke = pump(&mut io).map(|c| (c.kind, c.result));
+            let _ = tx.send((high, first.is_ok(), woke));
+            drop(hold);
+        });
+        let (high, ticked, woke) = rx.recv_timeout(LIMIT).expect("harvest spun");
+        if (high as usize) < FD_ROOM {
+            continue;
+        }
+        assert!(ticked);
+        assert_eq!(woke, Some((Kind::Wake, Ok(0))));
+        return;
+    }
+    panic!("the waker never landed past the table");
 }
 
 /// Soft `RLIMIT_NOFILE` to at least `n`, false if the hard limit is lower.

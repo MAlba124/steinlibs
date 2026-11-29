@@ -273,7 +273,13 @@ fn check_names_are_changed_and_removed(back: Backend) {
 
     std::fs::create_dir(d.join("sub")).expect("mkdir");
     let id = io.unlink(dir, b"sub", false).expect("unlink");
-    assert_eq!(finish(&mut io, id, Kind::Unlink), Err(Errno::ISDIR));
+    // Darwin answers as POSIX does.
+    let not_a_file = if cfg!(target_os = "linux") {
+        Errno::ISDIR
+    } else {
+        Errno::PERM
+    };
+    assert_eq!(finish(&mut io, id, Kind::Unlink), Err(not_a_file));
     let id = io.unlink(dir, b"sub", true).expect("rmdir");
     assert_eq!(finish(&mut io, id, Kind::Unlink), Ok(0));
     assert!(!d.join("sub").exists());

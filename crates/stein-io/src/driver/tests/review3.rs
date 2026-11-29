@@ -63,8 +63,9 @@ fn empty_queue(io: &mut Io, keys: Vec<queue::Key>) {
 fn check_close_cancels_an_op_on_an_opened_fd(back: Backend) {
     let fifo = std::env::temp_dir().join(format!("stein-io-r3-{}-{back:?}", std::process::id()));
     let _ = std::fs::remove_file(&fifo);
-    let mode = rustix::fs::Mode::from_raw_mode(0o600);
-    rustix::fs::mknodat(rustix::fs::CWD, &fifo, rustix::fs::FileType::Fifo, mode, 0).expect("fifo");
+    let c_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).expect("path");
+    // SAFETY: a NUL-terminated path that outlives the call.
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0, "fifo");
     // A writer keeps the read waiting rather than at end of file.
     let writer = std::fs::OpenOptions::new()
         .read(true)
@@ -138,8 +139,8 @@ fn check_a_refused_connect_closes_its_socket(back: Backend) {
 /// eight bytes to whatever took the number next. Posts go only to adopted peers now.
 #[test]
 fn a_post_to_a_closed_peer_reaches_no_other_descriptor() {
-    driver!(target, Backend::Epoll, ops = 4, bufs = 4, size = 64);
-    driver!(io, Backend::Epoll, ops = 8, bufs = 4, size = 64);
+    driver!(target, Backend::READINESS, ops = 4, bufs = 4, size = 64);
+    driver!(io, Backend::READINESS, ops = 8, bufs = 4, size = 64);
     let p = io.peer(target.mailbox().expect("mailbox"));
     assert!(!p.is_ring());
     let fd = p.fd();
@@ -185,8 +186,8 @@ fn check_a_waker_that_cannot_rearm_says_so(back: Backend) {
 /// every later value. Epoll only, a ring mailbox needs no poll.
 #[test]
 fn a_mailbox_that_cannot_rearm_says_so() {
-    driver!(io, Backend::Epoll, ops = 4, bufs = 4, size = 64);
-    driver!(sender, Backend::Epoll, ops = 4, bufs = 4, size = 64);
+    driver!(io, Backend::READINESS, ops = 4, bufs = 4, size = 64);
+    driver!(sender, Backend::READINESS, ops = 4, bufs = 4, size = 64);
     let p = sender.peer(io.mailbox().expect("mailbox"));
     sender.post(p, 7).expect("post");
     let c = intercept(&mut io, MAIL);
@@ -209,7 +210,7 @@ fn a_mailbox_that_cannot_rearm_says_so() {
 /// number's stale watch and a new descriptor on it was never registered.
 #[test]
 fn a_failed_waker_poll_forgets_its_number() {
-    driver!(io, Backend::Epoll, ops = 8, bufs = 8, size = 64);
+    driver!(io, Backend::READINESS, ops = 8, bufs = 8, size = 64);
     let w = io.waker().expect("waker");
     let fd = io.wake.as_ref().expect("eventfd").as_raw_fd();
     w.wake();

@@ -9,6 +9,12 @@ use super::*;
 
 const LIMIT: Duration = Duration::from_secs(5);
 
+/// Backends every test here runs on.
+#[cfg(target_os = "linux")]
+const WANTS: &[Want] = &[Want::Uring, Want::READINESS];
+#[cfg(target_vendor = "apple")]
+const WANTS: &[Want] = &[Want::READINESS];
+
 fn queue(want: Want) -> Queue {
     let setup = Setup {
         want,
@@ -19,8 +25,8 @@ fn queue(want: Want) -> Queue {
     let q = Queue::new(Owned::new(32, 1024), setup).expect("a queue");
     assert_eq!(
         q.backend(),
-        if want == Want::Epoll {
-            Backend::Epoll
+        if want == Want::READINESS {
+            Backend::READINESS
         } else {
             Backend::Uring
         }
@@ -87,23 +93,23 @@ fn tmp(name: &str, want: Want) -> std::path::PathBuf {
 }
 
 fn nonblocking_tcp() -> RawFd {
-    let fd = rustix::net::socket_with(
+    let fd = crate::queue::fds::socket(
         rustix::net::AddressFamily::INET,
         rustix::net::SocketType::STREAM,
-        rustix::net::SocketFlags::NONBLOCK | rustix::net::SocketFlags::CLOEXEC,
-        None,
-    )
-    .expect("socket");
+    );
     fd.into_raw_fd()
 }
 
+/// Each test on the ring, Linux only, and on this target's readiness backend. An entry
+/// may carry attributes, a `cfg` for a Linux-only op say.
 macro_rules! both {
-    ($($name:ident),* $(,)?) => {
+    ($($(#[$m:meta])* $name:ident),* $(,)?) => {
+        #[cfg(target_os = "linux")]
         mod uring {
-            $(#[test] fn $name() { super::$name(super::Want::Uring) })*
+            $($(#[$m])* #[test] fn $name() { super::$name(super::Want::Uring) })*
         }
-        mod epoll {
-            $(#[test] fn $name() { super::$name(super::Want::Epoll) })*
+        mod ready {
+            $($(#[$m])* #[test] fn $name() { super::$name(super::Want::READINESS) })*
         }
     };
 }
@@ -113,6 +119,7 @@ both!(
     a_receive_of_the_whole_waits_for_all_of_it,
     a_message_receive_lays_out_name_control_and_payload,
     a_message_send_carries_its_bytes,
+    #[cfg(target_os = "linux")]
     a_splice_moves_bytes_through_a_pipe,
     a_file_is_reserved_and_cut,
     a_socket_option_is_set,
@@ -130,6 +137,7 @@ both!(
     a_poll_reports_a_pipe_readable,
     the_store_comes_back_and_slots_are_reused,
     a_repeating_accept_takes_each_connection,
+    #[cfg(target_os = "linux")]
     a_segmented_send_comes_back_coalesced,
     a_removed_group_frees_its_index,
     a_file_range_is_synced_and_advised,
@@ -469,7 +477,7 @@ fn two_receives_on_one_socket_share_its_bytes(want: Want) {
     wait(&mut q, 2, &mut seen);
     wait(&mut q, 3, &mut seen);
     // Only epoll keeps push order.
-    let both = if want == Want::Epoll {
+    let both = if want == Want::READINESS {
         [x, y]
     } else {
         [x.min(y), x.max(y)]
@@ -643,7 +651,7 @@ fn a_punted_push_lands_alone_and_in_a_chain(want: Want) {
 }
 
 fn a_poll_reports_a_pipe_readable(want: Want) {
-    let (rx, tx) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).expect("pipe");
+    let (rx, tx) = crate::queue::fds::pipe(true).expect("pipe");
     let mut q = queue(want);
     let poll = Op::Poll {
         fd: Fd::Raw(rx.as_raw_fd()),
@@ -716,6 +724,24 @@ fn a_repeating_accept_takes_each_connection(want: Want) {
     assert!(!wait(&mut q, 5, &mut Vec::new()).more());
 }
 
+/// Ring-only ops end with `EOPNOTSUPP` on readiness, and the file table is refused.
+#[test]
+fn ring_only_ops_are_refused_on_readiness() {
+    let mut q = queue(Want::READINESS);
+    let mut word = [0u8; 4];
+    let futex = Op::FutexWait {
+        word: mem(&mut word),
+        value: 0,
+    };
+    assert_eq!(one(&mut q, futex, 1).result(), Err(Errno::OPNOTSUPP));
+    let post = Op::Post { ring: 0, value: 1 };
+    assert_eq!(one(&mut q, post, 2).result(), Err(Errno::OPNOTSUPP));
+    assert!(matches!(q.register_files(1), Err(IoError::Unsupported)));
+    assert!(matches!(q.set_file(0, -1), Err(IoError::Unsupported)));
+    assert_eq!(q.in_flight(), 0);
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn a_futex_wait_ends_on_a_wake_from_another_thread() {
     let word = Box::new(core::sync::atomic::AtomicU32::new(0));
@@ -752,6 +778,7 @@ fn a_futex_wait_ends_on_a_wake_from_another_thread() {
     drop(word);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_ring_posts_a_value_into_another() {
     let mut a = queue(Want::Uring);
@@ -773,13 +800,14 @@ fn a_ring_posts_a_value_into_another() {
     let c = b.pop().expect("the value");
     assert!(c.is_posted());
     assert_eq!(c.user, 0xfeed);
-    let mut e = queue(Want::Epoll);
+    let mut e = queue(Want::READINESS);
     assert_eq!(
         one(&mut e, Op::Post { ring: to, value: 1 }, 2).result(),
         Err(Errno::OPNOTSUPP)
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_registered_file_is_read_by_index() {
     let p = tmp("fixed", Want::Uring);
@@ -804,7 +832,7 @@ fn a_registered_file_is_read_by_index() {
         Ok(5)
     );
     assert_eq!(&b[..5], b"fixed");
-    assert!(queue(Want::Epoll).register_files(1).is_err());
+    assert!(queue(Want::READINESS).register_files(1).is_err());
     let _ = std::fs::remove_file(&p);
 }
 
@@ -821,7 +849,7 @@ fn a_full_queue_refuses_and_takes_again_once_one_is_reaped() {
 #[test]
 fn a_store_taken_back_starts_another_queue() {
     let mut store = Owned::new(4, 64);
-    for want in [Want::Uring, Want::Epoll] {
+    for &want in WANTS {
         let mut q = Queue::new(
             store,
             Setup {
@@ -964,11 +992,13 @@ fn a_message_send_carries_its_bytes(want: Want) {
     assert_eq!(&got, b"sendmsg");
 }
 
+// splice is Linux only.
+#[cfg(target_os = "linux")]
 fn a_splice_moves_bytes_through_a_pipe(want: Want) {
     let p = tmp("splice", want);
     std::fs::write(&p, b"spliced bytes").expect("fixture");
     let file = std::fs::File::open(&p).expect("open");
-    let (rx, tx) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).expect("pipe");
+    let (rx, tx) = crate::queue::fds::pipe(true).expect("pipe");
     let mut q = queue(want);
     let op = Op::Splice {
         from: Fd::Raw(file.as_raw_fd()),
@@ -1094,9 +1124,13 @@ fn the_descriptor_signals_a_due_timeout(want: Want) {
 }
 
 /// `SOL_UDP` options, absent from libc.
+#[cfg(target_os = "linux")]
 const UDP_SEGMENT: i32 = 103;
+#[cfg(target_os = "linux")]
 const UDP_GRO: i32 = 104;
 
+// UDP_SEGMENT and UDP_GRO are Linux only.
+#[cfg(target_os = "linux")]
 fn a_segmented_send_comes_back_coalesced(want: Want) {
     let rx = UdpSocket::bind("127.0.0.1:0").expect("bind");
     rx.set_nonblocking(true).expect("nonblocking");
@@ -1192,6 +1226,10 @@ fn a_removed_group_frees_its_index(want: Want) {
     drop(q);
 }
 
+/// `SYNC_FILE_RANGE_WRITE` and `POSIX_FADV_DONTNEED` by Linux's numbers.
+const SYNC_FILE_RANGE_WRITE: u32 = 2;
+const FADV_DONTNEED: i32 = 4;
+
 fn a_file_range_is_synced_and_advised(want: Want) {
     let p = tmp("range", want);
     std::fs::write(&p, vec![7u8; 1 << 16]).expect("write");
@@ -1202,7 +1240,8 @@ fn a_file_range_is_synced_and_advised(want: Want) {
         .expect("open");
     let fd = Fd::Raw(f.as_raw_fd());
     let mut q = queue(want);
-    let flags = libc::SYNC_FILE_RANGE_WRITE;
+    // Linux's numbers, which every backend takes.
+    let flags = SYNC_FILE_RANGE_WRITE;
     let sync = Op::SyncFileRange {
         fd,
         at: 0,
@@ -1214,7 +1253,7 @@ fn a_file_range_is_synced_and_advised(want: Want) {
         fd,
         at: 0,
         len: 0,
-        advice: libc::POSIX_FADV_DONTNEED,
+        advice: FADV_DONTNEED,
     };
     assert_eq!(one(&mut q, drop_pages, 2).result(), Ok(0));
     let bad = Op::Fadvise {
@@ -1248,7 +1287,7 @@ fn a_symlink_is_stated_itself_unless_followed(want: Want) {
             one(&mut q, statx(&mut pl, &mut out, follow), 1).result(),
             Ok(0)
         );
-        let mode = statx_of(&out).expect("statx").stx_mode as u32;
+        let mode = statx_of(&out).expect("statx").stx_mode as libc::mode_t;
         assert_eq!(mode & libc::S_IFMT, kind, "follow {follow}");
     }
     let _ = std::fs::remove_file(&link);

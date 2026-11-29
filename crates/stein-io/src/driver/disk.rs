@@ -1,6 +1,8 @@
 //! File ops. One ring entry each. On epoll they are blocking syscalls made at submission.
 
-use rustix::fs::{AtFlags, Mode, OFlags, ResolveFlags, StatxFlags};
+use rustix::fs::{Mode, OFlags};
+
+use crate::queue::ResolveFlags;
 
 use super::*;
 use crate::{dir, file};
@@ -13,7 +15,7 @@ pub struct Region(pub u16);
 
 const O_CLOEXEC: OFlags = OFlags::CLOEXEC;
 /// Mode for created files, before umask.
-const APPEND_MODE: u32 = 0o644;
+const APPEND_MODE: rustix::fs::RawMode = 0o644;
 /// `struct statx` room at the head of a stat buffer, path follows.
 const STATX_ROOM: u32 = queue::STATX_LEN as u32;
 const _: () = assert!(file::META_LEN <= STATX_ROOM);
@@ -266,16 +268,15 @@ impl Io {
 
     /// Synchronous fd stat, for a stat that waited on its open.
     pub(super) fn stat_fd_now(&mut self, id: OpId, fd: RawFd, bid: u16) {
-        let mask = StatxFlags::from_bits_retain(queue::STATX_MASK);
         let got = match borrow(&self.owned, fd) {
-            Some(f) => rustix::fs::statx(f, "", AtFlags::EMPTY_PATH, mask),
+            Some(f) => file::stat_now(f),
             None => Err(Errno::BADF),
         };
         match got {
-            Ok(sx) => {
+            Ok(m) => {
                 // No kernel entry holds it, the stat ran here.
                 let buf = self.landed(bid, file::META_LEN);
-                file::serialize(&sx, self.bufs.bytes_mut(&buf.id));
+                file::encode(&m, self.bufs.bytes_mut(&buf.id));
                 self.retire(id, Ok(file::META_LEN), Some(buf));
             }
             Err(e) => self.fail_read(id, bid, e),

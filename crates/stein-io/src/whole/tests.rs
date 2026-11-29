@@ -15,7 +15,7 @@ fn own_on(backend: Backend) -> Result<Io, WholeError> {
 
 /// The backends this machine starts.
 fn drivers() -> Vec<(Backend, Io)> {
-    [Backend::Uring, Backend::Epoll]
+    [Backend::Uring, Backend::READINESS]
         .into_iter()
         .filter_map(|b| own_on(b).ok().map(|io| (b, io)))
         .collect()

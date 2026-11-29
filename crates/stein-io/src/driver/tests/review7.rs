@@ -4,11 +4,10 @@
 
 use super::*;
 use crate::{Mode, OFlags};
-use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
+use rustix::net::SocketType;
 
 fn pair() -> (OwnedFd, OwnedFd) {
-    let flags = SocketFlags::CLOEXEC | SocketFlags::NONBLOCK;
-    socketpair(AddressFamily::UNIX, SocketType::STREAM, flags, None).expect("socketpair")
+    crate::queue::fds::socketpair(SocketType::STREAM)
 }
 
 /// Values posted to `io`, ticking up to `limit` or until `until` arrives.
@@ -38,8 +37,9 @@ fn hold_below(n: RawFd) -> Vec<OwnedFd> {
 }
 
 /// A peer was its number and kind only, so once its mailbox closed and another of the
-/// same kind took the number, a post through the old peer reached the new mailbox.
-fn check_a_stale_peer_reaches_no_new_mailbox(back: Backend, target: Backend) {
+/// same kind took the number, a post through the old peer reached the new mailbox. False
+/// when a test on another thread took the number first, so nothing was checked.
+fn check_a_stale_peer_reaches_no_new_mailbox(back: Backend, target: Backend) -> bool {
     driver!(io, back, ops = 8, bufs = 8, size = 64);
     let mut a = Io::with_backend(Storage::new(8, 8), 64, target).expect("target a");
     let mut b = Io::with_backend(Storage::new(8, 8), 64, target).expect("target b");
@@ -52,18 +52,16 @@ fn check_a_stale_peer_reaches_no_new_mailbox(back: Backend, target: Backend) {
     while io.next_completion().is_some() {}
     let _held = hold_below(n);
     let new = io.peer(b.mailbox().expect("mailbox b"));
-    assert_eq!(
-        new.fd(),
-        n,
-        "{back:?} to {target:?} the number was not reused"
-    );
+    if new.fd() != n {
+        return false;
+    }
     let r = io.post(old, 7);
     assert!(
         matches!(r, Err(IoError::Kernel(Errno::BADF))),
         "{back:?} to {target:?} a stale peer posted, {r:?}"
     );
     io.post(new, 9).expect("post through the new peer");
-    let delivers = target == Backend::Epoll || back == Backend::Uring;
+    let delivers = target == Backend::READINESS || back == Backend::Uring;
     let mut got = Vec::new();
     let start = Instant::now();
     while start.elapsed() < Duration::from_millis(200) && !got.contains(&9) {
@@ -79,13 +77,17 @@ fn check_a_stale_peer_reaches_no_new_mailbox(back: Backend, target: Backend) {
         assert!(got.contains(&9), "{back:?} to {target:?} {got:?}");
     }
     drop(a);
+    true
 }
 
+/// Tests on other threads open descriptors too, so a run whose number went elsewhere
+/// tries again.
 #[test]
 fn a_stale_peer_reaches_no_new_mailbox() {
     for back in backends() {
         for target in backends() {
-            check_a_stale_peer_reaches_no_new_mailbox(back, target);
+            let ran = (0..20).any(|_| check_a_stale_peer_reaches_no_new_mailbox(back, target));
+            assert!(ran, "{back:?} to {target:?} the number was never reused");
         }
     }
 }
@@ -217,7 +219,7 @@ fn check_a_chained_path_op_holds_its_directories_open(back: Backend) {
         .open_with(one, b"f", OFlags::RDONLY, Mode::empty())
         .expect("open");
     let ren = io.rename(one, b"f", two, b"g").expect("rename");
-    if back == Backend::Epoll {
+    if back == Backend::READINESS {
         // Epoll runs no chain, path ops finish at the push.
         assert!(io.chain_fds.is_empty());
         return;

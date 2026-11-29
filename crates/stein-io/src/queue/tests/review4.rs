@@ -1,6 +1,7 @@
 //! Regressions for the queue findings of the production review.
 
 use super::*;
+#[cfg(target_os = "linux")]
 use std::net::TcpStream;
 use std::os::fd::{AsFd, OwnedFd};
 
@@ -21,7 +22,7 @@ fn a_ring_close_behind_a_chain_that_succeeds_runs() {
     let Ok(mut q) = Queue::new(Owned::new(8, 64), setup) else {
         return;
     };
-    let (rx, tx) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).expect("pipe");
+    let (rx, tx) = crate::queue::fds::pipe(true).expect("pipe");
     q.link();
     q.push(Op::Nop, 1).expect("nop");
     q.close(tx, 2).expect("close");
@@ -58,7 +59,7 @@ fn full_listener() -> (OwnedFd, SocketAddr, Vec<OwnedFd>) {
 /// the whole handshake. It runs non-blocking now and waits for writable.
 #[test]
 fn a_connect_on_a_blocking_socket_does_not_hold_the_loop() {
-    let mut q = queue(Want::Epoll);
+    let mut q = queue(Want::READINESS);
     let (_l, to, _fill) = full_listener();
     let s = rustix::net::socket(
         rustix::net::AddressFamily::INET,
@@ -90,6 +91,7 @@ fn a_connect_on_a_blocking_socket_does_not_hold_the_loop() {
 }
 
 /// A connected pair with the client blocking and its send buffer full.
+#[cfg(target_os = "linux")]
 fn full_blocking_pair() -> (TcpStream, TcpStream) {
     let l = TcpListener::bind("127.0.0.1:0").expect("bind");
     let c = TcpStream::connect(l.local_addr().expect("addr")).expect("connect");
@@ -103,11 +105,13 @@ fn full_blocking_pair() -> (TcpStream, TcpStream) {
 
 /// Finding 2, epoll spliced into a blocking socket as is, so a full one held the loop
 /// until the peer read. The splice waits for writable now.
+// splice is Linux only.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_splice_into_a_full_blocking_socket_waits() {
-    let mut q = queue(Want::Epoll);
+    let mut q = queue(Want::READINESS);
     let (c, mut peer) = full_blocking_pair();
-    let (rx, tx) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).expect("pipe");
+    let (rx, tx) = crate::queue::fds::pipe(true).expect("pipe");
     rustix::io::write(&tx, b"piped").expect("fill the pipe");
     let op = Op::Splice {
         from: Fd::Raw(rx.as_raw_fd()),
@@ -143,13 +147,15 @@ fn a_splice_into_a_full_blocking_socket_waits() {
 
 /// Finding 2, epoll spliced from a blocking socket as is, so an empty one held the loop
 /// until data came. It ends with `EAGAIN` now, as on a non-blocking one.
+// splice is Linux only.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_splice_from_an_empty_blocking_socket_does_not_hold_the_loop() {
-    let mut q = queue(Want::Epoll);
+    let mut q = queue(Want::READINESS);
     let l = TcpListener::bind("127.0.0.1:0").expect("bind");
     let c = TcpStream::connect(l.local_addr().expect("addr")).expect("connect");
     let _peer = l.accept().expect("accept").0;
-    let (_rx, tx) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).expect("pipe");
+    let (_rx, tx) = crate::queue::fds::pipe(true).expect("pipe");
     let op = Op::Splice {
         from: Fd::Raw(c.as_raw_fd()),
         at: POSITION,

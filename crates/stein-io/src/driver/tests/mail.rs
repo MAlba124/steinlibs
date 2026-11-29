@@ -20,7 +20,7 @@ fn storage(ops: usize, bufs: usize) -> Storage {
 fn start(how: Start, ops: usize) -> Io {
     let store = storage(ops, 16);
     let io = match how {
-        Start::Epoll => Io::with_backend(store, 64, Backend::Epoll),
+        Start::Epoll => Io::with_backend(store, 64, Backend::READINESS),
         Start::Ring => Io::with_backend(store, 64, Backend::Uring),
         Start::Core => Io::single_issuer(store, 64),
     }

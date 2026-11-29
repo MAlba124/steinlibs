@@ -17,7 +17,7 @@ fn main() {
         "{:<8}  {:>10}  {:>14}  {:>10}",
         "backend", "wall", "round trips/s", "ticks"
     );
-    for back in [Backend::Epoll, Backend::Uring] {
+    for back in [Backend::READINESS, Backend::Uring] {
         match run(back) {
             Some((d, ticks)) => {
                 let rate = (CONNS * ROUNDS) as f64 / d.as_secs_f64();

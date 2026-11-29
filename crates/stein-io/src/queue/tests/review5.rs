@@ -15,7 +15,7 @@ fn ring() -> Option<Queue> {
 
 /// A pipe whose read end polls readable once written.
 fn gate() -> (OwnedFd, OwnedFd) {
-    rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).expect("pipe")
+    crate::queue::fds::pipe(true).expect("pipe")
 }
 
 fn readable(fd: &OwnedFd) -> Op {

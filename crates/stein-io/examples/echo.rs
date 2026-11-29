@@ -1,6 +1,6 @@
 //! One framed message over TCP. The server thread echoes it back, the client on the main
 //! thread checks the reply. Each thread runs its own driver.
-//! Run with `cargo run -p stein-io --example echo`, pass `epoll` or `uring` to pick a backend.
+//! Run with `cargo run -p stein-io --example echo`, pass `epoll`, `kqueue` or `uring` to pick a backend.
 //!
 //! Frame, little endian, 9 byte header then the body.
 //!
@@ -219,6 +219,7 @@ fn serve(back: Option<Backend>, ready: mpsc::Sender<SocketAddr>) -> Result<(), E
 fn main() -> Result<(), Error> {
     let back = match std::env::args().nth(1).as_deref() {
         Some("epoll") => Some(Backend::Epoll),
+        Some("kqueue") => Some(Backend::Kqueue),
         Some("uring") => Some(Backend::Uring),
         _ => None,
     };

@@ -106,11 +106,11 @@ fn a_reused_epoll_store_watches_afresh() {
         events: libc::POLLIN as u32,
         multi: false,
     };
-    let mut q = Queue::new(Owned::new(4, 64), setup(Want::Epoll)).expect("queue");
+    let mut q = Queue::new(Owned::new(4, 64), setup(Want::READINESS)).expect("queue");
     q.push(poll, 1).expect("poll");
     q.submit().expect("submit");
     let store = q.into_store().expect("store");
-    let mut q = Queue::new(store, setup(Want::Epoll)).expect("queue");
+    let mut q = Queue::new(store, setup(Want::READINESS)).expect("queue");
     q.push(poll, 2).expect("poll");
     q.submit().expect("submit");
     b.write_all(b"x").expect("write");

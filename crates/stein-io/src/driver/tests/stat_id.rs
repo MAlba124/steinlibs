@@ -1,18 +1,36 @@
-//! The identity and mount id every fd stat carries, on both backends.
+//! The identity and mount id every fd stat carries, on every backend. Darwin has no
+//! mount id, so there every stat carries none.
 
 use super::*;
 use crate::file::{self, FileMeta};
 use crate::{Mode, OFlags};
-use rustix::fs::{AtFlags, StatxFlags};
 use std::os::unix::fs::MetadataExt as _;
 
-const ASKED: StatxFlags = StatxFlags::BASIC_STATS.union(StatxFlags::MNT_ID);
-
 /// The meta a direct statx of an owned `fd` with the mount id gives.
+#[cfg(target_os = "linux")]
 fn direct(io: &Io, fd: RawFd) -> FileMeta {
+    use rustix::fs::{AtFlags, StatxFlags};
+    const ASKED: StatxFlags = StatxFlags::BASIC_STATS.union(StatxFlags::MNT_ID);
     let f = io.fd(fd).expect("owned");
     file::from_statx(&rustix::fs::statx(f, "", AtFlags::EMPTY_PATH, ASKED).expect("statx"))
 }
+
+/// The meta a direct `fstat` of an owned `fd` gives.
+#[cfg(target_vendor = "apple")]
+fn direct(io: &Io, fd: RawFd) -> FileMeta {
+    file::stat_now(io.fd(fd).expect("owned")).expect("fstat")
+}
+
+/// Every kernel since 5.8 gives a mount id, Darwin never does.
+fn mount_as_expected(m: &FileMeta) -> bool {
+    m.mnt_id.is_some() == cfg!(target_os = "linux")
+}
+
+/// `O_PATH` on Linux. Darwin has none, a plain read-only open stands in.
+#[cfg(target_os = "linux")]
+const DIR_FLAGS: OFlags = OFlags::PATH.union(OFlags::DIRECTORY);
+#[cfg(target_vendor = "apple")]
+const DIR_FLAGS: OFlags = OFlags::RDONLY.union(OFlags::DIRECTORY);
 
 fn landed(io: &mut Io, id: OpId) -> FileMeta {
     let c = pump(io).expect("stat completion");
@@ -35,7 +53,7 @@ fn check_a_file_stat_carries_its_identity_and_mount(back: Backend) {
     let m = landed(&mut io, id);
     assert!(m.is_regular(), "{back:?}");
     assert_eq!((m.ino, m.dev, m.size), (md.ino(), md.dev(), 8), "{back:?}");
-    assert!(m.mnt_id.is_some(), "every kernel since 5.8 gives it");
+    assert!(mount_as_expected(&m), "{back:?}");
     assert_eq!(m, direct(&io, fd), "{back:?}");
 
     assert!(io.close(fd));
@@ -48,8 +66,7 @@ fn check_a_path_dir_stat_gives_its_type_and_mount(back: Backend) {
     let d = std::env::temp_dir();
     let md = std::fs::metadata(&d).expect("metadata");
     driver!(io, back, ops = 8, bufs = 4, size = 512);
-    let flags = OFlags::PATH | OFlags::DIRECTORY;
-    io.open_with(CWD, &path_bytes(&d), flags, Mode::empty())
+    io.open_with(CWD, &path_bytes(&d), DIR_FLAGS, Mode::empty())
         .expect("open");
     let fd = pump(&mut io).expect("open").result.expect("opens") as RawFd;
 
@@ -57,7 +74,7 @@ fn check_a_path_dir_stat_gives_its_type_and_mount(back: Backend) {
     let m = landed(&mut io, id);
     assert!(m.is_dir(), "{back:?}");
     assert_eq!((m.ino, m.dev), (md.ino(), md.dev()), "{back:?}");
-    assert!(m.mnt_id.is_some(), "{back:?}");
+    assert!(mount_as_expected(&m), "{back:?}");
     assert_eq!(m.mnt_id, direct(&io, fd).mnt_id, "{back:?}");
 
     assert!(io.close(fd));
@@ -75,7 +92,7 @@ fn check_a_stat_after_its_open_carries_the_identity(back: Backend) {
 
     let m = landed(&mut io, stat);
     assert_eq!((m.ino, m.dev, m.size), (md.ino(), md.dev(), 6), "{back:?}");
-    assert!(m.mnt_id.is_some(), "{back:?}");
+    assert!(mount_as_expected(&m), "{back:?}");
     assert_eq!(m, direct(&io, fd), "{back:?}");
 
     assert!(io.close(fd));

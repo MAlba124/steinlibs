@@ -1,4 +1,4 @@
-//! Completion-based io over `io_uring` or epoll.
+//! Completion-based io over `io_uring` or epoll on Linux, kqueue on Apple targets.
 //!
 //! The driver owns all buffers. Operations name regions by id, so callers never hold `&mut`
 //! to memory the kernel may write.
@@ -6,7 +6,7 @@
 //! # Features
 //!
 //! The [`queue`] is always built. It is the owner-agnostic slot queue over `io_uring` with its
-//! epoll backend, together with [`msg`] and [`error`].
+//! epoll backend, or over kqueue, together with [`msg`] and [`error`].
 //!
 //! `driver` is on by default. It adds the driver over the queue with buffers, an op table and
 //! owned descriptors, and the `buf`, `op`, `file`, `dir`, `net` and `whole` modules. A consumer of the
@@ -44,6 +44,8 @@ pub use file::{FileMeta, encode as encode_meta, meta};
 pub use net::UnixAddr;
 #[cfg(feature = "driver")]
 pub use op::{Completion, Kind, Op, OpId};
+/// Resolve flags for [`queue::Op::Open2`], `rustix`'s on Linux and the same values elsewhere.
+pub use queue::ResolveFlags;
 pub use queue::{Backend, CWD, RingFlags};
-/// Flags and mode for [`queue::Op::Open`], resolve flags for [`queue::Op::Open2`].
-pub use rustix::fs::{Mode, OFlags, ResolveFlags};
+/// Flags and mode for [`queue::Op::Open`].
+pub use rustix::fs::{Mode, OFlags};

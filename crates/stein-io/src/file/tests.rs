@@ -1,8 +1,12 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use super::*;
+#[cfg(target_os = "linux")]
 use rustix::fs::{AtFlags, CWD, StatxFlags};
 
+// The statx tests below need the `statx(2)` syscall, Linux only.
+
+#[cfg(target_os = "linux")]
 #[test]
 fn serialize_and_meta_round_trip() {
     let path = std::env::temp_dir().join(format!("stein-io-meta-{}", std::process::id()));
@@ -51,6 +55,7 @@ fn a_directory_reads_as_one() {
     assert!(!m.is_regular());
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn serialize_zeroes_what_it_does_not_set() {
     let path = std::env::temp_dir().join(format!("stein-io-zero-{}", std::process::id()));
@@ -64,6 +69,7 @@ fn serialize_zeroes_what_it_does_not_set() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn serialize_carries_the_identity_and_the_mount() {
     use std::os::unix::fs::MetadataExt as _;
@@ -87,6 +93,31 @@ fn serialize_carries_the_identity_and_the_mount() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// A device number with every part set. Darwin's major is 8 bits, its minor 24.
+#[cfg(target_os = "linux")]
+const DEV: (u32, u32) = (0x1234_5678, 0x9abc_def0);
+#[cfg(target_vendor = "apple")]
+const DEV: (u32, u32) = (0xab, 0xcd_ef01);
+
+/// A descriptor stated now reads as std sees the file, device number included.
+#[test]
+fn a_stat_now_agrees_with_std() {
+    use std::os::fd::AsFd as _;
+    use std::os::unix::fs::MetadataExt as _;
+    let path = std::env::temp_dir().join(format!("stein-io-now-{}", std::process::id()));
+    std::fs::write(&path, b"seven b").expect("write");
+    let f = std::fs::File::open(&path).expect("open");
+    let md = f.metadata().expect("metadata");
+    let m = stat_now(f.as_fd()).expect("stat");
+    assert_eq!((m.ino, m.dev, m.size), (md.ino(), md.dev(), 7));
+    assert_eq!(u32::from(m.mode), md.mode());
+    assert_eq!(m.mtime_sec, md.mtime());
+    let mut out = [0u8; META_LEN as usize];
+    encode(&m, &mut out);
+    assert_eq!(meta(&out), Some(m));
+    let _ = std::fs::remove_file(&path);
+}
+
 #[test]
 fn encode_and_meta_agree_on_every_field() {
     let m = FileMeta {
@@ -95,7 +126,7 @@ fn encode_and_meta_agree_on_every_field() {
         mtime_sec: -5,
         mtime_nsec: 999_999_999,
         ino: 0x0123_4567_89ab_cdef,
-        dev: rustix::fs::makedev(0x1234_5678, 0x9abc_def0),
+        dev: makedev(DEV.0, DEV.1),
         mnt_id: Some(u64::MAX),
     };
     let mut out = [0xaau8; META_LEN as usize];

@@ -1,5 +1,4 @@
-//! Which ring ops the kernel punts to `iou-wrk` threads, via context switches and worker runtime.
-//! Run with `cargo run --release -p stein-io --example punt`.
+// The example itself, included by `main.rs` on Linux.
 
 use std::ffi::{CStr, CString};
 use std::os::fd::{AsFd, IntoRawFd, OwnedFd, RawFd};

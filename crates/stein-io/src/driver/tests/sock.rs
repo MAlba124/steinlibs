@@ -5,15 +5,13 @@ use crate::msg::{self, Control};
 use std::net::TcpStream;
 use std::time::Instant;
 
-const SOL_SOCKET: i32 = 1;
-const SO_RCVBUF: i32 = 8;
-const SO_SNDBUF: i32 = 7;
-const IPPROTO_IP: i32 = 0;
-const IP_TOS: i32 = 1;
-const IP_RECVTOS: i32 = 13;
-const IPPROTO_TCP: i32 = 6;
-const TCP_NODELAY: i32 = 1;
+use libc::{
+    IP_RECVTOS, IP_TOS, IPPROTO_IP, IPPROTO_TCP, SO_RCVBUF, SO_SNDBUF, SOL_SOCKET, TCP_NODELAY,
+};
+#[cfg(target_os = "linux")]
 const TCP_ULP: i32 = 31;
+/// Linux doubles a buffer size it is given, Darwin keeps it.
+const DOUBLES: i32 = if cfg!(target_os = "linux") { 2 } else { 1 };
 
 /// Driver-owned connected socket and its peer.
 fn pair(io: &mut Io) -> (RawFd, TcpStream) {
@@ -63,16 +61,19 @@ fn check_socket_options_are_set(back: Backend) {
     assert_eq!(result_of(&mut io, id), Ok(0));
     assert!(!sockopt::tcp_nodelay(io.fd(fd).unwrap()).unwrap());
 
-    // Kernel doubles the value.
+    // Linux doubles the value.
     let id = opt(&mut io, fd, SOL_SOCKET, SO_RCVBUF, &20_000i32.to_ne_bytes());
     assert_eq!(result_of(&mut io, id), Ok(0));
     let got = sockopt::socket_recv_buffer_size(io.fd(fd).unwrap()).unwrap();
-    assert_eq!(got, 40_000);
+    assert_eq!(got, 20_000 * DOUBLES as usize);
 
-    // Byte-string value. `ENOENT` when the tls module is not loaded.
-    let id = opt(&mut io, fd, IPPROTO_TCP, TCP_ULP, b"tls");
-    let ulp = result_of(&mut io, id);
-    assert!(matches!(ulp, Ok(0) | Err(Errno::NOENT)), "{back:?} {ulp:?}");
+    // Byte-string value. `ENOENT` when the tls module is not loaded. Linux only.
+    #[cfg(target_os = "linux")]
+    {
+        let id = opt(&mut io, fd, IPPROTO_TCP, TCP_ULP, b"tls");
+        let ulp = result_of(&mut io, id);
+        assert!(matches!(ulp, Ok(0) | Err(Errno::NOENT)), "{back:?} {ulp:?}");
+    }
     let id = opt(&mut io, fd, SOL_SOCKET, 9999, &1i32.to_ne_bytes());
     assert_eq!(result_of(&mut io, id), Err(Errno::NOPROTOOPT), "{back:?}");
     let id = opt(&mut io, 9999, SOL_SOCKET, SO_RCVBUF, &1i32.to_ne_bytes());
@@ -104,11 +105,11 @@ fn check_linked_options_run_in_order(back: Backend) {
     assert!(sockopt::tcp_nodelay(io.fd(fd).unwrap()).unwrap());
     assert_eq!(
         sockopt::socket_recv_buffer_size(io.fd(fd).unwrap()).unwrap(),
-        60_000
+        30_000 * DOUBLES as usize
     );
     assert_eq!(
         sockopt::socket_send_buffer_size(io.fd(fd).unwrap()).unwrap(),
-        60_000
+        30_000 * DOUBLES as usize
     );
 
     io.chain();
@@ -122,12 +123,16 @@ fn check_linked_options_run_in_order(back: Backend) {
     match back {
         Backend::Uring => {
             assert_eq!(second.result, Err(Errno::CANCELED));
-            assert_eq!(size, 60_000, "a cancelled option was applied");
+            assert_eq!(
+                size,
+                30_000 * DOUBLES as usize,
+                "a cancelled option was applied"
+            );
         }
-        // No links on epoll, the second still runs.
-        Backend::Epoll => {
+        // No links on readiness, the second still runs.
+        _ => {
             assert_eq!(second.result, Ok(0));
-            assert_eq!(size, 100_000);
+            assert_eq!(size, 50_000 * DOUBLES as usize);
         }
     }
     // Unlinked after the chain.
@@ -321,12 +326,12 @@ fn check_a_stopped_receive_loses_nothing(back: Backend) {
     // On epoll nothing was in flight, bytes stay in the socket.
     let want: &[u8] = match back {
         Backend::Uring => b"last words",
-        Backend::Epoll => b"",
+        _ => b"",
     };
     assert_eq!(tail, want, "a stop dropped bytes");
 
     let id = io.recv_msg(fd).expect("recv_msg again");
-    if back == Backend::Epoll {
+    if back == Backend::READINESS {
         assert_eq!(next_msg(&mut io, id).payload, b"last words");
     }
     peer.write_all(b"and more").expect("write");
@@ -493,7 +498,7 @@ fn a_control_message_travels_each_way_on_the_ring() {
 
 #[test]
 fn the_readiness_backend_sends_a_control_message_too() {
-    driver!(io, Backend::Epoll, ops = 16, bufs = 8, size = 256);
+    driver!(io, Backend::READINESS, ops = 16, bufs = 8, size = 256);
     let (fd, _peer) = pair(&mut io);
     let b = io.alloc().expect("buffer");
     let control = Control {
@@ -519,12 +524,14 @@ fn a_receive_with_control_needs_room_behind_its_header() {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn pattern(len: usize) -> Vec<u8> {
     (0..len as u32)
         .map(|i| (i.wrapping_mul(2654435761) >> 13) as u8)
         .collect()
 }
 
+#[cfg(target_os = "linux")]
 fn drain(mut peer: TcpStream) -> std::thread::JoinHandle<Vec<u8>> {
     std::thread::spawn(move || {
         let mut got = Vec::new();
@@ -534,6 +541,7 @@ fn drain(mut peer: TcpStream) -> std::thread::JoinHandle<Vec<u8>> {
 }
 
 /// Splice `len` bytes, continuing short ones. Returns (ops, short ops).
+#[cfg(target_os = "linux")]
 fn splice_all(io: &mut Io, from: RawFd, mut offset: u64, to: RawFd, len: usize) -> (u32, u32) {
     let (mut ops, mut short, mut left) = (0, 0, len);
     while left > 0 {
@@ -563,6 +571,8 @@ fn splice_all(io: &mut Io, from: RawFd, mut offset: u64, to: RawFd, len: usize) 
     (ops, short)
 }
 
+// splice is Linux only.
+#[cfg(target_os = "linux")]
 fn check_a_file_goes_through_a_pipe_to_a_socket(back: Backend) {
     const PIECE: usize = 1 << 16;
     let body = pattern(1_000_003);
@@ -598,6 +608,7 @@ fn check_a_file_goes_through_a_pipe_to_a_socket(back: Backend) {
     let _ = std::fs::remove_file(&p);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn linked_splices_carry_a_file() {
     if !backends().contains(&Backend::Uring) {
@@ -661,6 +672,8 @@ fn linked_splices_carry_a_file() {
 }
 
 /// Slow reader. Unmoved bytes stay in the pipe in order.
+// splice is Linux only.
+#[cfg(target_os = "linux")]
 fn check_a_splice_into_a_full_socket_is_cut_short(back: Backend) {
     const PIECE: usize = 1 << 16;
     let body = pattern(40 * PIECE);
@@ -733,14 +746,18 @@ fn check_a_pipe_carries_bytes(back: Backend) {
     let got = c.buf.expect("buffer");
     assert_eq!(io.filled(&got), b"piped");
     io.release(got);
-    // File to file has no pipe, `EINVAL`.
+    // File to file has no pipe, `EINVAL`. No splice at all on kqueue.
     let p = scratch_file("nopipe", back, b"abc");
     io.open_rw(&path_bytes(&p)).expect("open");
     let f = pump(&mut io).expect("open").result.expect("opens") as RawFd;
+    let (no_pipe, bad) = match back {
+        Backend::Kqueue => (Errno::OPNOTSUPP, Errno::OPNOTSUPP),
+        _ => (Errno::INVAL, Errno::BADF),
+    };
     let id = io.splice(f, 0, f, 3).expect("splice");
-    assert_eq!(result_of(&mut io, id), Err(Errno::INVAL));
+    assert_eq!(result_of(&mut io, id), Err(no_pipe));
     let id = io.splice(9999, 0, w, 3).expect("splice");
-    assert_eq!(result_of(&mut io, id), Err(Errno::BADF));
+    assert_eq!(result_of(&mut io, id), Err(bad));
     for fd in [r, w, f] {
         assert!(io.close(fd));
     }
@@ -823,7 +840,8 @@ fn check_a_length_past_the_buffer_is_refused(back: Backend) {
 }
 
 macro_rules! both {
-    ($($name:ident => $check:ident,)*) => {$(
+    ($($(#[$m:meta])* $name:ident => $check:ident,)*) => {$(
+        $(#[$m])*
         #[test]
         fn $name() {
             for b in backends() {
@@ -840,7 +858,9 @@ both! {
     a_cancelled_sized_receive_returns_its_buffer => check_a_cancelled_sized_receive_returns_its_buffer,
     messages_arrive_behind_a_header => check_messages_arrive_behind_a_header,
     a_stopped_receive_loses_nothing => check_a_stopped_receive_loses_nothing,
+    #[cfg(target_os = "linux")]
     a_file_goes_through_a_pipe_to_a_socket => check_a_file_goes_through_a_pipe_to_a_socket,
+    #[cfg(target_os = "linux")]
     a_splice_into_a_full_socket_is_cut_short => check_a_splice_into_a_full_socket_is_cut_short,
     a_pipe_carries_bytes => check_a_pipe_carries_bytes,
     a_length_past_the_buffer_is_refused => check_a_length_past_the_buffer_is_refused,

@@ -5,6 +5,7 @@
 
 use std::time::Instant;
 
+#[cfg(target_os = "linux")]
 use io_uring::types::{OpenHow, Timespec};
 use rustix::net::addr::SocketAddrStorage;
 
@@ -13,11 +14,11 @@ use super::{NONE, Op, RingPage};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum State {
     Free,
-    /// With the kernel, or waiting on a descriptor or deadline on `epoll`.
+    /// With the kernel, or waiting on a descriptor or deadline on a readiness backend.
     Flying,
-    /// `epoll` multishot with a completion on the done list, still armed.
+    /// Readiness multishot with a completion on the done list, still armed.
     Queued,
-    /// `epoll` finished, last completion on the done list.
+    /// Readiness op finished, last completion on the done list.
     Done,
 }
 
@@ -29,13 +30,16 @@ pub(super) enum Behind {
     /// The op itself has not gone out.
     Op,
     /// The op went out, its cancel has not.
+    #[cfg(target_os = "linux")]
     Cancel,
 }
 
 /// Structures the kernel reads by address.
 #[repr(C)]
 pub(super) struct Side {
+    #[cfg(target_os = "linux")]
     pub(super) ts: Timespec,
+    #[cfg(target_os = "linux")]
     pub(super) how: OpenHow,
     pub(super) hdr: libc::msghdr,
     pub(super) iov: libc::iovec,
@@ -47,7 +51,9 @@ pub(super) struct Side {
 impl Side {
     fn new() -> Side {
         Side {
+            #[cfg(target_os = "linux")]
             ts: Timespec::new(),
+            #[cfg(target_os = "linux")]
             how: OpenHow::new(),
             // SAFETY: integers and pointers, all zeros is valid.
             hdr: unsafe { core::mem::zeroed() },
@@ -73,22 +79,22 @@ pub(super) struct Slot {
     pub(super) state: State,
     /// Cancel requested, op not yet ended.
     pub(super) cancel: bool,
-    /// On the retry list, `epoll` only.
+    /// On the retry list, readiness only.
     pub(super) on_retry: bool,
-    /// Free list, or done list on `epoll`.
+    /// Free list, or done list on readiness.
     pub(super) next: u32,
-    /// Retry list, `epoll` only. Apart from `next` since a slot may be on both.
+    /// Retry list, readiness only. Apart from `next` since a slot may be on both.
     pub(super) retry_next: u32,
-    /// Per-descriptor wait list, `epoll` only.
+    /// Per-descriptor wait list, readiness only.
     pub(super) wait_next: u32,
-    /// `epoll` completion result and flags.
+    /// Readiness completion result and flags.
     pub(super) res: i32,
     pub(super) flags: u32,
-    /// `epoll` timeout deadline.
+    /// Readiness timeout deadline.
     pub(super) at: Option<Instant>,
-    /// Bytes an `epoll` [`Op::RecvAll`] or whole [`Op::Send`] has moved so far.
+    /// Bytes a readiness [`Op::RecvAll`] or whole [`Op::Send`] has moved so far.
     pub(super) progress: u32,
-    /// A send linked to the next, which `epoll` sends whole.
+    /// A send linked to the next, which readiness sends whole.
     pub(super) whole: bool,
     /// A close behind a ring chain, pushed as a nop. Its fd closes when the nop lands.
     pub(super) after_chain: bool,
@@ -171,10 +177,10 @@ pub(super) enum Blocks {
     No,
 }
 
-/// `epoll` state for one descriptor, indexed by fd number. Unused on the ring.
+/// Readiness state for one descriptor, indexed by fd number. Unused on the ring.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Watch {
-    /// Registered with epoll, edge triggered, both directions.
+    /// Registered with epoll or kqueue, edge triggered, both directions.
     pub(super) added: bool,
     /// Lacks `O_NONBLOCK`, so an accept on it waits for readable first.
     pub(super) blocks: Blocks,
@@ -203,9 +209,9 @@ pub struct Owned {
 }
 
 impl Owned {
-    /// `ops` operations in flight. `epoll` watches descriptors below `fds` without
+    /// `ops` operations in flight. The readiness backends watch descriptors below `fds` without
     /// growing its table, higher ones grow it. Zero `fds` waits on no descriptor, socket
-    /// and pipe ops on `epoll` end with `EMFILE`.
+    /// and pipe ops on them end with `EMFILE`.
     pub fn new(ops: usize, fds: usize) -> Owned {
         Owned::with_rings(ops, fds, 0)
     }

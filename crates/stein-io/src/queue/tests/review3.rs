@@ -44,7 +44,7 @@ fn a_ring_close_behind_a_failed_link_runs_once() {
     let Ok(mut q) = Queue::new(Owned::new(8, 64), setup(Want::Uring)) else {
         return;
     };
-    let (rx, tx) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).expect("pipe");
+    let (rx, tx) = crate::queue::fds::pipe(true).expect("pipe");
     let mut buf = [0u8; 8];
     q.link();
     let read = Op::Read {
@@ -65,7 +65,7 @@ fn a_ring_close_behind_a_failed_link_runs_once() {
 /// Finding 4, a tick of `Duration::MAX` made a negative second and failed on epoll.
 fn a_tick_of_any_length_waits(want: Want) {
     let mut q = queue(want);
-    let (r, w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).expect("pipe");
+    let (r, w) = crate::queue::fds::pipe(true).expect("pipe");
     let poll = Op::Poll {
         fd: Fd::Raw(r.as_raw_fd()),
         events: libc::POLLIN as u32,
@@ -145,7 +145,7 @@ fn lengths_past_max_rw_count_are_refused(want: Want) {
 /// bogus one. Only an open descriptor grows it now.
 #[test]
 fn a_bogus_descriptor_grows_no_watch_table() {
-    let mut q = Queue::new(Owned::new(4, 16), setup(Want::Epoll)).expect("queue");
+    let mut q = Queue::new(Owned::new(4, 16), setup(Want::READINESS)).expect("queue");
     let mut buf = [0u8; 8];
     let bogus = Op::Recv {
         fd: Fd::Raw(unused_fd()),

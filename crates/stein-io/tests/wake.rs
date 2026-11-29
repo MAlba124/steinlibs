@@ -1,13 +1,13 @@
 //! Cross-driver wake cost, post vs eventfd. Latency to a sleeping target, and ping-pong rate.
+//! A pipe stands in for the eventfd on Apple targets.
 //! Run with `cargo test -p stein-io --release --test wake -- --ignored --nocapture`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use rustix::event::{EventfdFlags, eventfd};
 use stein_io::{Backend, Completion, Io, Kind, Mailbox, Storage};
 
 const SAMPLES: usize = 20_000;
@@ -24,7 +24,7 @@ enum Start {
 fn start(how: Start) -> Io {
     let store = Storage::new(64, 16);
     match how {
-        Start::Epoll => Io::with_backend(store, 64, Backend::Epoll),
+        Start::Epoll => Io::with_backend(store, 64, Backend::READINESS),
         Start::Core => Io::single_issuer(store, 64),
     }
     .expect("driver")
@@ -45,11 +45,31 @@ fn listen(io: &mut Io, eventfds: bool) -> Door {
     if !eventfds {
         return Door::Mailbox(io.mailbox().expect("mailbox"));
     }
-    let efd = eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).expect("eventfd");
-    let theirs = efd.as_fd().try_clone_to_owned().expect("dup");
+    let (efd, theirs) = doorbell();
     let raw = io.own(efd);
     io.read_stream(raw).expect("read_stream");
     Door::Eventfd(theirs)
+}
+
+/// Read and write ends of a descriptor another thread writes values into.
+#[cfg(target_os = "linux")]
+fn doorbell() -> (OwnedFd, OwnedFd) {
+    use rustix::event::{EventfdFlags, eventfd};
+    use std::os::fd::AsFd as _;
+    let efd = eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).expect("eventfd");
+    let theirs = efd.as_fd().try_clone_to_owned().expect("dup");
+    (efd, theirs)
+}
+
+/// Read and write ends of a descriptor another thread writes values into. No eventfd here,
+/// a non-blocking pipe of 8-byte values.
+#[cfg(not(target_os = "linux"))]
+fn doorbell() -> (OwnedFd, OwnedFd) {
+    let (rx, tx) = rustix::pipe::pipe().expect("pipe");
+    for end in [&rx, &tx] {
+        rustix::io::ioctl_fionbio(end, true).expect("nonblocking");
+    }
+    (rx, tx)
 }
 
 fn way(io: &mut Io, door: Door) -> Way {

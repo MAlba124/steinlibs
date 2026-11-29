@@ -1,7 +1,5 @@
 //! Socket ops, sockopts, cmsg send/recv, pipes, splice and linked chains.
 
-use rustix::pipe::PipeFlags;
-
 use super::*;
 use crate::msg;
 
@@ -743,13 +741,14 @@ impl Io {
 
     /// Synchronous. Returns driver-owned (read, write) ends. Blocking mode, ring splices wait on it.
     pub fn pipe(&mut self) -> Result<(RawFd, RawFd), IoError> {
-        let (r, w) = rustix::pipe::pipe_with(PipeFlags::CLOEXEC).map_err(IoError::Kernel)?;
+        let (r, w) = queue::fds::pipe(false).map_err(IoError::Kernel)?;
         Ok((self.own(r), self.own(w)))
     }
 
     /// Splice up to `len` bytes, one end must be a pipe. `offset` in `from`, or [`APPEND`].
     /// Short counts are not continued, zero is EOF. Owned by `to`, closing either end cancels it.
     /// Full socket `to` returns short or `EAGAIN`. On epoll an empty `from` gives `EAGAIN`.
+    /// `EOPNOTSUPP` on kqueue, Darwin has no splice.
     pub fn splice(
         &mut self,
         from: RawFd,

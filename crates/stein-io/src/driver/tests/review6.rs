@@ -3,13 +3,18 @@
 //! `pending` means a completion can come.
 
 use super::*;
-use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
+use rustix::net::SocketType;
 use std::sync::Arc;
 
 fn pair(kind: SocketType) -> (OwnedFd, OwnedFd) {
-    let flags = SocketFlags::CLOEXEC | SocketFlags::NONBLOCK;
-    socketpair(AddressFamily::UNIX, kind, flags, None).expect("socketpair")
+    crate::queue::fds::socketpair(kind)
 }
+
+/// A local socket keeping record bounds. Darwin has no `SEQPACKET` there.
+#[cfg(target_os = "linux")]
+const RECORDS: SocketType = SocketType::SEQPACKET;
+#[cfg(target_vendor = "apple")]
+const RECORDS: SocketType = SocketType::DGRAM;
 
 fn shared(n: usize, byte: u8) -> Shared {
     Arc::new(vec![byte; n])
@@ -37,7 +42,7 @@ fn wait_for(io: &mut Io, id: OpId, limit: Duration) -> Option<Completion> {
 /// timeout pushed next joined it and was cancelled when the chain failed.
 fn check_a_failed_chain_member_drags_no_op_into_the_chain(back: Backend) {
     driver!(io, back, ops = 4, bufs = 16, size = 4096);
-    let (a, b) = pair(SocketType::SEQPACKET);
+    let (a, b) = pair(RECORDS);
     drop(b);
     let a = io.own(a);
     let t1 = io.timeout(Duration::from_secs(10)).expect("timeout");
@@ -72,7 +77,7 @@ fn check_a_link_left_by_a_refused_call_dies_at_the_tick(back: Backend) {
     let ts: Vec<_> = (0..4)
         .map(|_| io.timeout(Duration::from_secs(10)).expect("timeout"))
         .collect();
-    let (a, _b) = pair(SocketType::SEQPACKET);
+    let (a, _b) = pair(RECORDS);
     let a = io.own(a);
     io.chain();
     let e = io.send_shared(a, shared(8, 1), 0, 8);
@@ -208,6 +213,8 @@ fn chained_stream_sends_keep_their_order() {
 
 /// A chain of records over `SEQPACKET`, as the gateway link sends them, still lands whole
 /// and in order with each send reporting its full length.
+// AF_UNIX SEQPACKET is Linux only.
+#[cfg(target_os = "linux")]
 fn check_chained_seqpacket_sends_stay_whole(back: Backend) {
     driver!(io, back, ops = 16, bufs = 16, size = 4096);
     let (a, b) = pair(SocketType::SEQPACKET);
@@ -234,6 +241,7 @@ fn check_chained_seqpacket_sends_stay_whole(back: Backend) {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn chained_seqpacket_sends_stay_whole() {
     for b in backends() {
@@ -243,6 +251,8 @@ fn chained_seqpacket_sends_stay_whole() {
 
 /// Closing a splice's source left the splice live on epoll, where it retried the raw
 /// number, so it spliced from whatever took that number next.
+// splice is Linux only.
+#[cfg(target_os = "linux")]
 fn check_closing_a_splice_source_cancels_it(back: Backend) {
     driver!(io, back, ops = 16, bufs = 16, size = 4096);
     let (a, b) = pair(SocketType::STREAM);
@@ -253,7 +263,7 @@ fn check_closing_a_splice_source_cancels_it(back: Backend) {
     let (pr, pw) = io.pipe().expect("pipe");
     rustix::io::write(io.fd(pw).expect("write end"), b"OLD-SOURCE").expect("fill pipe");
     let sp = io.splice(pr, APPEND, a, 64).expect("splice");
-    if back == Backend::Epoll {
+    if back == Backend::READINESS {
         io.tick(Some(Duration::from_millis(10))).expect("tick");
         assert!(io.is_live(sp), "the splice should wait on the full socket");
     }
@@ -279,6 +289,7 @@ fn check_closing_a_splice_source_cancels_it(back: Backend) {
     drop(nr);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn closing_a_splice_source_cancels_it() {
     for b in backends() {
@@ -302,7 +313,7 @@ fn check_pending_needs_a_buffer_the_receive_can_take(back: Backend) {
         "{back:?} the ring should keep its buffers"
     );
     let quiet = matches!(io.ring_flags(), RingFlags::Deferred | RingFlags::Coop);
-    if back == Backend::Epoll || quiet {
+    if back == Backend::READINESS || quiet {
         assert!(!io.pending(), "{back:?} pending with nothing to do");
     }
     io.release(held.pop().expect("a held buffer"));

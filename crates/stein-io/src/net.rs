@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::os::fd::{AsFd, OwnedFd};
 
 use rustix::io::Errno;
-use rustix::net::{self, AddressFamily, SocketAddrAny, SocketAddrUnix, SocketFlags, SocketType};
+use rustix::net::{self, AddressFamily, SocketAddrAny, SocketAddrUnix, SocketType};
 
 const BACKLOG: i32 = 128;
 
@@ -16,12 +16,33 @@ fn family_of(addr: SocketAddr) -> AddressFamily {
 }
 
 fn socket(addr: SocketAddr, kind: SocketType) -> Result<OwnedFd, Errno> {
+    socket_of(family_of(addr), kind)
+}
+
+/// A non-blocking, close-on-exec socket.
+#[cfg(target_os = "linux")]
+fn socket_of(family: AddressFamily, kind: SocketType) -> Result<OwnedFd, Errno> {
+    use rustix::net::SocketFlags;
     net::socket_with(
-        family_of(addr),
+        family,
         kind,
         SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
         None,
     )
+}
+
+/// A non-blocking, close-on-exec socket. Darwin sets the flags after `socket(2)`.
+#[cfg(target_vendor = "apple")]
+fn socket_of(family: AddressFamily, kind: SocketType) -> Result<OwnedFd, Errno> {
+    let fd = net::socket(family, kind, None)?;
+    cloexec_nonblock(&fd)?;
+    Ok(fd)
+}
+
+#[cfg(target_vendor = "apple")]
+fn cloexec_nonblock(fd: &OwnedFd) -> Result<(), Errno> {
+    rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::CLOEXEC)?;
+    rustix::io::ioctl_fionbio(fd, true)
 }
 
 /// Bind a TCP socket and listen. Port zero picks one, see [`local_addr`].
@@ -44,8 +65,19 @@ pub fn tcp_listen_with(addr: SocketAddr, reuse_port: bool, backlog: i32) -> Resu
 }
 
 /// Accept one connection, non-blocking and close-on-exec.
+#[cfg(target_os = "linux")]
 pub fn accept(listener: impl AsFd) -> Result<OwnedFd, Errno> {
+    use rustix::net::SocketFlags;
     net::accept_with(listener, SocketFlags::NONBLOCK | SocketFlags::CLOEXEC)
+}
+
+/// Accept one connection, non-blocking and close-on-exec. Darwin sets the flags after
+/// `accept(2)`.
+#[cfg(target_vendor = "apple")]
+pub fn accept(listener: impl AsFd) -> Result<OwnedFd, Errno> {
+    let fd = net::accept(listener)?;
+    cloexec_nonblock(&fd)?;
+    Ok(fd)
 }
 
 /// Bind an unconnected datagram socket.
@@ -96,7 +128,7 @@ pub fn tcp_connect(addr: SocketAddr) -> Result<(OwnedFd, Started), Errno> {
 pub enum UnixAddr<'p> {
     /// Filesystem path, no terminator.
     Path(&'p [u8]),
-    /// Abstract name, no leading NUL.
+    /// Abstract name, no leading NUL. Linux only, `EOPNOTSUPP` elsewhere.
     Abstract(&'p [u8]),
 }
 
@@ -104,20 +136,26 @@ pub enum UnixAddr<'p> {
 pub fn unix_connect(to: UnixAddr<'_>) -> Result<(OwnedFd, Started), Errno> {
     let addr = match to {
         UnixAddr::Path(p) => SocketAddrUnix::new(p)?,
-        UnixAddr::Abstract(n) => SocketAddrUnix::new_abstract_name(n)?,
+        UnixAddr::Abstract(n) => abstract_name(n)?,
     };
-    let fd = net::socket_with(
-        AddressFamily::UNIX,
-        SocketType::STREAM,
-        SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
-        None,
-    )?;
+    let fd = socket_of(AddressFamily::UNIX, SocketType::STREAM)?;
     let started = match net::connect(&fd, &addr) {
         Ok(()) => Started::Done,
         Err(Errno::INPROGRESS) => Started::Pending,
         Err(e) => Started::Failed(e),
     };
     Ok((fd, started))
+}
+
+#[cfg(target_os = "linux")]
+fn abstract_name(name: &[u8]) -> Result<SocketAddrUnix, Errno> {
+    SocketAddrUnix::new_abstract_name(name)
+}
+
+/// Darwin has no abstract namespace.
+#[cfg(target_vendor = "apple")]
+fn abstract_name(_name: &[u8]) -> Result<SocketAddrUnix, Errno> {
+    Err(Errno::OPNOTSUPP)
 }
 
 /// Outcome of a pending connect. Writability alone does not mean success.

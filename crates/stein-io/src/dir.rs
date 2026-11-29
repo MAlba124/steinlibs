@@ -1,8 +1,14 @@
 //! Synchronous directory listing. `io_uring` has no getdents opcode.
+//!
+//! `getdents64(2)` on Linux. `getattrlistbulk(2)` on Apple targets, which moves the
+//! directory position past exactly the entries it returns, so a [`pack`] resumes where
+//! the last one stopped as it does on Linux.
 
 use core::mem::MaybeUninit;
 
-use rustix::fs::{FileType, RawDir};
+use rustix::fs::FileType;
+#[cfg(target_os = "linux")]
+use rustix::fs::RawDir;
 use rustix::io::Errno;
 use std::os::fd::BorrowedFd;
 
@@ -15,6 +21,7 @@ pub struct DirEntry<'a> {
 
 /// Call `f` for every entry of the directory behind `fd`. Advances the
 /// descriptor, so listing twice needs a fresh open.
+#[cfg(target_os = "linux")]
 pub fn list(
     fd: BorrowedFd<'_>,
     buf: &mut [MaybeUninit<u8>],
@@ -43,6 +50,7 @@ pub const NAME_MAX: usize = 255;
 /// Pack as many whole entries as fit into `out`, as [`entries`] reads them.
 /// Returns bytes written, zero at end. The descriptor is left at the first
 /// entry that did not fit. `EINVAL` if none fit.
+#[cfg(target_os = "linux")]
 pub fn pack(fd: BorrowedFd<'_>, out: &mut [u8]) -> Result<usize, Errno> {
     use rustix::fs::{SeekFrom, seek, tell};
     let mut raw = [MaybeUninit::<u8>::uninit(); 4096];
@@ -77,6 +85,184 @@ pub fn pack(fd: BorrowedFd<'_>, out: &mut [u8]) -> Result<usize, Errno> {
         return Err(Errno::INVAL);
     }
     Ok(n)
+}
+
+/// Call `f` for every entry of the directory behind `fd`. Advances the
+/// descriptor, so listing twice needs a fresh open. `buf` holds at least one entry,
+/// `ERANGE` otherwise.
+#[cfg(target_vendor = "apple")]
+pub fn list(
+    fd: BorrowedFd<'_>,
+    buf: &mut [MaybeUninit<u8>],
+    mut f: impl FnMut(DirEntry<'_>),
+) -> Result<(), Errno> {
+    loop {
+        let got = bulk::read(fd, buf.as_mut_ptr().cast(), buf.len())?;
+        if got.count == 0 {
+            return Ok(());
+        }
+        // SAFETY: the kernel wrote `got.len` bytes from the start.
+        let bytes = unsafe { core::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), got.len) };
+        for e in bulk::records(bytes, got.count) {
+            f(e);
+        }
+    }
+}
+
+/// Pack as many whole entries as fit into `out`, as [`entries`] reads them.
+/// Returns bytes written, zero at end. The descriptor is left at the first
+/// entry that did not fit. `EINVAL` if none fit.
+///
+/// The kernel is offered at most the room left, and its record of an entry is longer
+/// than the packed one, so every entry it returns fits and none is lost.
+#[cfg(target_vendor = "apple")]
+pub fn pack(fd: BorrowedFd<'_>, out: &mut [u8]) -> Result<usize, Errno> {
+    let mut raw = [MaybeUninit::<u8>::uninit(); 4096];
+    let mut n = 0;
+    loop {
+        let room = (out.len() - n).min(raw.len());
+        let got = match bulk::read(fd, raw.as_mut_ptr().cast(), room) {
+            Ok(got) if got.count > 0 => got,
+            Ok(_) => return Ok(n),
+            Err(Errno::RANGE) if n > 0 => return Ok(n),
+            Err(Errno::RANGE) => return Err(Errno::INVAL),
+            Err(e) => return Err(e),
+        };
+        // SAFETY: the kernel wrote `got.len` bytes from the start.
+        let bytes = unsafe { core::slice::from_raw_parts(raw.as_ptr().cast::<u8>(), got.len) };
+        for e in bulk::records(bytes, got.count) {
+            let end = n + PACK_HEAD + e.name.len();
+            let Some(at) = out.get_mut(n..end) else {
+                // Unreachable by the sizes above, refused rather than cut.
+                return Err(Errno::OVERFLOW);
+            };
+            at[..2].copy_from_slice(&(e.name.len() as u16).to_ne_bytes());
+            at[2] = type_code(e.kind);
+            at[PACK_HEAD..].copy_from_slice(e.name);
+            n = end;
+        }
+    }
+}
+
+/// `getattrlistbulk(2)` asking each entry's name and type.
+#[cfg(target_vendor = "apple")]
+mod bulk {
+    use std::os::fd::{AsRawFd, BorrowedFd};
+
+    use rustix::fs::FileType;
+    use rustix::io::Errno;
+
+    use super::DirEntry;
+
+    /// Entries returned and the bytes they take.
+    pub(super) struct Got {
+        pub(super) count: usize,
+        pub(super) len: usize,
+    }
+
+    /// Record head, length then the returned attribute set.
+    const LEN: usize = 4;
+    const RETURNED: usize = size_of::<libc::attribute_set_t>();
+    /// Name reference, offset from itself and length with the NUL.
+    const NAME_AT: usize = LEN + RETURNED;
+    const TYPE_AT: usize = NAME_AT + size_of::<libc::attrreference_t>();
+
+    /// Fill up to `len` bytes at `buf`. `ERANGE` when the next entry does not fit.
+    pub(super) fn read(fd: BorrowedFd<'_>, buf: *mut u8, len: usize) -> Result<Got, Errno> {
+        let mut attrs = libc::attrlist {
+            bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+            reserved: 0,
+            commonattr: libc::ATTR_CMN_RETURNED_ATTRS
+                | libc::ATTR_CMN_NAME
+                | libc::ATTR_CMN_OBJTYPE,
+            volattr: 0,
+            dirattr: 0,
+            fileattr: 0,
+            forkattr: 0,
+        };
+        let attrs_ptr: *mut libc::attrlist = &mut attrs;
+        loop {
+            // SAFETY: `buf` holds `len` writable bytes, the attribute list is a local.
+            let r = unsafe {
+                libc::getattrlistbulk(fd.as_raw_fd(), attrs_ptr.cast(), buf.cast(), len, 0)
+            };
+            if r >= 0 {
+                return Ok(Got {
+                    count: r as usize,
+                    len: written(buf, len, r as usize),
+                });
+            }
+            let e = Errno::from_io_error(&std::io::Error::last_os_error()).unwrap_or(Errno::IO);
+            if e != Errno::INTR {
+                return Err(e);
+            }
+        }
+    }
+
+    /// Bytes `count` whole records take from `buf`, stepping by their lengths. Reads only
+    /// length words the kernel wrote, each inside the records before it ends.
+    fn written(buf: *const u8, len: usize, count: usize) -> usize {
+        let mut used = 0;
+        for _ in 0..count {
+            if used + LEN > len {
+                break;
+            }
+            // SAFETY: inside `buf`, at the head of a record the kernel wrote.
+            let size = unsafe { buf.add(used).cast::<u32>().read_unaligned() } as usize;
+            if size < LEN || used + size > len {
+                break;
+            }
+            used += size;
+        }
+        used
+    }
+
+    /// Offset and length of each of `count` records, stopping at a malformed one.
+    fn walk(bytes: &[u8], count: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let mut at = 0;
+        (0..count).map_while(move |_| {
+            let size = u32::from_ne_bytes(bytes.get(at..at + LEN)?.try_into().ok()?) as usize;
+            if size < TYPE_AT || at + size > bytes.len() {
+                return None;
+            }
+            let here = at;
+            at += size;
+            Some((here, size))
+        })
+    }
+
+    /// The entries of `count` records, `.` and `..` left out.
+    pub(super) fn records(bytes: &[u8], count: usize) -> impl Iterator<Item = DirEntry<'_>> {
+        walk(bytes, count).filter_map(|(at, size)| {
+            let rec = &bytes[at..at + size];
+            let word = |i: usize| Some(u32::from_ne_bytes(rec.get(i..i + 4)?.try_into().ok()?));
+            let returned = word(LEN)?;
+            let offset = word(NAME_AT)? as i32;
+            let len = word(NAME_AT + 4)? as usize;
+            let start = (NAME_AT as i64 + offset as i64) as usize;
+            // Without the NUL.
+            let name = rec.get(start..start + len.checked_sub(1)?)?;
+            let kind = match returned & libc::ATTR_CMN_OBJTYPE {
+                0 => FileType::Unknown,
+                _ => kind_of(word(TYPE_AT)?),
+            };
+            (name != b"." && name != b"..").then_some(DirEntry { name, kind })
+        })
+    }
+
+    /// `enum vtype` from `<sys/vnode.h>`.
+    fn kind_of(vtype: u32) -> FileType {
+        match vtype {
+            1 => FileType::RegularFile,
+            2 => FileType::Directory,
+            3 => FileType::BlockDevice,
+            4 => FileType::CharacterDevice,
+            5 => FileType::Symlink,
+            6 => FileType::Socket,
+            7 => FileType::Fifo,
+            _ => FileType::Unknown,
+        }
+    }
 }
 
 /// Walk what [`pack`] wrote. Stops at the first partial entry.

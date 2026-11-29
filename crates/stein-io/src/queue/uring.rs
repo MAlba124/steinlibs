@@ -3,14 +3,16 @@
 use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
 use std::time::Duration;
 
-use io_uring::types::{BufRingEntry, Fixed, SubmitArgs, Timespec};
+use io_uring::types::{Fixed, SubmitArgs, Timespec};
 use io_uring::{IoUring, opcode, squeue, types};
 use rustix::fs::{Mode, OFlags, ResolveFlags};
 use rustix::io::Errno;
 use rustix::net::SocketAddrAny;
 
 use super::slot::{Side, Slot, State};
-use super::{Cqe, F_BUFFER, F_POSTED, FOREVER, Fd, Groups, Key, Mem, Op, RingFlags, Setup};
+use super::{
+    BufRingEntry, Cqe, F_BUFFER, F_POSTED, FOREVER, Fd, Groups, Key, Mem, Op, RingFlags, Setup,
+};
 use crate::error::IoError;
 
 /// User word of the queue's own cancel entries.

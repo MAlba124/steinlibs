@@ -32,8 +32,33 @@ pub const NAME_ROOM: usize = crate::queue::ADDR_LEN;
 /// Payload offset in a receive buffer with the sender address.
 pub const HEAD_NAMED: usize = OUT_LEN + NAME_ROOM + CONTROL_ROOM;
 
-/// `struct cmsghdr` size. `usize` length, then level and type.
-pub const CMSG_HDR: usize = size_of::<usize>() + 8;
+/// `cmsg_len`, a `size_t` on Linux and a `socklen_t` on Apple targets.
+#[cfg(target_os = "linux")]
+type CmsgLen = usize;
+#[cfg(target_vendor = "apple")]
+type CmsgLen = u32;
+
+/// `cmsg_len` width.
+const LEN: usize = size_of::<CmsgLen>();
+
+#[cfg(target_os = "linux")]
+fn widen(len: CmsgLen) -> usize {
+    len
+}
+
+#[cfg(target_vendor = "apple")]
+fn widen(len: CmsgLen) -> usize {
+    len as usize
+}
+
+/// Control message alignment, a `size_t` on Linux and four bytes on Apple targets.
+#[cfg(target_os = "linux")]
+pub const CMSG_ALIGN: usize = size_of::<usize>();
+#[cfg(target_vendor = "apple")]
+pub const CMSG_ALIGN: usize = 4;
+
+/// `struct cmsghdr` size. `cmsg_len`, then level and type.
+pub const CMSG_HDR: usize = LEN + 8;
 
 /// Max data [`encode`] takes.
 pub const CMSG_MAX: usize = CONTROL_ROOM - CMSG_HDR;
@@ -72,7 +97,7 @@ impl<'a> Iterator for Controls<'a> {
             self.room = &[];
             return None;
         };
-        let step = (CMSG_HDR + c.data.len()).next_multiple_of(size_of::<usize>());
+        let step = (CMSG_HDR + c.data.len()).next_multiple_of(CMSG_ALIGN);
         self.room = self.room.get(step..).unwrap_or(&[]);
         Some(c)
     }
@@ -130,8 +155,8 @@ fn parse_with(bytes: &[u8], name_room: usize) -> Option<Msg<'_>> {
 
 /// The first control message of a control buffer.
 pub fn first(room: &[u8]) -> Option<Control<'_>> {
-    let len = usize::from_ne_bytes(room.get(..size_of::<usize>())?.try_into().ok()?);
-    let at = size_of::<usize>();
+    let len = widen(CmsgLen::from_ne_bytes(room.get(..LEN)?.try_into().ok()?));
+    let at = LEN;
     if len < CMSG_HDR {
         return None;
     }
@@ -142,14 +167,14 @@ pub fn first(room: &[u8]) -> Option<Control<'_>> {
     })
 }
 
-/// Write one control message into `room`. Returns the word-padded `msg_controllen`,
-/// `None` if it does not fit.
+/// Write one control message into `room`. Returns the [`CMSG_ALIGN`] padded
+/// `msg_controllen`, `None` if it does not fit.
 pub fn encode(room: &mut [u8], c: Control<'_>) -> Option<usize> {
     let len = CMSG_HDR + c.data.len();
-    let padded = len.next_multiple_of(size_of::<usize>());
-    let at = size_of::<usize>();
+    let padded = len.next_multiple_of(CMSG_ALIGN);
+    let at = LEN;
     room.get_mut(..padded)?.fill(0);
-    room[..at].copy_from_slice(&len.to_ne_bytes());
+    room[..at].copy_from_slice(&(len as CmsgLen).to_ne_bytes());
     room[at..at + 4].copy_from_slice(&c.level.to_ne_bytes());
     room[at + 4..at + 8].copy_from_slice(&c.kind.to_ne_bytes());
     room[CMSG_HDR..len].copy_from_slice(c.data);
