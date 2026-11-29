@@ -97,6 +97,17 @@ impl TextureDesc {
         }
     }
 
+    /// The same texture with every mip its size halves into, down to 1 by
+    /// 1, for [`crate::Commands::generate_mips`] to fill.
+    pub const fn with_mip_chain(mut self) -> TextureDesc {
+        let deep = match self.dim {
+            Dim::D3 => self.size[2],
+            _ => 1,
+        };
+        self.mips = mip_levels([self.size[0], self.size[1], deep]);
+        self
+    }
+
     /// A single mip volume, `size[2]` texels deep.
     pub const fn d3(size: [u32; 3], format: Format, usage: Usage) -> TextureDesc {
         TextureDesc {
@@ -111,13 +122,46 @@ impl TextureDesc {
     }
 }
 
+/// Mips a texture of `size` halves into, 1 by 1 by 1 the last, so 11 for a
+/// 1024 square. Each mip is the one above halved, rounded down, at least 1.
+pub const fn mip_levels(size: [u32; 3]) -> u8 {
+    let mut longest = size[0];
+    if size[1] > longest {
+        longest = size[1];
+    }
+    if size[2] > longest {
+        longest = size[2];
+    }
+    if longest == 0 {
+        return 1;
+    }
+    (32 - longest.leading_zeros()) as u8
+}
+
+/// The size of mip `level` of a texture of `size`.
+pub const fn mip_size(size: [u32; 3], level: u8) -> [u32; 3] {
+    [
+        halved(size[0], level),
+        halved(size[1], level),
+        halved(size[2], level),
+    ]
+}
+
+const fn halved(side: u32, level: u8) -> u32 {
+    match side.checked_shr(level as u32) {
+        Some(0) | None => 1,
+        Some(side) => side,
+    }
+}
+
 /// A VkImage bound into a Textures heap at an offset from the caller's
 /// allocator, with one view when its usage allows one, kept in GENERAL
 /// layout from the first submit after creation. Destruction is deferred to
 /// a timeline point.
 ///
-/// TODO(3d): mip generation (a compute pass, like bgfx's cs_mipgen) and
-/// MSAA resolve.
+/// Mips past the first are filled by [`crate::Commands::generate_mips`].
+///
+/// TODO(3d): MSAA resolve.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Texture(pub(crate) Handle);
 

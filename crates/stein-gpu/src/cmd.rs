@@ -1,7 +1,7 @@
 //! Command recording as plain data.
 //!
 //! ```text
-//! Commands { ops: [Op], roots: bytes, passes: [Pass] }  ──submit──►  vk replay, one pass
+//! Commands { ops: [Op], roots: bytes, passes: [Pass], textures: [Texture] }  ──submit──►  vk replay, one pass
 //! ```
 //!
 //! Recording touches no driver, so it is safe code, runs on any thread and
@@ -139,6 +139,12 @@ pub enum Op {
         after: Stage,
         hazards: Hazard,
     },
+    /// Fill mips 1.. of `count` textures listed from `first` in the
+    /// textures side table, see [`Commands::generate_mips`].
+    GenerateMips {
+        first: u32,
+        count: u32,
+    },
     /// A GPU timestamp once everything recorded before it finished, read
     /// back with [`crate::Gpu::timestamps`]. Inside or outside a pass.
     Timestamp(u8),
@@ -150,6 +156,7 @@ pub struct Commands {
     ops: Vec<Op>,
     roots: Vec<u8>,
     passes: Vec<Pass>,
+    textures: Vec<Texture>,
 }
 
 impl Commands {
@@ -159,6 +166,7 @@ impl Commands {
             ops: Vec::with_capacity(ops),
             roots: Vec::with_capacity(root_bytes),
             passes: Vec::with_capacity(passes),
+            textures: Vec::new(),
         }
     }
 
@@ -166,6 +174,7 @@ impl Commands {
         self.ops.clear();
         self.roots.clear();
         self.passes.clear();
+        self.textures.clear();
     }
 
     pub fn ops(&self) -> &[Op] {
@@ -179,6 +188,12 @@ impl Commands {
 
     pub fn pass(&self, i: u32) -> Option<&Pass> {
         self.passes.get(i as usize)
+    }
+
+    /// The textures a [`Op::GenerateMips`] names, empty when out of range.
+    pub fn mip_textures(&self, first: u32, count: u32) -> &[Texture] {
+        let at = first as usize;
+        self.textures.get(at..at + count as usize).unwrap_or(&[])
     }
 
     pub fn begin_pass(&mut self, pass: Pass) {
@@ -254,6 +269,29 @@ impl Commands {
 
     pub fn download(&mut self, src: Texture, region: Region, dst: GpuRange) {
         self.ops.push(Op::Download { src, region, dst });
+    }
+
+    /// Fill every mip past the first of each of `textures` from its first,
+    /// each mip the one above halved by a linear blit, which for even
+    /// sizes is the 2 by 2 box average. All layers, mips of all textures
+    /// level by level, so the barriers between levels are shared.
+    ///
+    /// Each texture is D2 or D2Array with COPY_SRC and COPY_DST usage and
+    /// a format the device blits, linear filtered where it can, nearest
+    /// otherwise (RGBA8 always blits linear). Like every other op this
+    /// places no barrier before or after: put a TRANSFER to TRANSFER
+    /// barrier between the upload of mip 0 and this, and one from
+    /// TRANSFER to the readers after. A texture of one mip is skipped.
+    pub fn generate_mips(&mut self, textures: &[Texture]) {
+        if textures.is_empty() {
+            return;
+        }
+        let first = self.textures.len() as u32;
+        self.textures.extend_from_slice(textures);
+        self.ops.push(Op::GenerateMips {
+            first,
+            count: textures.len() as u32,
+        });
     }
 
     /// Stamp the GPU clock as `id` once all earlier work is done.

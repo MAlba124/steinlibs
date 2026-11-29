@@ -86,7 +86,9 @@
 //!    stein-shell presents with it by default (`STEIN_GPU=0` turns it
 //!    off), checked live on
 //!    all three devices here.
-//! 4. Images: more texture slots, RGBA upload (stein-png).
+//! 4. Images: more texture slots, RGBA upload (stein-png), mips blitted
+//!    on the GPU ([`Commands::generate_mips`]) for the trilinear
+//!    [`Sampler::LinearClamp`].
 //! 5. TODO(3d): depth, index buffers, instancing, indirect draws, compute.
 //! 6. TODO(3d): GPU driven. Multi draw indirect with count, compute culling,
 //!    mesh shaders where [`Features::MESH`] says so.
@@ -153,7 +155,9 @@ pub use pipeline::{
 };
 pub use surface::{Acquired, PresentMode, Surface, SurfaceDesc, SwapState};
 pub use sync::{Hazard, Stage, TimelinePoint};
-pub use texture::{Dim, Format, Region, Sampler, Texture, TextureDesc, TextureSlot, Usage};
+pub use texture::{
+    Dim, Format, Region, Sampler, Texture, TextureDesc, TextureSlot, Usage, mip_levels, mip_size,
+};
 
 /// Largest root struct a draw or dispatch takes, in bytes. 128 is the push
 /// constant size every Vulkan device guarantees.

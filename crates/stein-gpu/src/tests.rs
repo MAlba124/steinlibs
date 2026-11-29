@@ -98,6 +98,36 @@ fn roots_are_copied_in_order_and_resolvable() {
 }
 
 #[test]
+fn mip_textures_go_in_a_side_table() {
+    let mut c = Commands::default();
+    let [a, b, d] = [1, 2, 3].map(|index| Texture(Handle::new(index, 0)));
+    c.generate_mips(&[]);
+    assert!(c.ops().is_empty(), "nothing to do, nothing recorded");
+    c.generate_mips(&[a]);
+    c.generate_mips(&[b, d]);
+    assert_eq!(c.ops()[1], Op::GenerateMips { first: 1, count: 2 });
+    assert_eq!(c.mip_textures(0, 1), [a]);
+    assert_eq!(c.mip_textures(1, 2), [b, d]);
+    assert!(c.mip_textures(2, 2).is_empty(), "out of range");
+    c.clear();
+    c.generate_mips(&[d]);
+    assert_eq!(c.ops()[0], Op::GenerateMips { first: 0, count: 1 });
+}
+
+#[test]
+fn mip_chains_halve_down_to_one() {
+    assert_eq!(mip_levels([1, 1, 1]), 1);
+    assert_eq!(mip_levels([1024, 1024, 1]), 11);
+    assert_eq!(mip_levels([1023, 600, 1]), 10);
+    assert_eq!(mip_levels([9, 7, 1]), 4);
+    assert_eq!(mip_levels([2, 2, 64]), 7, "volumes count depth");
+    assert_eq!(mip_size([9, 7, 1], 1), [4, 3, 1]);
+    assert_eq!(mip_size([9, 7, 1], 3), [1, 1, 1]);
+    assert_eq!(mip_size([16, 2, 1], 3), [2, 1, 1], "a side stops at 1");
+    assert_eq!(mip_size([16, 16, 1], 40), [1, 1, 1], "past every shift");
+}
+
+#[test]
 fn passes_are_referenced_by_index() {
     let mut c = Commands::default();
     let pass = Pass {

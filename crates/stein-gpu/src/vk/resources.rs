@@ -227,14 +227,39 @@ impl Vk {
         }
         let (image, view) = self.image(d, &info, h.memory, at)?;
         self.fresh.push((image, aspects(d.format)));
+        let mip_filter = match d.mips > 1 {
+            true => self.blit_filter(info.format),
+            false => None,
+        };
         self.textures
             .insert(TexRec {
                 image,
                 view,
                 desc: *d,
                 heap,
+                mip_filter,
             })
             .map(Texture)
+    }
+
+    /// The filter mips of `format` are blitted with: linear when the
+    /// device filters it, nearest when it only blits it, none otherwise.
+    fn blit_filter(&self, format: vk::Format) -> Option<vk::Filter> {
+        // SAFETY: a plain query on a live instance and its device.
+        let props = unsafe {
+            self.inst
+                .instance
+                .get_physical_device_format_properties(self.pdev, format)
+        };
+        let features = props.optimal_tiling_features;
+        let blits = vk::FormatFeatureFlags::BLIT_SRC | vk::FormatFeatureFlags::BLIT_DST;
+        if !features.contains(blits) {
+            return None;
+        }
+        match features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR) {
+            true => Some(vk::Filter::LINEAR),
+            false => Some(vk::Filter::NEAREST),
+        }
     }
 
     fn image(

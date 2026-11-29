@@ -5,7 +5,7 @@ use ash::vk;
 use crate::GpuError;
 use crate::pipeline::{Blend, Compare, Cull, Topology};
 use crate::sync::{Hazard, Stage};
-use crate::texture::{Dim, Format, TextureDesc, Usage};
+use crate::texture::{Dim, Format, TextureDesc, Usage, mip_levels};
 
 pub(super) fn format(f: Format) -> vk::Format {
     match f {
@@ -66,6 +66,10 @@ pub(super) fn image_info(d: &TextureDesc) -> Result<vk::ImageCreateInfo<'static>
         return Err(GpuError::BadDesc(
             "texture needs at least one mip and layer",
         ));
+    }
+    let deep = if d.dim == Dim::D3 { d.size[2] } else { 1 };
+    if d.mips > mip_levels([d.size[0], d.size[1], deep]) {
+        return Err(GpuError::BadDesc("more mips than the size halves into"));
     }
     if d.dim == Dim::D2 && d.layers != 1 {
         return Err(GpuError::BadDesc("a D2 texture has one layer, use D2Array"));

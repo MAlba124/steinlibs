@@ -10,6 +10,10 @@
 //! copies and barriers only outside one with (for dispatches) a compute
 //! pipeline bound. Anything else is [`GpuError::State`] and nothing is
 //! submitted. Validation layers catch the rest.
+//!
+//! Mip generation is a chain of vkCmdBlitImage within each image, mip n
+//! to n + 1 in GENERAL, which blits allow when the mips differ. One global
+//! barrier between levels covers every texture of the op.
 
 use ash::vk;
 
@@ -18,7 +22,8 @@ use super::stamps::Stamps;
 use super::convert::{barrier, view_aspect};
 use crate::cmd::{Attachment, Commands, Load, Op, Pass, RootRef, Store, Target};
 use crate::memory::GpuRange;
-use crate::texture::{Region, Texture, Usage};
+use crate::sync::{Hazard, Stage};
+use crate::texture::{Dim, Region, Texture, Usage, mip_size};
 use crate::{GpuError, MAX_COLOR};
 
 struct State {
@@ -51,6 +56,12 @@ pub(super) fn replay(
             }
             Op::Copy { .. } | Op::Upload { .. } | Op::Download { .. } | Op::Barrier { .. } => {
                 transfer_op(vk, cb, &st, op)?
+            }
+            Op::GenerateMips { first, count } => {
+                if st.in_pass {
+                    return Err(GpuError::State("mips are generated outside passes"));
+                }
+                generate_mips(vk, cb, cmds.mip_textures(*first, *count))?
             }
             Op::Timestamp(id) => stamps.write(&vk.device, cb, *id),
         }
@@ -267,6 +278,82 @@ fn transfer_op(vk: &Vk, cb: vk::CommandBuffer, st: &State, op: &Op) -> Result<()
         _ => {}
     }
     Ok(())
+}
+
+/// Mips 1.. of every texture from its mip 0, level by level. All are
+/// checked before anything is recorded.
+fn generate_mips(vk: &Vk, cb: vk::CommandBuffer, textures: &[Texture]) -> Result<(), GpuError> {
+    let blits = Usage::COPY_SRC.0 | Usage::COPY_DST.0;
+    let mut levels = 1u8;
+    for &texture in textures {
+        let rec = vk.texture(texture)?;
+        if rec.desc.usage.0 & blits != blits {
+            return Err(GpuError::BadDesc("mips need COPY_SRC and COPY_DST usage"));
+        }
+        if rec.desc.dim == Dim::D3 {
+            return Err(GpuError::BadDesc("mips of volumes are not generated"));
+        }
+        if rec.desc.mips > 1 && rec.mip_filter.is_none() {
+            return Err(GpuError::Missing("blits of this texture's format"));
+        }
+        levels = levels.max(rec.desc.mips);
+    }
+    let between = [barrier(Stage::TRANSFER, Stage::TRANSFER, Hazard::NONE)];
+    let dep = vk::DependencyInfo::default().memory_barriers(&between);
+    for level in 1..levels {
+        if level > 1 {
+            // SAFETY: one global memory barrier on a recording cb.
+            unsafe { vk.device.cmd_pipeline_barrier2(cb, &dep) };
+        }
+        for &texture in textures {
+            let rec = vk.texture(texture)?;
+            let Some(filter) = rec.mip_filter.filter(|_| level < rec.desc.mips) else {
+                continue;
+            };
+            let blit = [mip_blit(rec.desc.size, rec.desc.layers, level)];
+            // SAFETY: a live colour image in GENERAL with TRANSFER_SRC and
+            // TRANSFER_DST usage, source and destination different mips.
+            unsafe {
+                vk.device.cmd_blit_image(
+                    cb,
+                    rec.image,
+                    vk::ImageLayout::GENERAL,
+                    rec.image,
+                    vk::ImageLayout::GENERAL,
+                    &blit,
+                    filter,
+                )
+            };
+        }
+    }
+    Ok(())
+}
+
+/// The whole of mip `level - 1` onto the whole of mip `level`, every layer.
+fn mip_blit(size: [u32; 3], layers: u16, level: u8) -> vk::ImageBlit {
+    let corner = |level: u8| {
+        let [width, height, _] = mip_size(size, level);
+        [
+            vk::Offset3D::default(),
+            vk::Offset3D {
+                x: width as i32,
+                y: height as i32,
+                z: 1,
+            },
+        ]
+    };
+    let layers = |level: u8| vk::ImageSubresourceLayers {
+        aspect_mask: vk::ImageAspectFlags::COLOR,
+        mip_level: u32::from(level),
+        base_array_layer: 0,
+        layer_count: u32::from(layers),
+    };
+    vk::ImageBlit {
+        src_subresource: layers(level - 1),
+        src_offsets: corner(level - 1),
+        dst_subresource: layers(level),
+        dst_offsets: corner(level),
+    }
 }
 
 /// The buffer and copy region for moving `region` of `tex` through the

@@ -52,6 +52,9 @@ pub(crate) struct TexRec {
     view: vk::ImageView,
     desc: TextureDesc,
     heap: Heap,
+    /// How generate_mips blits between mips, none when the format does
+    /// not blit or the texture has one mip.
+    mip_filter: Option<vk::Filter>,
 }
 
 pub(crate) struct PipeRec {

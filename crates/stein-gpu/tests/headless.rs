@@ -10,7 +10,7 @@ use stein_gpu::{
     Adapter, Attachment, Commands, ComputeDesc, DeviceKind, Format, Frame, Gpu, GpuDesc, GpuError,
     GpuLayout, GpuPtr, GpuRange, Hazard, Heap, HeapDesc, Load, MAX_COLOR, MemoryKind, Pass, Region,
     Ring, Spirv, Stage, Store, Target, Texture, TextureDesc, TextureSlot, TimelinePoint, Usage,
-    put, spirv_words,
+    mip_size, put, spirv_words,
 };
 
 const SECOND: u64 = 5_000_000_000;
@@ -403,6 +403,205 @@ fn quads_render_clipped_blended_and_textured() {
     for ((x, y), want, what) in checks {
         assert!(near(at(x, y), want), "{what} at {x},{y}: {:?}", at(x, y));
     }
+    r.finish();
+}
+
+/// Mip `level` of an RGBA8 texture of `size` by the rule a linear blit
+/// follows: each texel the bilinear sample of the mip above at its centre,
+/// which for an even side is the 2 by 2 average.
+fn halve(above: &[u8], from: [u32; 2], to: [u32; 2]) -> Vec<u8> {
+    let tap = |at: f32, count: u32| {
+        let floor = at.floor();
+        let last = count as f32 - 1.0;
+        let first = floor.clamp(0.0, last) as usize;
+        let second = (floor + 1.0).clamp(0.0, last) as usize;
+        (first, second, at - floor)
+    };
+    let mut out = Vec::with_capacity((to[0] * to[1] * 4) as usize);
+    for row in 0..to[1] {
+        let down = (row as f32 + 0.5) * from[1] as f32 / to[1] as f32 - 0.5;
+        let (top, bottom, weight_y) = tap(down, from[1]);
+        for column in 0..to[0] {
+            let along = (column as f32 + 0.5) * from[0] as f32 / to[0] as f32 - 0.5;
+            let (left, right, weight_x) = tap(along, from[0]);
+            let at = |x: usize, y: usize, channel: usize| {
+                f32::from(above[(y * from[0] as usize + x) * 4 + channel])
+            };
+            for channel in 0..4 {
+                let upper =
+                    at(left, top, channel) * (1.0 - weight_x) + at(right, top, channel) * weight_x;
+                let lower = at(left, bottom, channel) * (1.0 - weight_x)
+                    + at(right, bottom, channel) * weight_x;
+                out.push((upper * (1.0 - weight_y) + lower * weight_y + 0.5) as u8);
+            }
+        }
+    }
+    out
+}
+
+/// Two textures, even and odd sized, uploaded at mip 0 and their mips
+/// generated in one op, then every mip read back and held against
+/// [`halve`].
+#[test]
+fn mips_are_blitted_down_from_the_first() {
+    let Some(mut r) = rig() else { return };
+    let usage = Usage::SAMPLED.with(Usage::COPY_DST).with(Usage::COPY_SRC);
+    let sizes = [[16u32, 8], [9, 7]];
+    let textures = sizes.map(|size| {
+        let desc = TextureDesc::d2(size, Format::Rgba8Unorm, usage).with_mip_chain();
+        (r.texture(&desc), desc.mips)
+    });
+    assert_eq!(textures.map(|(_, mips)| mips), [5, 4]);
+    let bases: Vec<Vec<u32>> = sizes
+        .iter()
+        .enumerate()
+        .map(|(index, size)| {
+            let mut state = 0x9e37_79b9u32 ^ index as u32;
+            (0..size[0] * size[1])
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    state
+                })
+                .collect()
+        })
+        .collect();
+    let f = r.frame();
+    let mut c = Commands::default();
+    for ((texture, _), (size, base)) in textures.iter().zip(sizes.iter().zip(&bases)) {
+        let src = r.push(base);
+        c.upload(src.range(), *texture, Region::d2([0, 0], *size));
+    }
+    c.barrier(Stage::TRANSFER, Stage::TRANSFER, Hazard::NONE);
+    c.generate_mips(&textures.map(|(texture, _)| texture));
+    c.barrier(Stage::TRANSFER, Stage::TRANSFER, Hazard::NONE);
+    // Every mip of both, packed one after another
+    let mut offsets = Vec::new();
+    let mut at = 0u64;
+    for ((texture, mips), size) in textures.iter().zip(sizes) {
+        for level in 0..*mips {
+            let [width, height, _] = mip_size([size[0], size[1], 1], level);
+            let region = Region {
+                mip: level,
+                ..Region::d2([0, 0], [width, height])
+            };
+            let bytes = u64::from(width * height * 4);
+            c.download(
+                *texture,
+                region,
+                GpuRange {
+                    ptr: r.readback_base.offset(at),
+                    bytes,
+                },
+            );
+            offsets.push((at, [width, height]));
+            at = (at + bytes).next_multiple_of(16);
+        }
+    }
+    c.barrier(Stage::TRANSFER, Stage::HOST, Hazard::NONE);
+    r.run(f, &c);
+    let mut levels = offsets.into_iter();
+    let mut worst = 0;
+    for ((_, mips), base) in textures.iter().zip(&bases) {
+        let mut want: Vec<u8> = base.iter().flat_map(|texel| texel.to_le_bytes()).collect();
+        let mut above = [0u32; 2];
+        for level in 0..*mips {
+            let (at, size) = levels.next().unwrap();
+            if level > 0 {
+                want = halve(&want, above, size);
+            }
+            let got = r.readback(at, want.len());
+            for (index, (got, want)) in got.iter().zip(&want).enumerate() {
+                let gap = got.abs_diff(*want);
+                assert!(
+                    gap <= 2,
+                    "mip {level} of {size:?}, byte {index}: {got} not {want}"
+                );
+                worst = worst.max(gap);
+            }
+            // The reference halves the GPU's own mip, so errors do not stack
+            want = got;
+            above = size;
+        }
+    }
+    eprintln!("mips: at most {worst} levels from the reference");
+    r.finish();
+}
+
+/// A checkerboard of single texels drawn at 6 pixels of its 32 reads as
+/// grey once it has mips, the trilinear sampler blending the averaged
+/// mips. One mip alone gives 28% and 72% grey by turns there.
+#[test]
+fn a_mipped_texture_drawn_small_is_averaged_not_aliased() {
+    let Some(mut r) = rig() else { return };
+    let quads = QuadPass::new(&mut r.gpu, Format::Bgra8Unorm).unwrap();
+    let usage = Usage::SAMPLED.with(Usage::COPY_DST).with(Usage::COPY_SRC);
+    let desc = TextureDesc::d2([32, 32], Format::Rgba8Unorm, usage).with_mip_chain();
+    let image = r.texture(&desc);
+    r.gpu.set_slot(TextureSlot(5), image).unwrap();
+    let checker: Vec<u32> = (0..32 * 32)
+        .map(|index| match (index % 32 + index / 32) % 2 {
+            0 => 0xFF00_0000,
+            _ => 0xFFFF_FFFF,
+        })
+        .collect();
+    let img = render(&mut r, [8, 8], |r, c, t| {
+        let src = r.push(&checker);
+        c.upload(src.range(), image, Region::d2([0, 0], [32, 32]));
+        c.barrier(Stage::TRANSFER, Stage::TRANSFER, Hazard::NONE);
+        c.generate_mips(&[image]);
+        c.barrier(Stage::TRANSFER, Stage::FRAGMENT, Hazard::NONE);
+        let list = r.push(&[GpuQuad {
+            uv: [0.0, 0.0, 1.0, 1.0],
+            slot: TextureSlot(5),
+            kind: QuadKind::ImageLinear,
+            ..quad([0.0, 0.0, 6.0, 6.0], ALL, 0xFFFF_FFFF)
+        }]);
+        c.begin_pass(pass(t, [8, 8], Load::Clear([0.0, 0.0, 0.0, 1.0])));
+        quads.record(c, list, [8, 8], QuadAtlas::default());
+        c.end_pass();
+    });
+    for y in 0..6 {
+        for x in 0..6 {
+            let got = px(&img, 8, x, y);
+            assert!(
+                got[..3].iter().all(|channel| channel.abs_diff(128) <= 2),
+                "{x},{y}: {got:?}"
+            );
+        }
+    }
+    r.finish();
+}
+
+/// Mips of a texture that cannot be blitted are refused before anything is
+/// submitted, one of a single mip is skipped.
+#[test]
+fn mips_need_blit_usage() {
+    let Some(mut r) = rig() else { return };
+    let no_src = r.texture(
+        &TextureDesc::d2(
+            [8, 8],
+            Format::Rgba8Unorm,
+            Usage::SAMPLED.with(Usage::COPY_DST),
+        )
+        .with_mip_chain(),
+    );
+    let single = r.texture(&TextureDesc::d2(
+        [8, 8],
+        Format::Rgba8Unorm,
+        Usage::COPY_DST.with(Usage::COPY_SRC),
+    ));
+    let f = r.frame();
+    let mut bad = Commands::default();
+    bad.generate_mips(&[single, no_src]);
+    assert!(matches!(
+        r.gpu.submit(f, &[&bad]),
+        Err(GpuError::BadDesc(_))
+    ));
+    let mut good = Commands::default();
+    good.generate_mips(&[single]);
+    r.run(f, &good);
     r.finish();
 }
 
