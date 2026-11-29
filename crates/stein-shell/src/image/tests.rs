@@ -164,3 +164,21 @@ fn a_reused_slot_gets_its_own_mips() {
     assert_eq!(black.index(), white.index());
     assert_eq!(table.mip(black, 1).unwrap().pixels, [0; 4]);
 }
+
+#[test]
+fn rgb_is_expanded_opaque_and_refused_like_rgba() {
+    let mut table = ImageTable::new(1, 1 << 20);
+    let id = table.create_rgb([2, 1], &[1, 2, 3, 4, 5, 6, 99]).unwrap();
+    let image = table.get(id).unwrap();
+    assert_eq!(image.pixels, [1, 2, 3, 255, 4, 5, 6, 255]);
+    assert_eq!(table.bytes(), chain_bytes([2, 1]));
+    assert_eq!(
+        table.create_rgb([2, 2], &[0; 11]),
+        Err(ImageError::ShortPixels { need: 12, got: 11 })
+    );
+    assert_eq!(
+        table.create_rgb([1, 1], &[0; 3]),
+        Err(ImageError::Full { max: 1 })
+    );
+    assert_eq!(table.create_rgb([0, 1], &[]), Err(ImageError::Empty));
+}

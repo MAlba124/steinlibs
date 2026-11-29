@@ -127,6 +127,27 @@ impl ImageTable {
     /// Copy `rgba`, straight alpha, `size[0] * size[1] * 4` bytes, into a
     /// new image. It costs [`chain_bytes`] of the budget.
     pub fn create(&mut self, size: [u32; 2], rgba: &[u8]) -> Result<ImageId, ImageError> {
+        let need = self.admit(size, 4, rgba.len())?;
+        Ok(self.insert(size, rgba[..need].to_vec()))
+    }
+
+    /// [`ImageTable::create`] from opaque RGB, `size[0] * size[1] * 3`
+    /// bytes, what JPEG decoders give, expanded to RGBA straight into the
+    /// table. Optimized with the shell even in a debug build of the caller.
+    pub fn create_rgb(&mut self, size: [u32; 2], rgb: &[u8]) -> Result<ImageId, ImageError> {
+        let need = self.admit(size, 3, rgb.len())?;
+        let mut pixels = vec![0u8; need / 3 * 4];
+        let (source, _) = rgb[..need].as_chunks::<3>();
+        let (target, _) = pixels.as_chunks_mut::<4>();
+        for (texel, &[red, green, blue]) in target.iter_mut().zip(source) {
+            *texel = [red, green, blue, 255];
+        }
+        Ok(self.insert(size, pixels))
+    }
+
+    /// Every refusal of a new image of `size` from `got` bytes of
+    /// `channels` a texel, else the bytes it reads.
+    fn admit(&self, size: [u32; 2], channels: usize, got: usize) -> Result<usize, ImageError> {
         let [width, height] = size;
         if width == 0 || height == 0 {
             return Err(ImageError::Empty);
@@ -134,29 +155,33 @@ impl ImageTable {
         if width > MAX_SIDE || height > MAX_SIDE {
             return Err(ImageError::TooLarge { size });
         }
-        let need = width as usize * height as usize * 4;
-        let source = rgba.get(..need).ok_or(ImageError::ShortPixels {
-            need,
-            got: rgba.len(),
-        })?;
+        let need = width as usize * height as usize * channels;
+        if got < need {
+            return Err(ImageError::ShortPixels { need, got });
+        }
         let cost = chain_bytes(size);
         let free = self.max_bytes - self.bytes;
         if cost > free {
             return Err(ImageError::OverBudget { need: cost, free });
         }
+        if self.free.is_empty() && self.sizes.len() as u32 >= self.max_images {
+            return Err(ImageError::Full {
+                max: self.max_images,
+            });
+        }
+        Ok(need)
+    }
+
+    /// Store admitted RGBA `pixels` in a free or new slot.
+    fn insert(&mut self, size: [u32; 2], pixels: Vec<u8>) -> ImageId {
         let index = match self.free.pop() {
             Some(index) => index,
-            None if (self.sizes.len() as u32) < self.max_images => {
+            None => {
                 self.generations.push(1);
                 self.sizes.push([0, 0]);
                 self.pixels.push(Vec::new());
                 self.mips.push(OnceLock::new());
                 self.sizes.len() as u32 - 1
-            }
-            None => {
-                return Err(ImageError::Full {
-                    max: self.max_images,
-                });
             }
         };
         if self.tag == 0 {
@@ -164,10 +189,10 @@ impl ImageTable {
         }
         let slot = index as usize;
         self.sizes[slot] = size;
-        self.pixels[slot] = source.to_vec();
+        self.pixels[slot] = pixels;
         self.mips[slot] = OnceLock::new();
-        self.bytes += cost;
-        Ok(ImageId::new(index as u16, self.generations[slot]))
+        self.bytes += chain_bytes(size);
+        ImageId::new(index as u16, self.generations[slot])
     }
 
     /// Drop an image. Its id goes stale at once, so quads still naming it
