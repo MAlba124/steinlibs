@@ -1,0 +1,20 @@
+[package]
+name = "stein-jobs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "A scoped fork-join worker pool. Persistent threads, caller participates, no work queue."
+
+# Lifetime erasure across the fork-join barrier and per-worker slots.
+# Everything else keeps the workspace's rules.
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+too_many_lines = "deny"
+excessive_nesting = "warn"
+
+[dependencies]

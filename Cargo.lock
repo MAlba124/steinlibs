@@ -1194,6 +1194,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "stein-jobs"
+version = "0.1.0"
+
+[[package]]
 name = "stein-json"
 version = "0.1.0"
 dependencies = [
