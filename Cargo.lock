@@ -1283,6 +1283,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "stein-tracker"
+version = "0.1.0"
+dependencies = [
+ "stein-bencode",
+ "stein-url",
+]
+
+[[package]]
 name = "stein-tvg"
 version = "0.1.0"
 dependencies = [

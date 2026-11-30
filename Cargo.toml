@@ -39,6 +39,7 @@ stein-time = { path = "crates/stein-time" }
 stein-jobs = { path = "crates/stein-jobs" }
 stein-bencode = { path = "crates/stein-bencode" }
 stein-flate = { path = "crates/stein-flate" }
+stein-tracker = { path = "crates/stein-tracker" }
 httparse = "1"
 fearless_simd = "1.0"
 

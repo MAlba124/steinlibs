@@ -1,0 +1,13 @@
+[package]
+name = "stein-tracker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "BitTorrent trackers, sans-io. HTTP announces as a path and a parser, UDP announces as packets and a retransmitting state machine."
+
+[dependencies]
+stein-bencode.workspace = true
+stein-url.workspace = true
+
+[lints]
+workspace = true
