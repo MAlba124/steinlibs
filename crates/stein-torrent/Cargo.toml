@@ -1,0 +1,18 @@
+[package]
+name = "stein-torrent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Sans-io BitTorrent: metainfo, the peer wire protocol, a piece picker and a swarm state machine over caller-owned tables."
+
+[dependencies]
+stein-core.workspace = true
+stein-arena.workspace = true
+stein-bencode.workspace = true
+stein-hash.workspace = true
+
+[dev-dependencies]
+stein-url.workspace = true
+
+[lints]
+workspace = true

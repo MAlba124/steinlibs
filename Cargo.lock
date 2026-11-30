@@ -1291,6 +1291,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "stein-torrent"
+version = "0.1.0"
+dependencies = [
+ "stein-arena",
+ "stein-bencode",
+ "stein-core",
+ "stein-hash",
+ "stein-url",
+]
+
+[[package]]
 name = "stein-tracker"
 version = "0.1.0"
 dependencies = [
