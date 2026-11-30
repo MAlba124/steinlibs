@@ -42,6 +42,7 @@ stein-flate = { path = "crates/stein-flate" }
 stein-tracker = { path = "crates/stein-tracker" }
 stein-dht = { path = "crates/stein-dht" }
 stein-torrent = { path = "crates/stein-torrent" }
+stein-fetch = { path = "crates/stein-fetch" }
 httparse = "1"
 fearless_simd = "1.0"
 

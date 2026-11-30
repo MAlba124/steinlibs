@@ -1142,6 +1142,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "stein-fetch"
+version = "0.1.0"
+dependencies = [
+ "rustls",
+ "stein-dns",
+ "stein-flate",
+ "stein-http",
+ "stein-io",
+ "stein-tls",
+ "stein-url",
+]
+
+[[package]]
 name = "stein-flate"
 version = "0.1.0"
 dependencies = [

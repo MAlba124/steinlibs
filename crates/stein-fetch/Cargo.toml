@@ -1,0 +1,18 @@
+[package]
+name = "stein-fetch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Fetching URLs: dns, tcp, tls and http driven from one thread."
+
+[dependencies]
+stein-io.workspace = true
+stein-dns.workspace = true
+stein-url.workspace = true
+stein-http.workspace = true
+stein-tls.workspace = true
+stein-flate.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+
+[lints]
+workspace = true
