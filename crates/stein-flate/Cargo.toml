@@ -1,0 +1,15 @@
+[package]
+name = "stein-flate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "DEFLATE, zlib and gzip, decoding and streaming encoding. no_std, no alloc, on storage the caller owns."
+
+[dependencies]
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+# The counting allocator, for the test that encoding allocates nothing.
+stein-arena.workspace = true

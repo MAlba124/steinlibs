@@ -1134,6 +1134,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "stein-flate"
+version = "0.1.0"
+dependencies = [
+ "stein-arena",
+]
+
+[[package]]
 name = "stein-fuzz"
 version = "0.0.0"
 dependencies = [
