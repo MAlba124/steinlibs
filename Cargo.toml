@@ -37,6 +37,7 @@ stein-gpu = { path = "crates/stein-gpu" }
 stein-tvg = { path = "crates/stein-tvg" }
 stein-time = { path = "crates/stein-time" }
 stein-jobs = { path = "crates/stein-jobs" }
+stein-bencode = { path = "crates/stein-bencode" }
 httparse = "1"
 fearless_simd = "1.0"
 

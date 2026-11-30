@@ -1102,6 +1102,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "stein-bencode"
+version = "0.1.0"
+
+[[package]]
 name = "stein-core"
 version = "0.1.0"
 dependencies = [

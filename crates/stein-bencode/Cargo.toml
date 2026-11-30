@@ -1,0 +1,11 @@
+[package]
+name = "stein-bencode"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Bencode reading and writing. no_std, no alloc, a flat node table over the caller's bytes."
+
+[dependencies]
+
+[lints]
+workspace = true
