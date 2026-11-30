@@ -1,0 +1,11 @@
+[package]
+name = "stein-time"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Local time from TZif bytes and POSIX rules, civil dates, and strftime into a caller's buffer. no_std, no alloc."
+
+[dependencies]
+
+[lints]
+workspace = true
