@@ -40,6 +40,7 @@ stein-jobs = { path = "crates/stein-jobs" }
 stein-bencode = { path = "crates/stein-bencode" }
 stein-flate = { path = "crates/stein-flate" }
 stein-tracker = { path = "crates/stein-tracker" }
+stein-dht = { path = "crates/stein-dht" }
 httparse = "1"
 fearless_simd = "1.0"
 

@@ -1,0 +1,13 @@
+[package]
+name = "stein-dht"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The BitTorrent DHT, BEP 5, sans-io. KRPC messages, a routing table and a node that searches and announces."
+
+[dependencies]
+stein-bencode.workspace = true
+stein-hash.workspace = true
+
+[lints]
+workspace = true

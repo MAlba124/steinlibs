@@ -1121,6 +1121,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "stein-dht"
+version = "0.1.0"
+dependencies = [
+ "stein-bencode",
+ "stein-hash",
+]
+
+[[package]]
 name = "stein-dns"
 version = "0.1.0"
 
