@@ -111,7 +111,7 @@ pub(crate) struct Surf {
     pub(crate) swap: Option<stein_gpu::Surface>,
     /// Events since this surface's last build.
     pub(crate) input: Input,
-    /// When it last built, for the frame's dt.
+    /// When it last built, for the frame's dt. None once it sleeps.
     pub(crate) built_at: Option<Instant>,
     /// What a toplevel was last told it is called.
     title: String,
@@ -608,6 +608,9 @@ pub(crate) fn render(
     let s = &mut shell.surfs[i];
     if !shell.scene.needs_present(key) && !s.first_frame && !s.repaint {
         s.phase = Phase::Idle;
+        // The build that wakes it starts afresh with one frame's step, not the
+        // sleep, so an easing it starts glides from its first frame.
+        s.built_at = None;
         return Ok(());
     }
     s.first_frame = false;

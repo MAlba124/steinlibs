@@ -80,8 +80,10 @@ fn pointed(shell: &mut Shell) -> Option<&mut Input> {
         .map(|s| &mut s.input)
 }
 
-/// Longest step one frame may take. A window that slept for a minute wakes
-/// with this, so an animation resumes rather than jumping to its end.
+/// Longest step one frame may take. A window whose frames stalled for a
+/// minute mid animation wakes with this, so the animation resumes rather
+/// than jumping to its end. A window that slept with nothing animating starts
+/// again at one frame's step, its clock reset when it went idle.
 const MAX_DT: f32 = 0.1;
 
 /// Seconds since `last`, which becomes `now`. Wall time, so an animation
@@ -1192,5 +1194,10 @@ mod tests {
         assert_eq!(slept, MAX_DT, "a long sleep is one capped step");
         let back = frame_dt(&mut last, start + Duration::from_secs(59));
         assert_eq!(back, 0.0, "a clock that steps back is no time");
+        // A surface that went idle forgets when it built, the build that
+        // wakes it steps one frame, so a wheel scroll glides from the start.
+        last = None;
+        let woken = frame_dt(&mut last, start + Duration::from_secs(120));
+        assert_eq!(woken, 1.0 / 60.0, "a wake after idle is one frame");
     }
 }
