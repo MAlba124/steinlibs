@@ -491,6 +491,9 @@ pub struct Ui<'a> {
     /// This frame's frosted boxes, see [`Ui::frost`].
     frosted: [u32; MAX_FROST],
     frosted_len: u8,
+    /// This frame's shadows and the boxes casting them, see [`Ui::shadow`].
+    shadows: [(u32, Shadow); MAX_SHADOWS],
+    shadows_len: u8,
     depth: u32,
     frame: u32,
     input: Input,
@@ -547,6 +550,21 @@ const MAX_CUSTOM_TRACKED: usize = 64;
 /// Most frosted boxes a frame can hold, see [`Ui::frost`]. Glass is for a few
 /// panels and popups, not for every row.
 pub const MAX_FROST: usize = 16;
+
+/// Most boxes casting a shadow a frame can hold, see [`Ui::shadow`].
+pub const MAX_SHADOWS: usize = 16;
+
+/// A soft shadow a box casts, see [`Ui::shadow`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Shadow {
+    /// How far it falls from the box, in pixels.
+    pub offset: [f32; 2],
+    /// How far the box's outline grows before it fades.
+    pub spread: f32,
+    /// Pixels it fades over, see [`Shape`]'s blur.
+    pub blur: u8,
+    pub color: u32,
+}
 
 /// Focusable widgets per frame. A form with more than this many fields is a
 /// design problem before it is a capacity one.
@@ -619,6 +637,8 @@ impl<'a> Ui<'a> {
             last_box: u32::MAX,
             frosted: [0; MAX_FROST],
             frosted_len: 0,
+            shadows: [(0, Shadow::default()); MAX_SHADOWS],
+            shadows_len: 0,
             depth: 0,
             frame: 0,
             input: Input::default(),
@@ -716,6 +736,7 @@ impl<'a> Ui<'a> {
         self.draw.clear();
         self.custom_len = 0;
         self.frosted_len = 0;
+        self.shadows_len = 0;
         self.depth = 0;
         self.last_box = u32::MAX;
         self.focusable_count = 0;
@@ -1018,6 +1039,43 @@ impl<'a> Ui<'a> {
         }
     }
 
+    /// Cast `shadow` from the box emitted last, in its outline. It paints
+    /// on the box's parent, under every child of that parent, so boxes side
+    /// by side never shade each other. A box with no parent casts nothing,
+    /// and past [`MAX_SHADOWS`] a frame the rest cast nothing either.
+    pub fn shadow(&mut self, shadow: Shadow) {
+        if self.last_box == u32::MAX {
+            return;
+        }
+        if let Some(slot) = self.shadows.get_mut(self.shadows_len as usize) {
+            *slot = (self.last_box, shadow);
+            self.shadows_len += 1;
+        }
+    }
+
+    /// The quads of the shadows the children of box `parent` cast.
+    fn push_shadows(&mut self, parent: u32) {
+        for at in 0..self.shadows_len as usize {
+            let (child, shadow) = self.shadows[at];
+            if self.boxes.parent(child) != Some(parent) {
+                continue;
+            }
+            let (Some(rect), Some(clip)) = (self.boxes.rect(child), self.boxes.clip(child)) else {
+                continue;
+            };
+            let grow = shadow.spread;
+            let rect = Rect {
+                min: [rect.min[0] + shadow.offset[0] - grow, rect.min[1] + shadow.offset[1] - grow],
+                max: [rect.max[0] + shadow.offset[0] + grow, rect.max[1] + shadow.offset[1] + grow],
+            };
+            let own = self.shape.get(child as usize).copied().unwrap_or(Shape::NONE);
+            let radius = own.radius.map(|corner| (f32::from(corner) + grow).clamp(0.0, 255.0) as u8);
+            let shape = Shape::corners(radius).blurred(shadow.blur);
+            let layer = self.layer_of(child);
+            self.draw.push(Quad::solid(rect, clip, shadow.color).shaped(shape).on(layer));
+        }
+    }
+
     fn is_frosted(&self, i: u32) -> bool {
         self.frosted[..self.frosted_len as usize].contains(&i)
     }
@@ -1266,32 +1324,32 @@ impl<'a> Ui<'a> {
     }
 
     fn build_quads(&mut self) {
-        let custom = &self.custom_box[..self.custom_len as usize];
-        let spans = &self.spans[..self.span_len as usize];
+        // Copies, small and fixed, so shadows can push while these are read
+        let custom_box = self.custom_box;
+        let custom = &custom_box[..self.custom_len as usize];
+        let all_spans = self.spans;
+        let spans = &all_spans[..self.span_len as usize];
         let (mut next_span, mut layer) = (0, 0);
         for i in 0..self.boxes.len() as u32 {
             while next_span < spans.len() && spans[next_span].first <= i {
                 layer = spans[next_span].layer;
                 next_span += 1;
             }
-            if custom.contains(&i) {
-                continue;
-            }
             let fill = self.fill.get(i as usize).copied().unwrap_or(0);
             // Zero alpha means "layout only", which containers usually are. They
             // still take part in layout and hit testing, they just never paint.
-            if fill >> 24 == 0 {
-                continue;
+            let painted = !custom.contains(&i) && fill >> 24 != 0;
+            if let (true, Some(rect), Some(clip)) = (painted, self.boxes.rect(i), self.boxes.clip(i)) {
+                let shape = self.shape.get(i as usize).copied().unwrap_or(Shape::NONE);
+                let quad = match self.is_frosted(i) {
+                    true => Quad::frost(rect, clip, fill),
+                    false => Quad::solid(rect, clip, fill),
+                };
+                self.draw.push(quad.shaped(shape).on(layer));
             }
-            let (Some(rect), Some(clip)) = (self.boxes.rect(i), self.boxes.clip(i)) else {
-                continue;
-            };
-            let shape = self.shape.get(i as usize).copied().unwrap_or(Shape::NONE);
-            let quad = match self.is_frosted(i) {
-                true => Quad::frost(rect, clip, fill),
-                false => Quad::solid(rect, clip, fill),
-            };
-            self.draw.push(quad.shaped(shape).on(layer));
+            if self.shadows_len > 0 {
+                self.push_shadows(i);
+            }
         }
     }
 

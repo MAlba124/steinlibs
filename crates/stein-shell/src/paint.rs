@@ -302,10 +302,11 @@ fn paint_lifted(p: &Painter<'_>, pixels: &mut [u32], region: [u32; 4], lift: f32
     let (rx0, ry0) = (region[0] as f32, region[1] as f32);
     let (rx1, ry1) = (rx0 + region[2] as f32, ry0 + region[3] as f32);
     for q in quads {
-        if q.rect.max[0] <= rx0
-            || q.rect.min[0] >= rx1
-            || q.rect.max[1] - lift <= ry0
-            || q.rect.min[1] - lift >= ry1
+        let reach = q.reach();
+        if reach.max[0] <= rx0
+            || reach.min[0] >= rx1
+            || reach.max[1] - lift <= ry0
+            || reach.min[1] - lift >= ry1
         {
             continue;
         }

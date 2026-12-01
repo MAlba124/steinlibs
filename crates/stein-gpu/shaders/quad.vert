@@ -12,7 +12,7 @@ struct Quad {
     vec4 uv;    // u v w h, normalised
     uint color; // ARGB, top byte alpha
     uint slot;  // texture table index, image quads
-    uint kind;  // 0 solid, 1 coverage, 2 image, 3 linear image, 4 frost, stroke in bits 8..16
+    uint kind;  // 0 solid, 1 coverage, 2 image, 3 linear image, 4 frost, stroke in bits 8..16, blur in 16..24
     uint radius; // corner radii as bytes, top left lowest
 };
 
@@ -42,7 +42,7 @@ layout(location = 2) flat out uint v_slot;
 layout(location = 3) flat out uint v_kind;
 layout(location = 4) flat out ivec2 v_origin;
 layout(location = 5) flat out vec4 v_rect;
-layout(location = 6) flat out uvec2 v_shape; // radius, stroke
+layout(location = 6) flat out uvec2 v_shape; // radius, stroke and blur << 8
 
 // Two triangles over the pixel rect.
 const vec2 CORNERS[6] = vec2[6](
@@ -73,17 +73,20 @@ void main() {
     ivec2 screen = ivec2(root.size);
     uint kind = q.kind & 0xffu;
     uint stroke = (q.kind >> 8) & 0xffu;
-    bool shaped = kind != COVERAGE && (q.radius != 0u || stroke != 0u);
+    uint blur = (q.kind >> 16) & 0xffu;
+    bool shaped = kind != COVERAGE && (q.radius != 0u || stroke != 0u || blur != 0u);
     v_uv = vec2(0.0);
     v_origin = ivec2(0);
     v_rect = q.rect;
-    v_shape = shaped ? uvec2(q.radius, stroke) : uvec2(0u);
+    v_shape = shaped ? uvec2(q.radius, stroke | (blur << 8)) : uvec2(0u);
     vec2 p;
     if (shaped) {
-        // round.rs bounds. [floor(min), ceil(max)) of the rect, the pixels
-        // whose centres the clip holds. The fragment stage weighs each one.
-        ivec2 lo = max(max(ifloor(q.rect.xy), iceil(q.clip.xy - 0.5)), ivec2(0));
-        ivec2 hi = min(min(iceil(q.rect.zw), iceil(q.clip.zw - 0.5)), screen);
+        // round.rs bounds. [floor(min), ceil(max)) of the rect grown by half
+        // the blur, the pixels whose centres the clip holds. The fragment
+        // stage weighs each one.
+        float reach = float(blur) * 0.5;
+        ivec2 lo = max(max(ifloor(q.rect.xy - reach), iceil(q.clip.xy - 0.5)), ivec2(0));
+        ivec2 hi = min(min(iceil(q.rect.zw + reach), iceil(q.clip.zw - 0.5)), screen);
         p = mix(vec2(lo), vec2(max(hi, lo)), corner);
         vec2 extent = max(q.rect.zw - q.rect.xy, vec2(1e-6));
         v_uv = q.uv.xy + (p - q.rect.xy) / extent * q.uv.zw;

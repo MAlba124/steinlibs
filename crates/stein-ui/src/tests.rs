@@ -170,6 +170,32 @@ fn frost_applies_to_the_box_emitted_last_and_only_this_frame() {
 }
 
 #[test]
+fn a_shadow_paints_on_the_parent_under_every_sibling() {
+    ui!(u);
+    u.begin_frame(at(-1.0, -1.0, false), [400.0, 300.0]);
+    u.open(1, panel(), BLUE).expect("fits");
+    u.leaf(2, button(), RED).expect("fits");
+    u.leaf(3, button(), RED).expect("fits");
+    u.shape(Shape::round(8));
+    let shadow = Shadow { offset: [0.0, 4.0], spread: 2.0, blur: 20, color: 0x8000_0000 };
+    u.shadow(shadow);
+    u.close().expect("balanced");
+    u.end_frame().expect("closed");
+    u.finish();
+    assert_eq!(u.quads().len(), 4);
+    let mut colors = [0u32; 4];
+    for (slot, quad) in colors.iter_mut().zip(u.quads()) {
+        *slot = quad.color;
+    }
+    assert_eq!(colors, [BLUE, 0x8000_0000, RED, RED], "above the parent, under both children");
+    let cast = u.quads()[1];
+    let own = u.quads()[3];
+    assert_eq!(cast.rect.min, [own.rect.min[0] - 2.0, own.rect.min[1] + 2.0]);
+    assert_eq!(cast.shape, Shape::round(10).blurred(20));
+    assert!(cast.reach().max[1] > own.rect.max[1] + 10.0, "its fringe reaches past the rect");
+}
+
+#[test]
 fn frost_fallback_keeps_the_tint_and_nearly_hides_what_is_behind() {
     assert_eq!(crate::draw::frost_fallback(0x0012_3456), 0xff12_3456, "alpha 0 is opaque");
     assert_eq!(crate::draw::frost_fallback(0xff12_3456), 0xff12_3456);

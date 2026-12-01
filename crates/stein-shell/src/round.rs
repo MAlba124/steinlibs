@@ -6,7 +6,8 @@
 //!
 //! The coverage of a pixel is how far its centre is inside the outline,
 //! clamped to one pixel: `clamp(0.5 - d, 0, 1)`. A ring is the outline less
-//! the outline moved in by the stroke. shaders/quad.frag in stein-gpu does
+//! the outline moved in by the stroke. A blurred shape fades over `blur`
+//! pixels instead, smoothstep of `clamp(0.5 - d / blur, 0, 1)`. shaders/quad.frag in stein-gpu does
 //! the same arithmetic in the same order, so both painters agree up to the
 //! rounding of a blend.
 //!
@@ -29,6 +30,7 @@ pub(crate) struct Outline {
     /// shorter side.
     radius: [f32; 4],
     stroke: f32,
+    blur: f32,
 }
 
 impl Outline {
@@ -46,6 +48,7 @@ impl Outline {
             half,
             radius: q.shape.radius.map(|r| f32::from(r).min(limit)),
             stroke: f32::from(q.shape.stroke),
+            blur: f32::from(q.shape.blur),
         }
     }
 
@@ -70,6 +73,10 @@ impl Outline {
     /// Coverage of a pixel whose centre is `d` from the outline, 0 to 1.
     #[inline]
     pub(crate) fn coverage(&self, d: f32) -> f32 {
+        if self.blur > 0.0 {
+            let fade = (0.5 - d / self.blur).clamp(0.0, 1.0);
+            return fade * fade * (3.0 - 2.0 * fade);
+        }
         let outer = (0.5 - d).clamp(0.0, 1.0);
         if self.stroke > 0.0 {
             outer - (0.5 - d - self.stroke).clamp(0.0, 1.0)
@@ -82,7 +89,14 @@ impl Outline {
     /// or for a ring, fully inside its hole.
     #[inline]
     fn inside(&self, d: f32) -> bool {
+        if self.blur > 0.0 {
+            return d <= -0.5 * self.blur;
+        }
         d <= -0.5 - self.stroke
+    }
+
+    fn ring(&self) -> bool {
+        self.stroke > 0.0 && self.blur == 0.0
     }
 }
 
@@ -93,12 +107,14 @@ pub(crate) fn alpha_byte(coverage: f32, alpha: f32) -> u8 {
 }
 
 /// The pixels a shaped quad can touch: `[floor(min), ceil(max))` of its
-/// rect, the pixels whose centres the clip holds, and the buffer. x0 y0 x1 y1.
+/// rect grown by half its blur, the pixels whose centres the clip holds, and
+/// the buffer. x0 y0 x1 y1.
 pub(crate) fn bounds(q: &Quad, width: usize, height: usize) -> Option<[usize; 4]> {
-    let x0 = q.rect.min[0].floor().max((q.clip.min[0] - 0.5).ceil()).max(0.0);
-    let y0 = q.rect.min[1].floor().max((q.clip.min[1] - 0.5).ceil()).max(0.0);
-    let x1 = q.rect.max[0].ceil().min((q.clip.max[0] - 0.5).ceil()).min(width as f32);
-    let y1 = q.rect.max[1].ceil().min((q.clip.max[1] - 0.5).ceil()).min(height as f32);
+    let reach = f32::from(q.shape.blur) * 0.5;
+    let x0 = (q.rect.min[0] - reach).floor().max((q.clip.min[0] - 0.5).ceil()).max(0.0);
+    let y0 = (q.rect.min[1] - reach).floor().max((q.clip.min[1] - 0.5).ceil()).max(0.0);
+    let x1 = (q.rect.max[0] + reach).ceil().min((q.clip.max[0] - 0.5).ceil()).min(width as f32);
+    let y1 = (q.rect.max[1] + reach).ceil().min((q.clip.max[1] - 0.5).ceil()).min(height as f32);
     if x0 < x1 && y0 < y1 {
         Some([x0 as usize, y0 as usize, x1 as usize, y1 as usize])
     } else {
@@ -117,7 +133,7 @@ pub(crate) fn fill_shaped(blend: Blend, bd: Backdrop, pixels: &mut [u32], stride
         0 => 255.0,
         a => a as f32,
     };
-    let ring = outline.stroke > 0.0;
+    let ring = outline.ring();
     for y in y0..y1 {
         let cy = y as f32 + 0.5;
         let row = &mut pixels[y * stride_px..y * stride_px + x1];

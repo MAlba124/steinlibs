@@ -111,14 +111,19 @@ fn solid(rng: &mut Rng, w: f32, h: f32) -> Quad {
     Quad::solid(rect(x, y, size[0], size[1]), clip(rng, w, h), color)
 }
 
-/// A fill with random corners, sometimes a ring.
+/// A fill with random corners, sometimes a ring, sometimes blurred.
 fn shaped(rng: &mut Rng, w: f32, h: f32) -> Quad {
     let radius = [0, 1, 2, 3].map(|_| (rng.next() % 32) as u8);
     let stroke = match rng.next() % 3 {
         0 => (rng.next() % 5 + 1) as u8,
         _ => 0,
     };
-    let mut q = solid(rng, w, h).shaped(Shape { radius, stroke });
+    // Now and then soft, a shadow
+    let blur = match rng.next() % 4 {
+        0 => (rng.next() % 24 + 1) as u8,
+        _ => 0,
+    };
+    let mut q = solid(rng, w, h).shaped(Shape { radius, stroke, blur });
     if q.shape.is_none() {
         q.shape = Shape::PILL;
     }

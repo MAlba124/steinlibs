@@ -96,17 +96,22 @@ pub const LAYERS: usize = MAX_LAYER as usize + 1;
 /// 255 makes a pill or a circle of anything up to 510 pixels. A nonzero
 /// `stroke` paints only a ring that wide just inside the outline, its inner
 /// corners rounded by the radius less the stroke. Any shape other than
-/// [`Shape::NONE`] is antialiased on every edge.
+/// [`Shape::NONE`] is antialiased on every edge. A nonzero `blur` fades a
+/// filled shape out over that many pixels across its outline instead, half
+/// inside and half out, what a soft shadow is drawn with. A blurred shape
+/// ignores `stroke`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Shape {
     pub radius: [u8; 4],
     pub stroke: u8,
+    pub blur: u8,
 }
 
 impl Shape {
     pub const NONE: Shape = Shape {
         radius: [0; 4],
         stroke: 0,
+        blur: 0,
     };
 
     /// The same radius on every corner.
@@ -114,6 +119,7 @@ impl Shape {
         Shape {
             radius: [radius; 4],
             stroke: 0,
+            blur: 0,
         }
     }
 
@@ -121,7 +127,11 @@ impl Shape {
     pub const PILL: Shape = Shape::round(u8::MAX);
 
     pub const fn corners(radius: [u8; 4]) -> Shape {
-        Shape { radius, stroke: 0 }
+        Shape {
+            radius,
+            stroke: 0,
+            blur: 0,
+        }
     }
 
     /// Only the ring `width` wide inside the outline.
@@ -130,9 +140,15 @@ impl Shape {
         self
     }
 
+    /// The same outline faded over `blur` pixels, see [`Shape`].
+    pub const fn blurred(mut self, blur: u8) -> Shape {
+        self.blur = blur;
+        self
+    }
+
     #[inline]
     pub const fn is_none(&self) -> bool {
-        self.stroke == 0 && u32::from_le_bytes(self.radius) == 0
+        self.stroke == 0 && self.blur == 0 && u32::from_le_bytes(self.radius) == 0
     }
 }
 
@@ -268,12 +284,24 @@ pub const fn frost_fallback(color: u32) -> u32 {
 }
 
 impl Quad {
+    /// What the quad can paint before its clip, its rect grown by half its
+    /// shape's blur.
+    #[inline]
+    pub fn reach(&self) -> Rect {
+        let grow = f32::from(self.shape.blur) * 0.5;
+        Rect {
+            min: [self.rect.min[0] - grow, self.rect.min[1] - grow],
+            max: [self.rect.max[0] + grow, self.rect.max[1] + grow],
+        }
+    }
+
     /// Whether the scissor leaves anything to draw. A culled quad never reaches
     /// the backend.
     #[inline]
     pub fn visible(&self) -> bool {
-        let w = fmin(self.rect.max[0], self.clip.max[0]) - fmax(self.rect.min[0], self.clip.min[0]);
-        let h = fmin(self.rect.max[1], self.clip.max[1]) - fmax(self.rect.min[1], self.clip.min[1]);
+        let reach = self.reach();
+        let w = fmin(reach.max[0], self.clip.max[0]) - fmax(reach.min[0], self.clip.min[0]);
+        let h = fmin(reach.max[1], self.clip.max[1]) - fmax(reach.min[1], self.clip.min[1]);
         w > 0.0 && h > 0.0
     }
 }
@@ -632,14 +660,15 @@ pub fn damage_by_layer(
 }
 
 fn visible_rect(q: Quad) -> Rect {
+    let reach = q.reach();
     Rect {
         min: [
-            fmax(q.rect.min[0], q.clip.min[0]),
-            fmax(q.rect.min[1], q.clip.min[1]),
+            fmax(reach.min[0], q.clip.min[0]),
+            fmax(reach.min[1], q.clip.min[1]),
         ],
         max: [
-            fmin(q.rect.max[0], q.clip.max[0]),
-            fmin(q.rect.max[1], q.clip.max[1]),
+            fmin(reach.max[0], q.clip.max[0]),
+            fmin(reach.max[1], q.clip.max[1]),
         ],
     }
 }

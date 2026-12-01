@@ -68,8 +68,13 @@ float shape_coverage() {
     float ox = max(ax, 0.0);
     float oy = max(ay, 0.0);
     float dist = sqrt(ox * ox + oy * oy) + min(max(ax, ay), 0.0) - r;
+    float blur = float(v_shape.y >> 8u);
+    if (blur > 0.0) {
+        float fade = clamp(0.5 - dist / blur, 0.0, 1.0);
+        return fade * fade * (3.0 - 2.0 * fade);
+    }
     float outer = clamp(0.5 - dist, 0.0, 1.0);
-    float stroke = float(v_shape.y);
+    float stroke = float(v_shape.y & 0xffu);
     return stroke > 0.0 ? outer - clamp(0.5 - dist - stroke, 0.0, 1.0) : outer;
 }
 

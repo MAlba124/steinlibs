@@ -943,6 +943,7 @@ pub fn gpu_quad(q: &Quad) -> GpuQuad {
         kind,
         radius: q.shape.radius,
         stroke: q.shape.stroke,
+        blur: q.shape.blur,
     }
 }
 
@@ -1024,6 +1025,7 @@ fn base_key(quads: &[Quad], atlas: &Atlas<'_>, clear: [f32; 4]) -> u64 {
         eat(quad.picture.0);
         eat(u32::from_le_bytes(quad.shape.radius));
         eat(u32::from(quad.shape.stroke) | u32::from(quad.layer) << 8 | u32::from(quad.image) << 16 | u32::from(quad.frost) << 17);
+        eat(u32::from(quad.shape.blur));
     }
     hash
 }
@@ -1053,6 +1055,7 @@ fn base_copy(size: [u32; 2]) -> GpuQuad {
         kind: QuadKind::Image,
         radius: [0; 4],
         stroke: 0,
+        blur: 0,
     }
 }
 

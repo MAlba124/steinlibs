@@ -87,7 +87,7 @@ fn the_row_scan_paints_what_every_pixel_on_its_own_paints() {
         };
         let alpha = [0u32, 0xff, 0x80, (rng.next() % 254 + 1) as u32][(rng.next() % 4) as usize];
         let color = (rng.next() as u32 & 0x00ff_ffff) | alpha << 24;
-        let q = Quad::solid(r, clip, color).shaped(Shape { radius, stroke });
+        let q = Quad::solid(r, clip, color).shaped(Shape { radius, stroke, blur: 0 });
         if q.shape.is_none() {
             continue;
         }
