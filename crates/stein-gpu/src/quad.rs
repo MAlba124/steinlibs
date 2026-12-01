@@ -20,7 +20,8 @@
 //! - Solid rects are the clipped rect truncated to whole pixels.
 //! - Glyphs map one atlas texel to one pixel from rounded origins, with the
 //!   clip's near edges ceiled and far edges floored, and never read past
-//!   the atlas. The colour's alpha is ignored, coverage is the alpha.
+//!   the atlas. Coverage is the alpha, scaled by the colour's alpha when
+//!   that is 1 to 254, 0 and 255 leaving it whole.
 //! - A colour alpha of 0 or 255 is opaque (callers that predate alpha
 //!   write plain XRGB), 1..254 blends.
 //! - Blending is straight alpha on the Bgra8Unorm values with no sRGB

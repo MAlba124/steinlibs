@@ -86,7 +86,7 @@ fn glyph(rng: &mut Rng, w: f32, h: f32, atlas: [u32; 2]) -> Quad {
     let u = rng.f(0.0, (aw - gw).max(0.0)).round();
     let v = rng.f(0.0, (ah - gh).max(0.0)).round();
     let (x, y) = (rng.f(-8.0, w + 2.0), rng.f(-8.0, h + 2.0));
-    // Glyph colour alpha is ignored by both painters, so any top byte goes.
+    // Any top byte, 0 and 255 whole and the rest scaling the coverage, in both painters.
     let color = rng.next() as u32;
     Quad::textured(
         rect(x, y, gw, gh),
@@ -946,5 +946,32 @@ fn each_frost_run_blurs_what_was_painted_before_it() {
     let gone = [black, red, blue, right.faded(0.0)];
     g.paint(&mut px, w as usize, [w, h], &gone, &atlas, &all).unwrap();
     assert_eq!(at(&px, 60, 24) & 0xff_ffff, 0x00_00ff, "fully faded glass leaves the frame as it was");
+    assert_eq!(g.gpu().validation_errors(), 0);
+}
+
+/// A glyph at half alpha covers half as much as a whole one, in both painters alike.
+#[test]
+fn a_glyph_fades_with_its_colour_alpha() {
+    let (w, h) = (16u32, 8u32);
+    let coverage = [255u8; 16];
+    let atlas = Atlas {
+        pixels: &coverage,
+        size: [4, 4],
+        images: Images::NONE,
+    };
+    let all = [[0, 0, w, h]];
+    let glyph = |color: u32| Quad::textured(rect(2.0, 2.0, 4.0, 4.0), NO_CLIP, color, [0.0, 0.0, 1.0, 1.0]);
+    let black = Quad::solid(rect(0.0, 0.0, w as f32, h as f32), NO_CLIP, 0xff00_0000);
+    let Some(mut g) = open() else { return };
+    for (alpha, want) in [(0x00u32, 255u32), (0xff, 255), (0x80, 128), (0x20, 32)] {
+        let quads = [black, glyph(alpha << 24 | 0x00ff_ffff)];
+        let mut soft = vec![0u32; (w * h) as usize];
+        paint_regions(Blend::Scalar, &mut soft, w as usize, &quads, &atlas, &all);
+        let mut hard = vec![0u32; (w * h) as usize];
+        g.paint(&mut hard, w as usize, [w, h], &quads, &atlas, &all).unwrap();
+        let at = (3 * w + 3) as usize;
+        assert!((soft[at] & 0xff).abs_diff(want) <= 1, "software at {alpha:#x}: {:#x}", soft[at]);
+        assert!((hard[at] & 0xff).abs_diff(want) <= 1, "gpu at {alpha:#x}: {:#x}", hard[at]);
+    }
     assert_eq!(g.gpu().validation_errors(), 0);
 }

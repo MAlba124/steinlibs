@@ -101,9 +101,11 @@ void main() {
         ivec2 t = clamp(ivec2(gl_FragCoord.xy) - v_origin, ivec2(0), last);
         uint i = uint(t.y) * root.atlas_size.x + uint(t.x);
         uint word = root.atlas.w[i >> 2];
-        float cov = float((word >> ((i & 3u) * 8u)) & 0xffu) / 255.0;
-        // The colour's own alpha is ignored for glyphs, as in paint.rs.
-        o_color = vec4(v_color.rgb, cov);
+        float byte = float((word >> ((i & 3u) * 8u)) & 0xffu);
+        // The colour's alpha, 0 and 255 both whole, scales the coverage as paint.rs rounds it
+        float alpha = floor(v_color.a * 255.0 + 0.5);
+        float cov = alpha >= 255.0 ? byte : floor((byte * alpha + 127.0) / 255.0);
+        o_color = vec4(v_color.rgb, cov / 255.0);
         return;
     }
     if (v_kind == FROST) {

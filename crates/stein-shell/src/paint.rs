@@ -424,9 +424,41 @@ fn blend_glyph(
         width: (r - l) as usize,
         rows: (b - t) as usize,
     };
-    match bd {
-        Backdrop::Opaque => blend::blend_span(blend, pixels, atlas.pixels, span, q.color),
-        Backdrop::Clear => blend::blend_span_argb(blend, pixels, atlas.pixels, span, q.color),
+    let alpha = q.color >> 24;
+    if alpha == 0 || alpha == 255 {
+        match bd {
+            Backdrop::Opaque => blend::blend_span(blend, pixels, atlas.pixels, span, q.color),
+            Backdrop::Clear => blend::blend_span_argb(blend, pixels, atlas.pixels, span, q.color),
+        }
+        return;
+    }
+    blend_glyph_faded(blend, bd, pixels, atlas.pixels, span, q.color, alpha);
+}
+
+/// A glyph at a colour alpha of 1 to 254: each row's coverage scaled by it into a strip on the
+/// stack, as quad.frag rounds it, then blended as a whole glyph is.
+fn blend_glyph_faded(blend: Blend, bd: Backdrop, pixels: &mut [u32], cov: &[u8], span: Span, color: u32, alpha: u32) {
+    const STRIP: usize = 128;
+    let mut strip = [0u8; STRIP];
+    for row in 0..span.rows {
+        let dst = span.dst + row * span.dst_stride;
+        let src = span.src + row * span.src_stride;
+        let mut done = 0;
+        while done < span.width {
+            let n = (span.width - done).min(STRIP);
+            let (Some(from), Some(to)) = (cov.get(src + done..src + done + n), pixels.get_mut(dst + done..dst + done + n))
+            else {
+                return;
+            };
+            for (scaled, &byte) in strip.iter_mut().zip(from) {
+                *scaled = ((u32::from(byte) * alpha + 127) / 255) as u8;
+            }
+            match bd {
+                Backdrop::Opaque => blend::blend_row(blend, to, &strip[..n], color),
+                Backdrop::Clear => blend::blend_row_argb(blend, to, &strip[..n], color),
+            }
+            done += n;
+        }
     }
 }
 
