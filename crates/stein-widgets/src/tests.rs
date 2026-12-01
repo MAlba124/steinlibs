@@ -2653,7 +2653,7 @@ fn an_idle_bar_slims_without_moving_the_content_and_widens_on_a_wheel() {
     let (thumb, track) = (thumb.expect("thumb"), track.expect("track"));
     assert_eq!(track.width(), 16.0, "the lane is the bar and the inset on both sides");
     assert_eq!(thumb.width(), 4.0, "idle, slim");
-    assert_eq!(thumb.min[0] - track.min[0], 6.0, "centred in its lane");
+    assert_eq!(track.max[0] - thumb.max[0], 3.0, "against the far side less the inset");
     assert_eq!(wake, None, "nothing is due while idle");
     // A wheel wakes it, and it widens over a few frames
     slim_frame(&mut u, wheeled(100.0, 150.0, -1.0), 800);
@@ -2661,8 +2661,10 @@ fn an_idle_bar_slims_without_moving_the_content_and_widens_on_a_wheel() {
     let mut last_wake = None;
     for frame in 1..30 {
         let (thumb, track, wake) = slim_frame(&mut u, away, 800 + frame * 16);
-        widest = widest.max(thumb.expect("thumb").width());
-        assert_eq!(track.expect("track").width(), 16.0, "the lane never changes");
+        let (thumb, track) = (thumb.expect("thumb"), track.expect("track"));
+        assert_eq!(track.max[0] - thumb.max[0], 3.0, "its far edge stays put while it widens");
+        widest = widest.max(thumb.width());
+        assert_eq!(track.width(), 16.0, "the lane never changes");
         last_wake = wake;
     }
     assert_eq!(widest, 10.0, "awake, full width");

@@ -854,6 +854,13 @@ impl<'a> Ui<'a> {
         self.layer
     }
 
+    /// How many boxes are open, 0 between roots. A scope that raised a box
+    /// onto a layer of its own puts the layer back once this drops below
+    /// where it was.
+    pub fn depth(&self) -> u32 {
+        self.depth
+    }
+
     /// The layer box `i` was emitted on, what a quad painted into it after
     /// the solve should carry.
     pub fn layer_of(&self, i: u32) -> u8 {

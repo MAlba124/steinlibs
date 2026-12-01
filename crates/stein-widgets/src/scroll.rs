@@ -21,8 +21,9 @@
 //! With an [`ScrollStyle::idle_size`] the thumb slims to it once nothing
 //! has touched or moved the bar for [`ScrollStyle::idle_ms`], and widens
 //! again on a wheel, a drag or the pointer over the bar. The bar's lane
-//! keeps the full width throughout, so the content never reflows, and the
-//! slimming waits on [`Ui::wake_at`] rather than on frames.
+//! keeps the full width throughout, so the content never reflows, the thumb
+//! keeps to the lane's far side so it grows and slims from the edge, and
+//! the slimming waits on [`Ui::wake_at`] rather than on frames.
 //!
 //! The wheel is routed by stein-ui from the hit test, see
 //! [`Ui::offer_wheel`]. The outer box and the viewport are hit targets, so
@@ -332,11 +333,10 @@ impl ScrollArea {
         let lane = if shown { self.style.bar_size + 2.0 * self.style.inset } else { 0.0 };
         let thickness = if shown { self.thumb_width(ui)? } else { 0.0 };
         let ts = sized(self.a, SizeSpec::grow(), SizeSpec::px(lane));
-        ui.open(
-            k_track(self.key),
-            BoxSpec::container(axis_of(self.a)).w(ts[0]).h(ts[1]).align(stein_layout::Align::Center),
-            if shown { self.style.track_fill } else { 0 },
-        )?;
+        // Against the far side less the inset, so a thumb slimming or widening keeps its edge
+        let mut track = BoxSpec::container(axis_of(self.a)).w(ts[0]).h(ts[1]).align(stein_layout::Align::End);
+        track.pad.max[1 - self.a] = if shown { self.style.inset } else { 0.0 };
+        ui.open(k_track(self.key), track, if shown { self.style.track_fill } else { 0 })?;
         ui.shape(self.style.shape);
         self.track_index = ui.last_index();
         let sp = sized(self.a, SizeSpec::fraction(lead), SizeSpec::grow());
