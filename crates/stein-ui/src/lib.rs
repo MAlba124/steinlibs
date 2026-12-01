@@ -1060,7 +1060,8 @@ impl<'a> Ui<'a> {
             if self.boxes.parent(child) != Some(parent) {
                 continue;
             }
-            let (Some(rect), Some(clip)) = (self.boxes.rect(child), self.boxes.clip(child)) else {
+            // The parent's clip, a box that clips its own content has its rect as its clip
+            let (Some(rect), Some(clip)) = (self.boxes.rect(child), self.boxes.clip(parent)) else {
                 continue;
             };
             let grow = shadow.spread;

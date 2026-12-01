@@ -175,7 +175,9 @@ fn a_shadow_paints_on_the_parent_under_every_sibling() {
     u.begin_frame(at(-1.0, -1.0, false), [400.0, 300.0]);
     u.open(1, panel(), BLUE).expect("fits");
     u.leaf(2, button(), RED).expect("fits");
-    u.leaf(3, button(), RED).expect("fits");
+    // Clipping its own content does not clip its shadow
+    u.open(3, button().clip(), RED).expect("fits");
+    u.close().expect("balanced");
     u.shape(Shape::round(8));
     let shadow = Shadow { offset: [0.0, 4.0], spread: 2.0, blur: 20, color: 0x8000_0000 };
     u.shadow(shadow);
@@ -193,6 +195,7 @@ fn a_shadow_paints_on_the_parent_under_every_sibling() {
     assert_eq!(cast.rect.min, [own.rect.min[0] - 2.0, own.rect.min[1] + 2.0]);
     assert_eq!(cast.shape, Shape::round(10).blurred(20));
     assert!(cast.reach().max[1] > own.rect.max[1] + 10.0, "its fringe reaches past the rect");
+    assert!(cast.clip.max[1] > own.rect.max[1] + 10.0, "clipped by the parent, not its own rect");
 }
 
 #[test]
