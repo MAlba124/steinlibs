@@ -887,19 +887,64 @@ fn a_frost_quad_blurs_the_layers_below_it() {
 }
 
 #[test]
-fn frost_splits_at_its_layer_and_grows_damage_near_it() {
-    use stein_shell::gpu::{frost_split, grow_damage};
+fn frost_runs_start_stages_and_grow_damage_near_them() {
+    use stein_shell::gpu::{Stages, grow_damage};
     let quads = [
         Quad::solid(rect(0.0, 0.0, 10.0, 10.0), NO_CLIP, 1),
         Quad::solid(rect(0.0, 0.0, 10.0, 10.0), NO_CLIP, 2).on(1),
         Quad::frost(rect(500.0, 0.0, 100.0, 50.0), NO_CLIP, 3).on(2),
         Quad::solid(rect(0.0, 0.0, 10.0, 10.0), NO_CLIP, 4).on(2),
     ];
-    assert_eq!(frost_split(&quads), Some(2));
-    assert_eq!(frost_split(&quads[..2]), None);
+    assert_eq!(Stages::of(&quads).starts(), [2]);
+    assert_eq!(Stages::of(&quads[..2]).first(), None);
+    let glass = Quad::frost(rect(0.0, 0.0, 10.0, 10.0), NO_CLIP, 3);
+    let plain = quads[0];
+    let runs = [plain, glass, glass, plain, glass, plain, plain, glass, glass];
+    assert_eq!(Stages::of(&runs).starts(), [1, 4, 7], "a run shares one stage");
     let mut out = Vec::new();
     grow_damage(&[[0, 0, 10, 10]], &quads[2..], [800, 600], &mut out);
     assert_eq!(out, [[0, 0, 10, 10]], "far from the glass");
     grow_damage(&[[450, 60, 10, 10]], &quads[2..], [800, 600], &mut out);
     assert_eq!(out, [[450, 60, 10, 10], [500, 0, 100, 50]], "near it, the glass repaints");
+}
+
+/// A frost quad drawn between two plain ones blurs only the first, a
+/// second run after the next plain quad blurs both, and a faded glass lets
+/// what is under it show through.
+#[test]
+fn each_frost_run_blurs_what_was_painted_before_it() {
+    let (w, h) = (96u32, 48u32);
+    let atlas = Atlas {
+        pixels: &[],
+        size: [0, 0],
+        images: Images::NONE,
+    };
+    let all = [[0, 0, w, h]];
+    let black = Quad::solid(rect(0.0, 0.0, w as f32, h as f32), NO_CLIP, 0xff00_0000);
+    let red = Quad::solid(rect(0.0, 0.0, 48.0, h as f32), NO_CLIP, 0xffff_0000);
+    let blue = Quad::solid(rect(48.0, 0.0, 48.0, h as f32), NO_CLIP, 0xff00_00ff);
+    let tint = 0x0100_0000;
+    let left = Quad::frost(rect(8.0, 8.0, 32.0, 32.0), NO_CLIP, tint);
+    let right = Quad::frost(rect(56.0, 8.0, 32.0, 32.0), NO_CLIP, tint);
+    let Some(mut g) = open() else { return };
+    let mut px = vec![0u32; (w * h) as usize];
+    // Blue is painted after the left glass, so it is not in it
+    let quads = [black, red, left, blue, right];
+    g.paint(&mut px, w as usize, [w, h], &quads, &atlas, &all).unwrap();
+    assert_eq!(g.blurs(), 2, "two runs, two blurs");
+    let at = |px: &[u32], x: u32, y: u32| px[(y * w + x) as usize];
+    let channel = |pixel: u32, shift: u32| (pixel >> shift) & 0xff;
+    let inside_left = at(&px, 24, 24);
+    assert!(channel(inside_left, 16) > 200 && channel(inside_left, 0) < 40, "left sees red alone: {inside_left:#x}");
+    let inside_right = at(&px, 72, 24);
+    assert!(channel(inside_right, 0) > 200, "right sees blue: {inside_right:#x}");
+    // Half faded, the blue under the right glass shows through
+    let faded = [black, red, blue, right.faded(0.5)];
+    g.paint(&mut px, w as usize, [w, h], &faded, &atlas, &all).unwrap();
+    let half = at(&px, 72, 24);
+    assert!(channel(half, 0) > 200, "blue under half glass: {half:#x}");
+    let gone = [black, red, blue, right.faded(0.0)];
+    g.paint(&mut px, w as usize, [w, h], &gone, &atlas, &all).unwrap();
+    assert_eq!(at(&px, 60, 24) & 0xff_ffff, 0x00_00ff, "fully faded glass leaves the frame as it was");
+    assert_eq!(g.gpu().validation_errors(), 0);
 }

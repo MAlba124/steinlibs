@@ -113,9 +113,10 @@ void main() {
         vec3 seen = textureLod(sampler2D(textures[nonuniformEXT(v_slot)], samplers[LINEAR_CLAMP]), at, 0.0).rgb;
         float grey = dot(seen, vec3(0.2126, 0.7152, 0.0722));
         seen = clamp(mix(vec3(grey), seen, SATURATE), 0.0, 1.0);
-        o_color = vec4(mix(seen, v_color.rgb, v_color.a), 1.0);
+        float opacity = clamp(1.0 - v_uv.x, 0.0, 1.0);
+        o_color = vec4(mix(seen, v_color.rgb, v_color.a), opacity);
         if (shaped) {
-            o_color.a = alpha_byte(shape_coverage(), 255.0);
+            o_color.a = alpha_byte(shape_coverage(), floor(opacity * 255.0 + 0.5));
         }
         return;
     }

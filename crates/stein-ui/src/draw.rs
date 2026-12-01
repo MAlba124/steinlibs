@@ -222,17 +222,30 @@ impl Quad {
         }
     }
 
-    /// Frosted glass over `rect`: what the layers below drew, blurred,
+    /// Frosted glass over `rect`: everything painted before it, blurred,
     /// saturated and tinted by `color` as far as its alpha goes, so
     /// `0x99ffffff` is a light glass and an alpha of 0 or 255 a solid tint.
-    /// Put it on a layer above what it frosts. Every frost quad of a frame
-    /// sees the layers below the lowest one holding any, so a frost quad
-    /// does not frost another. A painter without blur fills it with
-    /// [`frost_fallback`] instead.
+    /// Frost quads in a row share one blur, so one glass panel does not
+    /// frost the next unless something is painted between them. A painter
+    /// without blur fills it with [`frost_fallback`] instead.
     pub const fn frost(rect: Rect, clip: Rect, color: u32) -> Self {
         let mut quad = Quad::solid(rect, clip, color);
         quad.frost = true;
         quad
+    }
+
+    /// A frost quad at `opacity`, 0 to 1, for glass that fades in and out.
+    /// Kept in `uv[0]` as how far it has faded, which glass does not use.
+    pub const fn faded(mut self, opacity: f32) -> Self {
+        let opacity = if opacity < 0.0 { 0.0 } else if opacity > 1.0 { 1.0 } else { opacity };
+        self.uv[0] = 1.0 - opacity;
+        self
+    }
+
+    /// How opaque a frost quad is, see [`Quad::faded`].
+    #[inline]
+    pub fn opacity(&self) -> f32 {
+        1.0 - self.uv[0]
     }
 
     /// The uv of a whole image.
@@ -275,11 +288,19 @@ impl Quad {
 /// the tint made nearly opaque so what is behind does not show through
 /// sharp.
 pub const fn frost_fallback(color: u32) -> u32 {
+    frost_fallback_at(color, 1.0)
+}
+
+/// [`frost_fallback`] for glass at `opacity`, see [`Quad::faded`].
+pub const fn frost_fallback_at(color: u32, opacity: f32) -> u32 {
     let alpha = match color >> 24 {
         0 => 255,
         alpha => alpha,
     };
     let alpha = 255 - (255 - alpha) / 6;
+    let alpha = (alpha as f32 * opacity + 0.5) as u32;
+    // 0 would read as opaque
+    let alpha = if alpha == 0 { 1 } else { alpha };
     (alpha << 24) | (color & 0x00ff_ffff)
 }
 

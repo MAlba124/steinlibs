@@ -115,6 +115,10 @@ void main() {
         vec2 extent = max(q.rect.zw - q.rect.xy, vec2(1e-6));
         v_uv = q.uv.xy + (p - q.rect.xy) / extent * q.uv.zw;
     }
+    if (kind == FROST) {
+        // How far the glass has faded, constant over the quad
+        v_uv = q.uv.xy;
+    }
     v_color = unpack_argb(q.color);
     v_slot = q.slot;
     v_kind = kind;

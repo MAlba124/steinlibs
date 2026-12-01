@@ -39,18 +39,19 @@
 //! to [`GpuPaint::present`]; [`GpuPaint::forget`] destroys one before its
 //! surface goes.
 //!
-//! Frost quads ([`Quad::frost`]) split the frame at the lowest layer that
-//! holds one:
+//! Each run of frost quads ([`Quad::frost`]) starts a stage, at most
+//! [`FROST_STAGES`], and every quad before it is blurred for it:
 //!
 //! ```text
-//! quads below ──► frost base ──down──► 1/2 ─► 1/4 ─► 1/8 ─► 1/16 ──up──► 1/8 ─► 1/4 ─► 1/2
-//! target ◄── base copied, then the quads from the split on, frost quads sampling the 1/2
+//! quads before the first run ──► frost base ──down──► 1/2 ─► 1/4 ─► 1/8 ─► 1/16 ──up──► 1/8 ─► 1/4 ─► 1/2
+//! each later stage: the quads since the last run drawn onto the base, blurred again
+//! target ◄── base copied, then the quads from the last run on, frost quads sampling the 1/2
 //! ```
 //!
 //! A frame without one takes the plain path and costs nothing more. When
-//! the quads under the glass are the same as last frame's, a clock ticking
-//! in a frosted bar say, the base and its blur are kept and only the copy
-//! and the quads over it are drawn. Glyph atlas bytes are not part of that
+//! a frame has one stage and the quads under it are the same as last
+//! frame's, a clock ticking beside a menu say, the base and its blur are
+//! kept and only the copy and the quads over it are drawn. Glyph atlas bytes are not part of that
 //! sameness, so a repacked atlas shows under the glass from the next change
 //! below it. The blur spreads a change under the glass past its own rect, so the damage
 //! hint grows to cover every frost quad near a damaged rect. A scene that
@@ -71,7 +72,7 @@ use stein_gpu::{
     Hazard, Heap, HeapDesc, Load, MAX_COLOR, MemoryKind, Pass, RING_GRAIN, Region, Ring, Stage,
     Store, Surface, SurfaceDesc, SwapState, Target, Texture, TextureDesc, TextureSlot, Usage,
 };
-use stein_ui::draw::{ImageId, Quad, frost_fallback};
+use stein_ui::draw::{ImageId, Quad, frost_fallback_at};
 use wayland_client::protocol::wl_registry;
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
@@ -183,6 +184,44 @@ pub const FROST_SLOT: u32 = PICTURE_SLOT + MAX_IMAGES;
 /// Levels the blur goes down, each half the one above.
 const FROST_LEVELS: usize = 4;
 
+/// Most blurs a frame makes. Runs of frost quads past it sample the last.
+pub const FROST_STAGES: usize = 4;
+
+/// Where each run of frost quads starts, in paint order. A run is frost
+/// quads in a row after anything else, the stages of [`gpu`](self).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stages {
+    at: [usize; FROST_STAGES],
+    len: usize,
+}
+
+impl Stages {
+    pub fn of(quads: &[Quad]) -> Stages {
+        let mut stages = Stages::default();
+        let mut before = false;
+        for (index, quad) in quads.iter().enumerate() {
+            if quad.frost && !before && stages.len < FROST_STAGES {
+                stages.at[stages.len] = index;
+                stages.len += 1;
+            }
+            before = quad.frost;
+        }
+        stages
+    }
+
+    pub fn starts(&self) -> &[usize] {
+        &self.at[..self.len]
+    }
+
+    pub fn first(&self) -> Option<usize> {
+        self.starts().first().copied()
+    }
+
+    pub fn last(&self) -> Option<usize> {
+        self.starts().last().copied()
+    }
+}
+
 /// How far the taps reach, 1 is the dual filter paper's.
 const FROST_SPREAD: f32 = 1.5;
 
@@ -253,14 +292,15 @@ pub struct GpuCtx<'a> {
 struct Staged {
     list: stein_gpu::Slice<GpuQuad>,
     atlas: QuadAtlas,
-    /// For a frosted frame, `list` is what goes under the glass and this
-    /// the rest.
+    /// For a frosted frame, `list` is what goes under the first glass and
+    /// this the rest.
     over: Option<Over>,
 }
 
-/// What a frosted frame draws onto its target: the base copied, then the
-/// quads from the split on.
+/// What a frosted frame draws past the base: the quads between runs onto
+/// the base, then onto its target the base copied and the last run on.
 struct Over {
+    between: [Option<stein_gpu::Slice<GpuQuad>>; FROST_STAGES],
     copy: stein_gpu::Slice<GpuQuad>,
     rest: stein_gpu::Slice<GpuQuad>,
 }
@@ -443,9 +483,10 @@ impl GpuPaint {
         atlas: &Atlas<'_>,
         damage: &[[u32; 4]],
     ) -> Result<(), PaintError> {
-        let split = if drew { None } else { frost_split(quads) };
+        let stages = if drew { Stages::default() } else { Stages::of(quads) };
+        let split = stages.first();
         self.fit_frost(split, p.begun.size)?;
-        let list = self.stage_quads(p.begun.frame, quads, atlas, split)?;
+        let list = self.stage_quads(p.begun.frame, quads, atlas, stages)?;
         let under = split.map_or(0, |split| base_key(quads.get(..split).unwrap_or(&[]), atlas, p.begun.clear));
         self.record_frame(&p.begun, list, drew, under);
         self.gpu.submit(p.begun.frame, &[&self.cmds])?;
@@ -464,16 +505,17 @@ impl GpuPaint {
     }
 
     /// Grow the atlas heap and ring to fit, copy the atlas, the image
-    /// atlas and `quads` in, and record the image upload. With a `split`
-    /// the quads before it go under the glass, a copy of the base and the
-    /// rest over it.
+    /// atlas and `quads` in, and record the image upload. With `stages`
+    /// the quads before the first go under the glass, those between runs
+    /// onto the base, and a copy of the base and the rest over it.
     fn stage_quads(
         &mut self,
         frame: Frame,
         quads: &[Quad],
         atlas: &Atlas<'_>,
-        split: Option<usize>,
+        stages: Stages,
     ) -> Result<Staged, PaintError> {
+        let split = stages.first();
         self.fit_frame(atlas, quads.len() + 1)?;
         self.ring.begin_frame(frame.slot)?;
         let upload = self.prepare_images(&atlas.images)?;
@@ -482,21 +524,28 @@ impl GpuPaint {
         let atlas = self.upload_atlas(atlas)?;
         let mapped = self.gpu.mapped_mut(self.ring_heap)?;
         let ids = &self.pictures.ids;
-        let (under, rest) = quads.split_at(split.unwrap_or(quads.len()).min(quads.len()));
+        let under = quads.get(..split.unwrap_or(quads.len())).unwrap_or(quads);
         let list = self
             .ring
             .push_iter(mapped, under.iter().map(|quad| checked_quad(ids, quad, false)))?;
         let (Some(_), Some(frost)) = (split, self.frost.as_ref()) else {
             return Ok(Staged { list, atlas, over: None });
         };
+        let starts = stages.starts();
+        let mut between = [None; FROST_STAGES];
+        for (slot, pair) in between.iter_mut().zip(starts.windows(2)) {
+            let run = quads.get(pair[0]..pair[1]).unwrap_or(&[]);
+            *slot = Some(self.ring.push_iter(mapped, run.iter().map(|quad| checked_quad(ids, quad, true)))?);
+        }
         let copy = self.ring.push(mapped, &[base_copy(frost.size)])?;
+        let last = quads.get(stages.last().unwrap_or(quads.len())..).unwrap_or(&[]);
         let rest = self
             .ring
-            .push_iter(mapped, rest.iter().map(|quad| checked_quad(ids, quad, true)))?;
+            .push_iter(mapped, last.iter().map(|quad| checked_quad(ids, quad, true)))?;
         Ok(Staged {
             list,
             atlas,
-            over: Some(Over { copy, rest }),
+            over: Some(Over { between, copy, rest }),
         })
     }
 
@@ -550,17 +599,23 @@ impl GpuPaint {
             return;
         };
         let cmds = &mut self.cmds;
-        if frost.drawn != Some(under) {
-            frost.drawn = Some(under);
-            self.blurs += 1;
+        let one_stage = over.between.iter().all(Option::is_none);
+        if !one_stage || frost.drawn != Some(under) {
+            // A base drawn over by later stages holds more than `under`
+            frost.drawn = one_stage.then_some(under);
             let base = frost.levels[0];
             cmds.begin_pass(one_target(Target::Texture(base.texture), Load::Clear(b.clear), b.size));
             self.pass.record(cmds, staged.list, b.size, staged.atlas);
             cmds.end_pass();
-            for (from, to, step) in frost_steps() {
+            record_blur(cmds, blur, frost);
+            self.blurs += 1;
+            for run in over.between.iter().flatten() {
                 cmds.barrier(Stage::COLOR_OUT, Stage::FRAGMENT, Hazard::NONE);
-                let to = frost.levels[to];
-                blur.record(cmds, TextureSlot(FROST_SLOT + from as u32), to.texture, to.size, step, FROST_SPREAD);
+                cmds.begin_pass(one_target(Target::Texture(base.texture), Load::Keep, b.size));
+                self.pass.record(cmds, *run, b.size, staged.atlas);
+                cmds.end_pass();
+                record_blur(cmds, blur, frost);
+                self.blurs += 1;
             }
         }
         cmds.barrier(Stage::COLOR_OUT, Stage::FRAGMENT, Hazard::NONE);
@@ -686,9 +741,10 @@ impl GpuPaint {
         if stride_px < w as usize || pixels.len() < stride_px * h as usize {
             return Err(PaintError::ShortBuffer);
         }
-        let split = if drew { None } else { frost_split(quads) };
+        let stages = if drew { Stages::default() } else { Stages::of(quads) };
+        let split = stages.first();
         self.fit_frost(split, b.size)?;
-        let list = self.stage_quads(b.frame, quads, atlas, split)?;
+        let list = self.stage_quads(b.frame, quads, atlas, stages)?;
         let under = split.map_or(0, |split| base_key(quads.get(..split).unwrap_or(&[]), atlas, b.clear));
         self.record_frame(&b, list, drew, under);
         let canvas = self.canvas.as_ref().ok_or(PaintError::ShortBuffer)?;
@@ -957,7 +1013,8 @@ fn checked_quad(held: &[ImageId], quad: &Quad, frosted: bool) -> GpuQuad {
             out.slot = TextureSlot(FROST_SLOT + 1);
             out.kind = QuadKind::Frost;
         } else {
-            out.color = frost_fallback(quad.color);
+            out.color = frost_fallback_at(quad.color, quad.opacity());
+            out.uv = [0.0; 4];
         }
     }
     if quad.is_picture() && held.get(quad.picture.index() as usize) != Some(&quad.picture) {
@@ -966,11 +1023,13 @@ fn checked_quad(held: &[ImageId], quad: &Quad, frosted: bool) -> GpuQuad {
     out
 }
 
-/// Where a frame with glass splits: the first quad on the lowest layer
-/// holding a frost quad. None without one. The list is in layer order.
-pub fn frost_split(quads: &[Quad]) -> Option<usize> {
-    let layer = quads.iter().filter(|quad| quad.frost).map(|quad| quad.layer).min()?;
-    quads.iter().position(|quad| quad.layer >= layer)
+/// The base blurred down and back up to the level frost quads sample.
+fn record_blur(cmds: &mut Commands, blur: &BlurPass, frost: &Frost) {
+    for (from, to, step) in frost_steps() {
+        cmds.barrier(Stage::COLOR_OUT, Stage::FRAGMENT, Hazard::NONE);
+        let to = frost.levels[to];
+        blur.record(cmds, TextureSlot(FROST_SLOT + from as u32), to.texture, to.size, step, FROST_SPREAD);
+    }
 }
 
 /// `damage`, and every frost quad of `over` within [`FROST_REACH`] of a

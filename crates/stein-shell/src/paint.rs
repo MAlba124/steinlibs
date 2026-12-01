@@ -313,7 +313,7 @@ fn paint_lifted(p: &Painter<'_>, pixels: &mut [u32], region: [u32; 4], lift: f32
         let mut q = *q;
         // No blur here, glass is a nearly opaque tint
         if q.frost {
-            q.color = stein_ui::draw::frost_fallback(q.color);
+            q.color = stein_ui::draw::frost_fallback_at(q.color, q.opacity());
         }
         if lift != 0.0 {
             q.rect.min[1] -= lift;
