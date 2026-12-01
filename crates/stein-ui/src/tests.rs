@@ -1511,6 +1511,39 @@ fn an_overlay_on_a_higher_layer_takes_the_wheel_from_what_it_covers() {
     assert_eq!((outer, inner), ([0.0; 2], [0.0; 2]));
 }
 
+/// A box raised onto a higher layer paints above its neighbours but still
+/// gives the wheel to the area it sits in, where an overlay on that layer
+/// would take it.
+#[test]
+fn a_raised_box_still_scrolls_the_area_under_it() {
+    ui!(u);
+    let frame = |u: &mut Ui<'_>, input: Input| {
+        u.begin_frame(input, [400.0, 300.0]);
+        let wheel = u.peek_wheel(10);
+        u.offer_wheel(10, ALL_ROOM).expect("room");
+        u.open(10, panel(), 0).expect("fits");
+        u.leaf(11, button(), RED).expect("fits");
+        let base = u.raise(1).expect("room");
+        assert_eq!(u.layer(), 1);
+        u.leaf(12, button(), BLUE).expect("fits");
+        u.set_layer(base).expect("room");
+        u.leaf(13, button(), RED).expect("fits");
+        u.close().expect("balanced");
+        u.end_frame().expect("closed");
+        u.finish();
+        wheel
+    };
+    // The raised button is the second, 40 to 80 down
+    let over = wheel_at(50.0, 60.0, [0.0, -1.0]);
+    frame(&mut u, over);
+    let wheel = frame(&mut u, over);
+    assert!(u.peek_hovered_within(12), "over the raised box, so the test is not vacuous");
+    assert_eq!(wheel, [0.0, -WHEEL_NOTCH], "it still scrolls");
+    let raised = u.quads().iter().find(|quad| quad.color == BLUE).expect("drawn");
+    assert_eq!(raised.layer, 1, "painted above");
+    assert_eq!(u.quads().last().map(|quad| quad.color), Some(BLUE), "after the box below it");
+}
+
 #[test]
 fn an_offer_is_for_the_next_frame_only() {
     ui!(u);

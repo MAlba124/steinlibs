@@ -534,6 +534,8 @@ pub struct Ui<'a> {
     wheel_to: [Option<u64>; 2],
     /// Layer new boxes go on.
     layer: u8,
+    /// The layer new boxes take the wheel as, see [`Ui::raise`].
+    input_layer: u8,
     /// Where the layer changed, by box index, ascending. The first always
     /// starts at box 0. Kept until the next frame's hit test has read it.
     spans: [LayerSpan; MAX_LAYER_SPANS],
@@ -613,11 +615,13 @@ impl WheelRoom {
     }
 }
 
-/// Boxes from `first` on, up to the next span, sit on `layer`.
+/// Boxes from `first` on, up to the next span, paint on `layer` and take the
+/// wheel as boxes of `input` do, the same layer unless raised.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct LayerSpan {
     first: u32,
     layer: u8,
+    input: u8,
 }
 
 impl<'a> Ui<'a> {
@@ -670,6 +674,7 @@ impl<'a> Ui<'a> {
             offer_len: 0,
             wheel_to: [None; 2],
             layer: 0,
+            input_layer: 0,
             spans: [LayerSpan::default(); MAX_LAYER_SPANS],
             span_len: 1,
             focused: None,
@@ -687,7 +692,7 @@ impl<'a> Ui<'a> {
         let hot = self.hit(input.pointer);
         self.hot = hot.and_then(|i| self.boxes.key(i));
         self.record_chain(hot);
-        self.route_wheel(input.wheel, hot.map(|i| self.layer_of(i)));
+        self.route_wheel(input.wheel, hot.map(|i| self.input_layer_of(i)));
 
         let down = input.pointer_down;
         self.pressed = None;
@@ -749,6 +754,7 @@ impl<'a> Ui<'a> {
         self.focusable_count = 0;
         self.focus_moved = false;
         self.layer = 0;
+        self.input_layer = 0;
         self.spans[0] = LayerSpan::default();
         self.span_len = 1;
     }
@@ -827,25 +833,42 @@ impl<'a> Ui<'a> {
     /// frame starts on 0.
     pub fn set_layer(&mut self, layer: u8) -> Result<u8, UiError> {
         let layer = layer.min(MAX_LAYER);
+        self.place(layer, layer)
+    }
+
+    /// Paint every box emitted from here on `layer` while they keep taking
+    /// the wheel as the boxes around them, and return the layer it replaces.
+    /// For a box lifted above its neighbours, a hovered row whose shadow
+    /// falls over the rows below, that still scrolls with its list. Put the
+    /// layer back with [`Ui::set_layer`].
+    pub fn raise(&mut self, layer: u8) -> Result<u8, UiError> {
+        let layer = layer.min(MAX_LAYER);
+        self.place(layer, self.input_layer)
+    }
+
+    fn place(&mut self, layer: u8, input: u8) -> Result<u8, UiError> {
         let was = self.layer;
-        if layer == was {
+        if layer == was && input == self.input_layer {
             return Ok(was);
         }
         let first = self.boxes.len() as u32;
         let n = self.span_len as usize;
+        let span = LayerSpan { first, layer, input };
+        let same = |other: LayerSpan| other.layer == layer && other.input == input;
         if self.spans[n - 1].first == first {
             // Nothing was emitted on the replaced layer, so its span goes.
-            self.spans[n - 1].layer = layer;
-            if n > 1 && self.spans[n - 2].layer == layer {
+            self.spans[n - 1] = span;
+            if n > 1 && same(self.spans[n - 2]) {
                 self.span_len -= 1;
             }
         } else if n >= MAX_LAYER_SPANS {
             return Err(UiError::TooManyLayerChanges);
         } else {
-            self.spans[n] = LayerSpan { first, layer };
+            self.spans[n] = span;
             self.span_len += 1;
         }
         self.layer = layer;
+        self.input_layer = input;
         Ok(was)
     }
 
@@ -867,6 +890,13 @@ impl<'a> Ui<'a> {
         let spans = &self.spans[..self.span_len as usize];
         let at = spans.partition_point(|s| s.first <= i);
         spans[at.saturating_sub(1)].layer
+    }
+
+    /// The layer box `i` takes the wheel as, see [`Ui::raise`].
+    fn input_layer_of(&self, i: u32) -> u8 {
+        let spans = &self.spans[..self.span_len as usize];
+        let at = spans.partition_point(|s| s.first <= i);
+        spans[at.saturating_sub(1)].input
     }
 
     /// Register a widget as able to take keyboard focus, and report whether it
@@ -1167,7 +1197,7 @@ impl<'a> Ui<'a> {
             return Err(UiError::TooManyWheelOffers);
         }
         self.offer_key[at] = key;
-        self.offer_layer[at] = self.layer;
+        self.offer_layer[at] = self.input_layer;
         self.offer_room[at] = room.bits();
         self.offer_len += 1;
         Ok(())
