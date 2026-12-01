@@ -121,6 +121,9 @@ pub struct Input {
     pub wheel: [f32; 2],
     /// Seconds since the previous frame, measured. Drives animation.
     pub dt: f32,
+    /// Milliseconds on a monotonic clock, what [`Ui::wake_at`] counts in.
+    /// 0 where the host keeps none.
+    pub time_ms: u64,
     /// Key events since the last frame.
     ///
     /// A fixed array rather than a slice, so `Input` stays `Copy` and carries
@@ -491,6 +494,8 @@ pub struct Ui<'a> {
     /// This frame's frosted boxes, see [`Ui::frost`].
     frosted: [u32; MAX_FROST],
     frosted_len: u8,
+    /// The earliest [`Input::time_ms`] a widget asked to be built again at.
+    wake: Option<u64>,
     /// This frame's shadows and the boxes casting them, see [`Ui::shadow`].
     shadows: [(u32, Shadow); MAX_SHADOWS],
     shadows_len: u8,
@@ -637,6 +642,7 @@ impl<'a> Ui<'a> {
             last_box: u32::MAX,
             frosted: [0; MAX_FROST],
             frosted_len: 0,
+            wake: None,
             shadows: [(0, Shadow::default()); MAX_SHADOWS],
             shadows_len: 0,
             depth: 0,
@@ -737,6 +743,7 @@ impl<'a> Ui<'a> {
         self.custom_len = 0;
         self.frosted_len = 0;
         self.shadows_len = 0;
+        self.wake = None;
         self.depth = 0;
         self.last_box = u32::MAX;
         self.focusable_count = 0;
@@ -1079,6 +1086,18 @@ impl<'a> Ui<'a> {
 
     fn is_frosted(&self, i: u32) -> bool {
         self.frosted[..self.frosted_len as usize].contains(&i)
+    }
+
+    /// Ask for a frame at `time_ms` on the [`Input::time_ms`] clock, for a
+    /// change due later with nothing to draw until then. The earliest asked
+    /// this frame wins. The host reads it with [`Ui::wake`].
+    pub fn wake_at(&mut self, time_ms: u64) {
+        self.wake = Some(self.wake.map_or(time_ms, |held| held.min(time_ms)));
+    }
+
+    /// When this frame asked to be built again, see [`Ui::wake_at`].
+    pub fn wake(&self) -> Option<u64> {
+        self.wake
     }
 
     /// Ask for another frame even if this one changed nothing.

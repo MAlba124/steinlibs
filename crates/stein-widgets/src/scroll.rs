@@ -18,6 +18,12 @@
 //! thumb moves both at once, so the content stays under the pointer. An
 //! offset written into the state from outside is seen and jumped to.
 //!
+//! With an [`ScrollStyle::idle_size`] the thumb slims to it once nothing
+//! has touched or moved the bar for [`ScrollStyle::idle_ms`], and widens
+//! again on a wheel, a drag or the pointer over the bar. The bar's lane
+//! keeps the full width throughout, so the content never reflows, and the
+//! slimming waits on [`Ui::wake_at`] rather than on frames.
+//!
 //! The wheel is routed by stein-ui from the hit test, see
 //! [`Ui::offer_wheel`]. The outer box and the viewport are hit targets, so
 //! the pointer over padding, passive labels or the bar still lands inside
@@ -37,6 +43,13 @@ use crate::util::{axis_index, axis_of, clampf, cross_of, fabs, fmax, fmin, load,
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ScrollStyle {
     pub bar_size: f32,
+    /// Thumb width while the bar is idle, 0 keeps `bar_size`.
+    pub idle_size: f32,
+    /// How long after the last touch or move the bar is idle.
+    pub idle_ms: u32,
+    /// Room on both sides of the bar across it, between the thumb and the
+    /// area's edge.
+    pub inset: f32,
     /// Floor on the thumb in pixels, so a huge document keeps a grabbable thumb.
     pub min_thumb: f32,
     /// Pixels per wheel notch. Positive wheel moves content toward the start.
@@ -63,6 +76,9 @@ impl From<&Theme> for ScrollStyle {
     fn from(t: &Theme) -> Self {
         ScrollStyle {
             bar_size: t.size.scrollbar,
+            idle_size: 0.0,
+            idle_ms: 1200,
+            inset: 0.0,
             min_thumb: t.size.min_thumb,
             wheel_step: 60.0,
             smooth: 22.0,
@@ -86,6 +102,8 @@ pub struct ScrollArea {
     viewport_index: u32,
     track_index: u32,
     thumb_index: u32,
+    /// Touched, hovered or moving this frame, what keeps the bar wide.
+    active: bool,
 }
 
 /// Flag bits in `user[0]` of the main key's state. `user[1]` holds the
@@ -145,6 +163,7 @@ impl ScrollArea {
             viewport_index: 0,
             track_index: 0,
             thumb_index: 0,
+            active: false,
         };
         sa.read_geometry(ui)?;
         sa.interact(ui)?;
@@ -218,6 +237,8 @@ impl ScrollArea {
         }
         let target = clampf(target, 0.0, max_scroll);
         self.offset = clampf(self.ease(ui, shown, target, held, input.dt), 0.0, max_scroll);
+        let over = [k_track(self.key), k_space(self.key), k_thumb(self.key)].map(|part| ui.peek_hovered(part));
+        self.active = wheel != 0.0 || held || track_held || self.offset != shown || over.contains(&true);
         st.user[0] = u64::from(held) * HELD_THUMB + u64::from(track_held) * HELD_TRACK;
         st.user[2] = u64::from(target.to_bits());
         st.user[3] = u64::from(self.offset.to_bits());
@@ -308,11 +329,12 @@ impl ScrollArea {
             0.0
         };
         let shown = self.bar_shown();
-        let thickness = if shown { self.style.bar_size } else { 0.0 };
-        let ts = sized(self.a, SizeSpec::grow(), SizeSpec::px(thickness));
+        let lane = if shown { self.style.bar_size + 2.0 * self.style.inset } else { 0.0 };
+        let thickness = if shown { self.thumb_width(ui)? } else { 0.0 };
+        let ts = sized(self.a, SizeSpec::grow(), SizeSpec::px(lane));
         ui.open(
             k_track(self.key),
-            BoxSpec::container(axis_of(self.a)).w(ts[0]).h(ts[1]),
+            BoxSpec::container(axis_of(self.a)).w(ts[0]).h(ts[1]).align(stein_layout::Align::Center),
             if shown { self.style.track_fill } else { 0 },
         )?;
         ui.shape(self.style.shape);
@@ -325,12 +347,48 @@ impl ScrollArea {
             (true, true) => self.style.thumb_hot_fill,
             (true, false) => self.style.thumb_fill,
         };
-        let th = sized(self.a, SizeSpec::fraction(frac), SizeSpec::grow());
+        let th = sized(self.a, SizeSpec::fraction(frac), SizeSpec::px(thickness));
         ui.leaf(k_thumb(self.key), BoxSpec::leaf().w(th[0]).h(th[1]), fill)?;
         ui.shape(self.style.shape);
         self.thumb_index = ui.last_index();
         ui.close()?;
         Ok(())
+    }
+
+    /// The thumb's width this frame, easing between `bar_size` and
+    /// `idle_size`. The track's state keeps when the bar goes idle in
+    /// `user[0]` and the width drawn in `user[1]`.
+    fn thumb_width(&self, ui: &mut Ui) -> Result<f32, WidgetError> {
+        let full = self.style.bar_size;
+        let idle = self.style.idle_size;
+        if idle <= 0.0 || idle >= full {
+            return Ok(full);
+        }
+        let mut st = load(ui, k_track(self.key))?;
+        let input = ui.input();
+        let mut until = st.user[0];
+        if self.active {
+            until = input.time_ms + u64::from(self.style.idle_ms);
+        }
+        let awake = input.time_ms < until;
+        let want = if awake { full } else { idle };
+        let drawn = match st.user[1] {
+            0 => want,
+            bits => f32::from_bits(bits as u32),
+        };
+        let mut next = drawn + (want - drawn) * stein_ui::ease_step(18.0, input.dt);
+        if fabs(want - next) <= 0.25 {
+            next = want;
+        } else {
+            ui.request_repaint();
+        }
+        if awake {
+            ui.wake_at(until);
+        }
+        st.user[0] = until;
+        st.user[1] = u64::from(next.to_bits());
+        store(ui, k_track(self.key), st)?;
+        Ok(next)
     }
 
     /// Clamped offset applied to this frame's viewport.

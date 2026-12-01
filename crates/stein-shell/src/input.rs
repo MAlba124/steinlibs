@@ -97,11 +97,20 @@ pub(crate) fn frame_dt(last: &mut Option<std::time::Instant>, now: std::time::In
 
 /// One surface's input for its build: what arrived for it, the pointer if
 /// it is over this one, and the shared modifier state.
+/// Milliseconds since the first frame of the process, for [`Input::time_ms`].
+pub(crate) fn time_ms(now: Instant) -> u64 {
+    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let epoch = *EPOCH.get_or_init(|| now);
+    now.saturating_duration_since(epoch).as_millis() as u64
+}
+
 pub(crate) fn take_input(shell: &mut Shell, i: usize) -> Input {
     let key = shell.surfs[i].key;
     let mut input = core::mem::take(&mut shell.surfs[i].input);
     input.mods = shell.mods;
-    input.dt = frame_dt(&mut shell.surfs[i].built_at, std::time::Instant::now());
+    let now = Instant::now();
+    input.dt = frame_dt(&mut shell.surfs[i].built_at, now);
+    input.time_ms = time_ms(now);
     input.focused = shell.kbd_key == Some(key);
     if shell.ptr_key == Some(key) {
         input.pointer = [shell.pointer_x as f32, shell.pointer_y as f32];

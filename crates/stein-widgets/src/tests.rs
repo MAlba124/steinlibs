@@ -2619,3 +2619,58 @@ fn a_bar_that_may_not_hide_stays_with_nothing_to_scroll() {
     assert_eq!(width(track), style.bar_size);
     assert_eq!(quads, 2);
 }
+
+/// One frame of a 100 row area whose bar slims when idle, at `time_ms`.
+fn slim_frame(u: &mut Ui, mut input: Input, time_ms: u64) -> (Option<Rect>, Option<Rect>, Option<u64>) {
+    input.time_ms = time_ms;
+    u.begin_frame(input, [400.0, 300.0]);
+    let style = ScrollStyle { bar_size: 10.0, idle_size: 4.0, idle_ms: 1000, inset: 3.0, ..instant() };
+    let size = [SizeSpec::px(400.0), SizeSpec::px(300.0)];
+    let sa = ScrollArea::begin(u, SKEY, Axis::Y, size, style).expect("begin");
+    let vl = VirtualList::begin(u, LKEY, sa.offset(), sa.view_len(), 100, 20.0).expect("vlist");
+    let range = vl.range();
+    for i in range.first..range.end {
+        vl.row(u, 1_000 + u64::from(i), 0xff33_3344).expect("row");
+    }
+    vl.end(u).expect("vlist end");
+    let sa = sa.end(u).expect("scroll end");
+    u.end_frame().expect("closed");
+    let thumb = u.geometry_of(sa.thumb_index()).map(|g| g.0);
+    let track = u.geometry_of(sa.track_index()).map(|g| g.0);
+    let wake = u.wake();
+    u.finish();
+    (thumb, track, wake)
+}
+
+#[test]
+fn an_idle_bar_slims_without_moving_the_content_and_widens_on_a_wheel() {
+    ui!(u);
+    let away = at(100.0, 150.0, false);
+    for frame in 0..40 {
+        slim_frame(&mut u, away, frame * 16);
+    }
+    let (thumb, track, wake) = slim_frame(&mut u, away, 700);
+    let (thumb, track) = (thumb.expect("thumb"), track.expect("track"));
+    assert_eq!(track.width(), 16.0, "the lane is the bar and the inset on both sides");
+    assert_eq!(thumb.width(), 4.0, "idle, slim");
+    assert_eq!(thumb.min[0] - track.min[0], 6.0, "centred in its lane");
+    assert_eq!(wake, None, "nothing is due while idle");
+    // A wheel wakes it, and it widens over a few frames
+    slim_frame(&mut u, wheeled(100.0, 150.0, -1.0), 800);
+    let mut widest = 0.0f32;
+    let mut last_wake = None;
+    for frame in 1..30 {
+        let (thumb, track, wake) = slim_frame(&mut u, away, 800 + frame * 16);
+        widest = widest.max(thumb.expect("thumb").width());
+        assert_eq!(track.expect("track").width(), 16.0, "the lane never changes");
+        last_wake = wake;
+    }
+    assert_eq!(widest, 10.0, "awake, full width");
+    assert_eq!(last_wake, Some(1800), "asks to be built when it goes idle");
+    for frame in 0..40 {
+        slim_frame(&mut u, away, 1800 + frame * 16);
+    }
+    let (thumb, _, wake) = slim_frame(&mut u, away, 2500);
+    assert_eq!(thumb.expect("thumb").width(), 4.0, "idle again");
+    assert_eq!(wake, None);
+}
