@@ -129,6 +129,7 @@
 
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used, clippy::panic))]
 
+pub mod blur;
 mod cmd;
 mod device;
 mod error;

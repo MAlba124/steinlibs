@@ -39,6 +39,20 @@
 //! to [`GpuPaint::present`]; [`GpuPaint::forget`] destroys one before its
 //! surface goes.
 //!
+//! Frost quads ([`Quad::frost`]) split the frame at the lowest layer that
+//! holds one:
+//!
+//! ```text
+//! quads below ──► frost base ──down──► 1/2 ─► 1/4 ─► 1/8 ─► 1/16 ──up──► 1/8 ─► 1/4 ─► 1/2
+//! target ◄── base copied, then the quads from the split on, frost quads sampling the 1/2
+//! ```
+//!
+//! A frame without one takes the plain path and costs nothing more. The
+//! blur spreads a change under the glass past its own rect, so the damage
+//! hint grows to cover every frost quad near a damaged rect. A scene that
+//! drew its own passes first gets the fallback tint instead, the base
+//! would not hold what it drew.
+//!
 //! TODO(present): the atlas is copied into its heap every frame. The zero
 //! copy form has stein-text rasterize straight into the mapping, which
 //! needs its atlas storage to be injectable and its dirty rect to reach
@@ -46,13 +60,14 @@
 
 use core::fmt;
 
+use stein_gpu::blur::{BlurPass, Step};
 use stein_gpu::quad::{GpuQuad, QuadAtlas, QuadKind, QuadPass};
 use stein_gpu::{
     Acquired, Adapter, Attachment, Commands, Format, Frame, Gpu, GpuDesc, GpuError, GpuLayout, GpuPtr, GpuRange,
     Hazard, Heap, HeapDesc, Load, MAX_COLOR, MemoryKind, Pass, RING_GRAIN, Region, Ring, Stage,
     Store, Surface, SurfaceDesc, SwapState, Target, Texture, TextureDesc, TextureSlot, Usage,
 };
-use stein_ui::draw::{ImageId, Quad};
+use stein_ui::draw::{ImageId, Quad, frost_fallback};
 use wayland_client::protocol::wl_registry;
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
@@ -157,6 +172,34 @@ struct Upload {
     size: [u32; 2],
 }
 
+/// The first texture slot of the frost chain, after the image table. Slot
+/// `FROST_SLOT + level`, the base at level 0.
+pub const FROST_SLOT: u32 = PICTURE_SLOT + MAX_IMAGES;
+
+/// Levels the blur goes down, each half the one above.
+const FROST_LEVELS: usize = 4;
+
+/// How far the taps reach, 1 is the dual filter paper's.
+const FROST_SPREAD: f32 = 1.5;
+
+/// How far past a frost quad a change still shows through the blur, in
+/// pixels, which damage near a frost quad grows by.
+const FROST_REACH: f32 = 96.0;
+
+/// One texture of the frost chain, in a heap of its own.
+#[derive(Clone, Copy)]
+struct FrostTex {
+    texture: Texture,
+    heap: Heap,
+    size: [u32; 2],
+}
+
+/// The frame below the glass and its blurred levels, for one size.
+struct Frost {
+    size: [u32; 2],
+    levels: [FrostTex; FROST_LEVELS + 1],
+}
+
 /// The render target and the readback it is copied into, for one size.
 struct Canvas {
     size: [u32; 2],
@@ -204,6 +247,16 @@ pub struct GpuCtx<'a> {
 struct Staged {
     list: stein_gpu::Slice<GpuQuad>,
     atlas: QuadAtlas,
+    /// For a frosted frame, `list` is what goes under the glass and this
+    /// the rest.
+    over: Option<Over>,
+}
+
+/// What a frosted frame draws onto its target: the base copied, then the
+/// quads from the split on.
+struct Over {
+    copy: stein_gpu::Slice<GpuQuad>,
+    rest: stein_gpu::Slice<GpuQuad>,
 }
 
 pub struct GpuPaint {
@@ -216,6 +269,11 @@ pub struct GpuPaint {
     cmds: Commands,
     images: Option<ImageTex>,
     pictures: Pictures,
+    frost: Option<Frost>,
+    /// Made with the first frosted frame.
+    blur: Option<BlurPass>,
+    /// The damage hint grown around frost quads, reused.
+    grown: Vec<[u32; 4]>,
 }
 
 impl Drop for GpuPaint {
@@ -233,9 +291,9 @@ impl GpuPaint {
         let desc = GpuDesc {
             adapter,
             frames: FRAMES,
-            texture_slots: PICTURE_SLOT + MAX_IMAGES,
+            texture_slots: FROST_SLOT + FROST_LEVELS as u32 + 1,
             // A heap per image, the rest for the painter's own.
-            max_heaps: 64 + MAX_IMAGES,
+            max_heaps: 64 + MAX_IMAGES + FROST_LEVELS as u32 + 1,
             ..GpuDesc::default()
         };
         let mut gpu = Gpu::open(&desc)?;
@@ -251,6 +309,9 @@ impl GpuPaint {
             cmds: Commands::with_capacity(16, 256, 1),
             images: None,
             pictures: Pictures::default(),
+            frost: None,
+            blur: None,
+            grown: Vec::new(),
         })
     }
 
@@ -368,9 +429,15 @@ impl GpuPaint {
         atlas: &Atlas<'_>,
         damage: &[[u32; 4]],
     ) -> Result<(), PaintError> {
-        let list = self.stage_quads(p.begun.frame, quads, atlas)?;
-        record_quads(&mut self.cmds, &self.pass, &p.begun, list, drew);
+        let split = if drew { None } else { frost_split(quads) };
+        self.fit_frost(split, p.begun.size)?;
+        let list = self.stage_quads(p.begun.frame, quads, atlas, split)?;
+        self.record_frame(&p.begun, list, drew);
         self.gpu.submit(p.begun.frame, &[&self.cmds])?;
+        if let Some(split) = split {
+            grow_damage(damage, quads.get(split..).unwrap_or(&[]), p.begun.size, &mut self.grown);
+        }
+        let damage = if split.is_some() { &self.grown[..] } else { damage };
         // A new swapchain's first frames are whole, so no hint: the
         // compositor then takes the entire surface as damaged.
         let damage = if p.remade { &[][..] } else { damage };
@@ -382,9 +449,17 @@ impl GpuPaint {
     }
 
     /// Grow the atlas heap and ring to fit, copy the atlas, the image
-    /// atlas and `quads` in, and record the image upload.
-    fn stage_quads(&mut self, frame: Frame, quads: &[Quad], atlas: &Atlas<'_>) -> Result<Staged, PaintError> {
-        self.fit_frame(atlas, quads.len())?;
+    /// atlas and `quads` in, and record the image upload. With a `split`
+    /// the quads before it go under the glass, a copy of the base and the
+    /// rest over it.
+    fn stage_quads(
+        &mut self,
+        frame: Frame,
+        quads: &[Quad],
+        atlas: &Atlas<'_>,
+        split: Option<usize>,
+    ) -> Result<Staged, PaintError> {
+        self.fit_frame(atlas, quads.len() + 1)?;
         self.ring.begin_frame(frame.slot)?;
         let upload = self.prepare_images(&atlas.images)?;
         record_upload(&mut self.cmds, upload);
@@ -392,10 +467,86 @@ impl GpuPaint {
         let atlas = self.upload_atlas(atlas)?;
         let mapped = self.gpu.mapped_mut(self.ring_heap)?;
         let ids = &self.pictures.ids;
+        let (under, rest) = quads.split_at(split.unwrap_or(quads.len()).min(quads.len()));
         let list = self
             .ring
-            .push_iter(mapped, quads.iter().map(|quad| checked_quad(ids, quad)))?;
-        Ok(Staged { list, atlas })
+            .push_iter(mapped, under.iter().map(|quad| checked_quad(ids, quad, false)))?;
+        let (Some(_), Some(frost)) = (split, self.frost.as_ref()) else {
+            return Ok(Staged { list, atlas, over: None });
+        };
+        let copy = self.ring.push(mapped, &[base_copy(frost.size)])?;
+        let rest = self
+            .ring
+            .push_iter(mapped, rest.iter().map(|quad| checked_quad(ids, quad, true)))?;
+        Ok(Staged {
+            list,
+            atlas,
+            over: Some(Over { copy, rest }),
+        })
+    }
+
+    /// The frost chain at `size` when this frame has glass, made or remade
+    /// along with the blur pipeline as needed.
+    fn fit_frost(&mut self, split: Option<usize>, size: [u32; 2]) -> Result<(), PaintError> {
+        if split.is_none() {
+            return Ok(());
+        }
+        if self.blur.is_none() {
+            self.blur = Some(BlurPass::new(&mut self.gpu, Format::Bgra8Unorm)?);
+        }
+        if self.frost.as_ref().is_some_and(|frost| frost.size == size) {
+            return Ok(());
+        }
+        self.drop_frost()?;
+        let mut levels = [None; FROST_LEVELS + 1];
+        for (level, slot) in levels.iter_mut().enumerate() {
+            let tex = frost_tex(&mut self.gpu, level_size(size, level))?;
+            self.gpu.set_slot(TextureSlot(FROST_SLOT + level as u32), tex.texture)?;
+            *slot = Some(tex);
+        }
+        let levels = levels.map(|level| level.ok_or(PaintError::ShortBuffer));
+        let [a, b, c, d, e] = levels;
+        self.frost = Some(Frost {
+            size,
+            levels: [a?, b?, c?, d?, e?],
+        });
+        Ok(())
+    }
+
+    fn drop_frost(&mut self) -> Result<(), GpuError> {
+        let Some(old) = self.frost.take() else {
+            return Ok(());
+        };
+        let now = self.gpu.last_point();
+        for level in old.levels {
+            self.gpu.destroy_texture(level.texture, now)?;
+            self.gpu.destroy_heap(level.heap, now)?;
+        }
+        Ok(())
+    }
+
+    /// Record the quads into `b`'s target, through the frost chain when
+    /// the frame has glass.
+    fn record_frame(&mut self, b: &Begun, staged: Staged, drew: bool) {
+        let (Some(over), Some(frost), Some(blur)) = (&staged.over, &self.frost, &self.blur) else {
+            record_quads(&mut self.cmds, &self.pass, b, staged, drew);
+            return;
+        };
+        let cmds = &mut self.cmds;
+        let base = frost.levels[0];
+        cmds.begin_pass(one_target(Target::Texture(base.texture), Load::Clear(b.clear), b.size));
+        self.pass.record(cmds, staged.list, b.size, staged.atlas);
+        cmds.end_pass();
+        for (from, to, step) in frost_steps() {
+            cmds.barrier(Stage::COLOR_OUT, Stage::FRAGMENT, Hazard::NONE);
+            let to = frost.levels[to];
+            blur.record(cmds, TextureSlot(FROST_SLOT + from as u32), to.texture, to.size, step, FROST_SPREAD);
+        }
+        cmds.barrier(Stage::COLOR_OUT, Stage::FRAGMENT, Hazard::NONE);
+        cmds.begin_pass(one_target(b.target, Load::Clear(b.clear), b.size));
+        self.pass.record(cmds, over.copy, b.size, QuadAtlas::NONE);
+        self.pass.record(cmds, over.rest, b.size, staged.atlas);
+        cmds.end_pass();
     }
 
     /// The swapchain for `wl` at `size`, made or remade as needed, and
@@ -514,9 +665,11 @@ impl GpuPaint {
         if stride_px < w as usize || pixels.len() < stride_px * h as usize {
             return Err(PaintError::ShortBuffer);
         }
-        let list = self.stage_quads(b.frame, quads, atlas)?;
+        let split = if drew { None } else { frost_split(quads) };
+        self.fit_frost(split, b.size)?;
+        let list = self.stage_quads(b.frame, quads, atlas, split)?;
+        self.record_frame(&b, list, drew);
         let canvas = self.canvas.as_ref().ok_or(PaintError::ShortBuffer)?;
-        record_quads(&mut self.cmds, &self.pass, &b, list, drew);
         record_download(&mut self.cmds, canvas);
         let point = self.gpu.submit(b.frame, &[&self.cmds])?;
         if !self.gpu.wait(point, FRAME_TIMEOUT_NS)? {
@@ -772,13 +925,113 @@ pub fn gpu_quad(q: &Quad) -> GpuQuad {
 }
 
 /// [`gpu_quad`], with a picture the GPU does not hold under that id
-/// collapsed to nothing, so a stale id never samples another image.
-fn checked_quad(held: &[ImageId], quad: &Quad) -> GpuQuad {
+/// collapsed to nothing, so a stale id never samples another image, and a
+/// frost quad the fallback tint unless `frosted`, when the blur is there.
+fn checked_quad(held: &[ImageId], quad: &Quad, frosted: bool) -> GpuQuad {
     let mut out = gpu_quad(quad);
+    if quad.frost {
+        if frosted {
+            out.slot = TextureSlot(FROST_SLOT + 1);
+            out.kind = QuadKind::Frost;
+        } else {
+            out.color = frost_fallback(quad.color);
+        }
+    }
     if quad.is_picture() && held.get(quad.picture.index() as usize) != Some(&quad.picture) {
         out.rect = [0.0; 4];
     }
     out
+}
+
+/// Where a frame with glass splits: the first quad on the lowest layer
+/// holding a frost quad. None without one. The list is in layer order.
+pub fn frost_split(quads: &[Quad]) -> Option<usize> {
+    let layer = quads.iter().filter(|quad| quad.frost).map(|quad| quad.layer).min()?;
+    quads.iter().position(|quad| quad.layer >= layer)
+}
+
+/// `damage`, and every frost quad of `over` within [`FROST_REACH`] of a
+/// damaged rect, into `out`, all clamped to `size`.
+pub fn grow_damage(damage: &[[u32; 4]], over: &[Quad], size: [u32; 2], out: &mut Vec<[u32; 4]>) {
+    out.clear();
+    out.extend_from_slice(damage);
+    for quad in over.iter().filter(|quad| quad.frost) {
+        let x0 = quad.rect.min[0].max(quad.clip.min[0]).max(0.0);
+        let y0 = quad.rect.min[1].max(quad.clip.min[1]).max(0.0);
+        let x1 = quad.rect.max[0].min(quad.clip.max[0]).min(size[0] as f32);
+        let y1 = quad.rect.max[1].min(quad.clip.max[1]).min(size[1] as f32);
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        let near = damage.iter().any(|&[x, y, w, h]| {
+            let (x, y, w, h) = (x as f32, y as f32, w as f32, h as f32);
+            x < x1 + FROST_REACH && x + w > x0 - FROST_REACH && y < y1 + FROST_REACH && y + h > y0 - FROST_REACH
+        });
+        if near {
+            let (x0, y0) = (x0.floor() as u32, y0.floor() as u32);
+            out.push([x0, y0, x1.ceil() as u32 - x0, y1.ceil() as u32 - y0]);
+        }
+    }
+}
+
+/// The blur's passes, level from, level to, which way. Down to the last
+/// level and back up to the first, which the frost quads sample.
+fn frost_steps() -> impl Iterator<Item = (usize, usize, Step)> {
+    let down = (0..FROST_LEVELS).map(|level| (level, level + 1, Step::Down));
+    let up = (1..FROST_LEVELS).rev().map(|level| (level + 1, level, Step::Up));
+    down.chain(up)
+}
+
+/// The size of frost `level` for a frame of `size`, halved and rounded up.
+fn level_size(size: [u32; 2], level: usize) -> [u32; 2] {
+    size.map(|side| side.div_ceil(1 << level).max(1))
+}
+
+/// The quad that copies the frost base onto the target texel for pixel.
+fn base_copy(size: [u32; 2]) -> GpuQuad {
+    let all = [0.0, 0.0, size[0] as f32, size[1] as f32];
+    GpuQuad {
+        rect: all,
+        clip: all,
+        uv: [0.0, 0.0, 1.0, 1.0],
+        color: 0xffff_ffff,
+        slot: TextureSlot(FROST_SLOT),
+        kind: QuadKind::Image,
+        radius: [0; 4],
+        stroke: 0,
+    }
+}
+
+/// A pass with one colour target.
+fn one_target(target: Target, load: Load, size: [u32; 2]) -> Pass {
+    let mut color = [None; MAX_COLOR];
+    color[0] = Some(Attachment {
+        target,
+        load,
+        store: Store::Store,
+    });
+    Pass {
+        color,
+        depth: None,
+        size,
+    }
+}
+
+/// A frost chain texture, rendered to and then sampled.
+fn frost_tex(gpu: &mut Gpu, size: [u32; 2]) -> Result<FrostTex, GpuError> {
+    let desc = TextureDesc::d2(size, Format::Bgra8Unorm, Usage::COLOR.with(Usage::SAMPLED));
+    let (bytes, _) = gpu.texture_footprint(&desc)?;
+    let heap = gpu.create_heap(&HeapDesc {
+        kind: MemoryKind::Textures,
+        bytes,
+    })?;
+    match gpu.create_texture(&desc, heap, 0) {
+        Ok(texture) => Ok(FrostTex { texture, heap, size }),
+        Err(err) => {
+            let _ = gpu.destroy_heap(heap, gpu.last_point());
+            Err(err)
+        }
+    }
 }
 
 /// Bytes an image takes in the staging heap, rounded so the next starts

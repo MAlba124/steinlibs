@@ -5,6 +5,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use stein_gpu::blur::{BlurPass, Step};
 use stein_gpu::quad::{GpuQuad, QuadAtlas, QuadKind, QuadPass};
 use stein_gpu::{
     Adapter, Attachment, Commands, ComputeDesc, DeviceKind, Format, Frame, Gpu, GpuDesc, GpuError,
@@ -569,6 +570,71 @@ fn a_mipped_texture_drawn_small_is_averaged_not_aliased() {
                 got[..3].iter().all(|channel| channel.abs_diff(128) <= 2),
                 "{x},{y}: {got:?}"
             );
+        }
+    }
+    r.finish();
+}
+
+/// Frosted glass end to end: stripes drawn into a texture, blurred down
+/// three levels and up two, then copied to the target with a frost quad
+/// over the right half. The left keeps its stripes, the right is the
+/// stripes' grey with no stripe left in it.
+#[test]
+fn a_frost_quad_shows_the_blurred_frame_behind() {
+    let Some(mut r) = rig() else { return };
+    let quads = QuadPass::new(&mut r.gpu, Format::Bgra8Unorm).unwrap();
+    let blur = BlurPass::new(&mut r.gpu, Format::Bgra8Unorm).unwrap();
+    let usage = Usage::COLOR.with(Usage::SAMPLED);
+    let sizes = [[64, 64], [32, 32], [16, 16], [8, 8]];
+    let levels: Vec<Texture> = sizes
+        .iter()
+        .map(|size| r.texture(&TextureDesc::d2(*size, Format::Bgra8Unorm, usage)))
+        .collect();
+    for (index, level) in levels.iter().enumerate() {
+        r.gpu.set_slot(TextureSlot(10 + index as u32), *level).unwrap();
+    }
+    let img = render(&mut r, [64, 64], |r, c, t| {
+        let stripes: Vec<GpuQuad> = (0..8)
+            .map(|index| {
+                let x = index as f32 * 8.0;
+                quad([x, 0.0, x + 4.0, 64.0], ALL, 0xFFFF_FFFF)
+            })
+            .collect();
+        let stripes = r.push(&stripes);
+        c.begin_pass(pass(levels[0], [64, 64], Load::Clear([0.0, 0.0, 0.0, 1.0])));
+        quads.record(c, stripes, [64, 64], QuadAtlas::NONE);
+        c.end_pass();
+        let steps = [(0, 1, Step::Down), (1, 2, Step::Down), (2, 3, Step::Down), (3, 2, Step::Up), (2, 1, Step::Up)];
+        for (from, to, step) in steps {
+            c.barrier(Stage::COLOR_OUT, Stage::FRAGMENT, Hazard::NONE);
+            blur.record(c, TextureSlot(10 + from), levels[to as usize], sizes[to as usize], step, 1.0);
+        }
+        c.barrier(Stage::COLOR_OUT, Stage::FRAGMENT, Hazard::NONE);
+        let copy = GpuQuad {
+            uv: [0.0, 0.0, 1.0, 1.0],
+            slot: TextureSlot(10),
+            kind: QuadKind::Image,
+            ..quad(ALL, ALL, 0xFFFF_FFFF)
+        };
+        let frost = GpuQuad {
+            slot: TextureSlot(11),
+            kind: QuadKind::Frost,
+            ..quad([32.0, 0.0, 64.0, 64.0], ALL, 0x0100_0000)
+        };
+        let list = r.push(&[copy, frost]);
+        c.begin_pass(pass(t, [64, 64], Load::Clear([1.0, 0.0, 0.0, 1.0])));
+        quads.record(c, list, [64, 64], QuadAtlas::NONE);
+        c.end_pass();
+    });
+    for x in 0..32 {
+        let want = if x % 8 < 4 { [255, 255, 255, 255] } else { [0, 0, 0, 255] };
+        assert!(near(px(&img, 64, x, 30), want), "copied stripe at {x}: {:?}", px(&img, 64, x, 30));
+    }
+    for y in [8, 30, 56] {
+        // Short of the right edge, where the clamped taps see more of the last black stripe
+        for x in 36..48 {
+            let got = px(&img, 64, x, y);
+            assert!(got[..3].iter().all(|channel| channel.abs_diff(128) <= 3), "frosted at {x},{y}: {got:?}");
         }
     }
     r.finish();

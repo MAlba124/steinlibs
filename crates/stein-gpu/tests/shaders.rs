@@ -6,7 +6,7 @@
 use std::path::Path;
 use std::process::Command;
 
-const SHADERS: [&str; 4] = ["quad.vert", "quad.frag", "fill.comp", "volume.comp"];
+const SHADERS: [&str; 6] = ["quad.vert", "quad.frag", "blur.vert", "blur.frag", "fill.comp", "volume.comp"];
 
 #[test]
 fn checked_in_spirv_is_current() {

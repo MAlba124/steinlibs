@@ -40,6 +40,9 @@ const uint LINEAR_CLAMP = 1u; // stein_gpu::Sampler::LinearClamp
 const uint SOLID = 0u;
 const uint COVERAGE = 1u;
 const uint IMAGE_LINEAR = 3u;
+const uint FROST = 4u;
+// How much a frosted quad lifts the colours behind it, 1 leaves them.
+const float SATURATE = 1.5;
 
 layout(location = 0) in vec2 v_uv;
 layout(location = 1) in vec4 v_color;
@@ -96,6 +99,19 @@ void main() {
         float cov = float((word >> ((i & 3u) * 8u)) & 0xffu) / 255.0;
         // The colour's own alpha is ignored for glyphs, as in paint.rs.
         o_color = vec4(v_color.rgb, cov);
+        return;
+    }
+    if (v_kind == FROST) {
+        // The blurred frame behind, at this pixel, saturated and tinted by
+        // the colour as far as its alpha says.
+        vec2 at = gl_FragCoord.xy / root.size;
+        vec3 seen = textureLod(sampler2D(textures[nonuniformEXT(v_slot)], samplers[LINEAR_CLAMP]), at, 0.0).rgb;
+        float grey = dot(seen, vec3(0.2126, 0.7152, 0.0722));
+        seen = clamp(mix(vec3(grey), seen, SATURATE), 0.0, 1.0);
+        o_color = vec4(mix(seen, v_color.rgb, v_color.a), 1.0);
+        if (shaped) {
+            o_color.a = alpha_byte(shape_coverage(), 255.0);
+        }
         return;
     }
     // Slots differ per quad, so the index is not uniform across a wave.

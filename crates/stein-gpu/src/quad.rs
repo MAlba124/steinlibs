@@ -56,6 +56,10 @@ pub enum QuadKind {
     /// RGBA texture times colour, linear sampled, for images drawn at any
     /// scale.
     ImageLinear = 3,
+    /// The blurred frame behind at each pixel, from the texture in `slot`
+    /// sampled at the pixel's place on the target, saturated and then
+    /// tinted by `color` as far as its alpha goes. See [`crate::blur`].
+    Frost = 4,
 }
 
 /// One quad as the shader reads it. 64 bytes, 16 aligned.

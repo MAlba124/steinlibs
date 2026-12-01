@@ -143,6 +143,40 @@ fn a_shape_applies_to_the_box_emitted_last_and_only_this_frame() {
 }
 
 #[test]
+fn frost_applies_to_the_box_emitted_last_and_only_this_frame() {
+    ui!(u);
+    let frosted = |u: &mut Ui<'_>, frost: bool| {
+        u.begin_frame(at(-1.0, -1.0, false), [400.0, 300.0]);
+        // Before any box there is nothing to frost.
+        u.frost();
+        u.open(1, panel(), BLUE).expect("fits");
+        u.leaf(2, button(), 0x99ff_ffff).expect("fits");
+        if frost {
+            u.frost();
+            u.frost();
+        }
+        u.leaf(3, button(), RED).expect("fits");
+        u.close().expect("balanced");
+        u.end_frame().expect("closed");
+        u.finish();
+        let mut out = [true; 3];
+        for (slot, quad) in out.iter_mut().zip(u.quads()) {
+            *slot = quad.frost;
+        }
+        out
+    };
+    assert_eq!(frosted(&mut u, true), [false, true, false]);
+    assert_eq!(frosted(&mut u, false), [false; 3], "nothing carries over");
+}
+
+#[test]
+fn frost_fallback_keeps_the_tint_and_nearly_hides_what_is_behind() {
+    assert_eq!(crate::draw::frost_fallback(0x0012_3456), 0xff12_3456, "alpha 0 is opaque");
+    assert_eq!(crate::draw::frost_fallback(0xff12_3456), 0xff12_3456);
+    assert_eq!(crate::draw::frost_fallback(0x4012_3456) >> 24, 255 - (255 - 0x40) / 6);
+}
+
+#[test]
 fn a_changed_shape_is_damage() {
     ui!(u);
     let draw = |u: &mut Ui<'_>, shape: Shape| {

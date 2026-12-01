@@ -823,3 +823,67 @@ fn a_dialog_covers_the_text_under_it_in_both_painters() {
     );
     assert_eq!(g.gpu().validation_errors(), 0);
 }
+
+/// Stripes on layer 0 and a frost quad over the right half on layer 1. The
+/// left half matches the software painter, the right is the stripes'
+/// grey under a light tint with no stripe left, and in software it is the
+/// fallback tint. A frame after it without glass is plain again.
+#[test]
+fn a_frost_quad_blurs_the_layers_below_it() {
+    let (w, h) = (128u32, 64u32);
+    let mut quads: Vec<Quad> = (0..16)
+        .map(|index| Quad::solid(rect(index as f32 * 8.0, 0.0, 4.0, h as f32), NO_CLIP, 0xffff_ffff))
+        .collect();
+    quads.insert(0, Quad::solid(rect(0.0, 0.0, w as f32, h as f32), NO_CLIP, 0xff00_0000));
+    let tint = 0x20ff_0000;
+    quads.push(Quad::frost(rect(64.0, 0.0, 64.0, h as f32), NO_CLIP, tint).on(1));
+    let atlas = Atlas {
+        pixels: &[],
+        size: [0, 0],
+        images: Images::NONE,
+    };
+    let all = [[0, 0, w, h]];
+    let mut soft = vec![0u32; (w * h) as usize];
+    paint_regions(Blend::Scalar, &mut soft, w as usize, &quads, &atlas, &all);
+    let fallback = stein_ui::draw::frost_fallback(tint) >> 24;
+    assert_eq!((soft[(30 * w + 100) as usize] >> 16) & 0xff, fallback, "software: the fallback tint over black");
+    let Some(mut g) = open() else { return };
+    let mut hard = vec![0u32; (w * h) as usize];
+    g.paint(&mut hard, w as usize, [w, h], &quads, &atlas, &all).unwrap();
+    for y in [5, 30, 60] {
+        for x in 0..64 {
+            let at = (y * w + x) as usize;
+            assert_eq!(hard[at] & 0xff_ffff, soft[at] & 0xff_ffff, "under nothing at {x},{y}");
+        }
+        // Grey 128 tinted an eighth of the way to red, the blur's edge left out
+        for x in 72..112 {
+            let px = hard[(y * w + x) as usize];
+            let (red, green, blue) = ((px >> 16) & 0xff, (px >> 8) & 0xff, px & 0xff);
+            assert!(green.abs_diff(blue) <= 1 && green.abs_diff(112) <= 6, "frosted at {x},{y}: {px:#08x}");
+            assert!(red.abs_diff(144) <= 6, "tinted at {x},{y}: {px:#08x}");
+        }
+    }
+    quads.pop();
+    g.paint(&mut hard, w as usize, [w, h], &quads, &atlas, &all).unwrap();
+    paint_regions(Blend::Scalar, &mut soft, w as usize, &quads, &atlas, &all);
+    assert_eq!(hard.iter().map(|px| px & 0xff_ffff).collect::<Vec<_>>(), soft.iter().map(|px| px & 0xff_ffff).collect::<Vec<_>>(), "no glass, plain frame");
+    assert_eq!(g.gpu().validation_errors(), 0);
+}
+
+#[test]
+fn frost_splits_at_its_layer_and_grows_damage_near_it() {
+    use stein_shell::gpu::{frost_split, grow_damage};
+    let quads = [
+        Quad::solid(rect(0.0, 0.0, 10.0, 10.0), NO_CLIP, 1),
+        Quad::solid(rect(0.0, 0.0, 10.0, 10.0), NO_CLIP, 2).on(1),
+        Quad::frost(rect(500.0, 0.0, 100.0, 50.0), NO_CLIP, 3).on(2),
+        Quad::solid(rect(0.0, 0.0, 10.0, 10.0), NO_CLIP, 4).on(2),
+    ];
+    assert_eq!(frost_split(&quads), Some(2));
+    assert_eq!(frost_split(&quads[..2]), None);
+    let mut out = Vec::new();
+    grow_damage(&[[0, 0, 10, 10]], &quads[2..], [800, 600], &mut out);
+    assert_eq!(out, [[0, 0, 10, 10]], "far from the glass");
+    grow_damage(&[[450, 60, 10, 10]], &quads[2..], [800, 600], &mut out);
+    assert_eq!(out, [[450, 60, 10, 10], [500, 0, 100, 50]], "near it, the glass repaints");
+}

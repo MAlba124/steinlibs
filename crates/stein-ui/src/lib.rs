@@ -488,6 +488,9 @@ pub struct Ui<'a> {
     shape: &'a mut [Shape],
     /// The box emitted last, which [`Ui::shape`] applies to.
     last_box: u32,
+    /// This frame's frosted boxes, see [`Ui::frost`].
+    frosted: [u32; MAX_FROST],
+    frosted_len: u8,
     depth: u32,
     frame: u32,
     input: Input,
@@ -540,6 +543,10 @@ pub struct Ui<'a> {
 /// Custom regions per frame are a handful, not thousands: one per flame graph, one
 /// per timeline. A fixed side array avoids another caller-supplied slice.
 const MAX_CUSTOM_TRACKED: usize = 64;
+
+/// Most frosted boxes a frame can hold, see [`Ui::frost`]. Glass is for a few
+/// panels and popups, not for every row.
+pub const MAX_FROST: usize = 16;
 
 /// Focusable widgets per frame. A form with more than this many fields is a
 /// design problem before it is a capacity one.
@@ -610,6 +617,8 @@ impl<'a> Ui<'a> {
             fill: s.fill,
             shape: s.shape,
             last_box: u32::MAX,
+            frosted: [0; MAX_FROST],
+            frosted_len: 0,
             depth: 0,
             frame: 0,
             input: Input::default(),
@@ -706,6 +715,7 @@ impl<'a> Ui<'a> {
         self.boxes.reset();
         self.draw.clear();
         self.custom_len = 0;
+        self.frosted_len = 0;
         self.depth = 0;
         self.last_box = u32::MAX;
         self.focusable_count = 0;
@@ -995,6 +1005,23 @@ impl<'a> Ui<'a> {
         }
     }
 
+    /// Make the box emitted last frosted glass, its fill the tint, see
+    /// [`Quad::frost`]. Put it on a layer above what it should frost. Past
+    /// [`MAX_FROST`] boxes a frame the rest paint as plain fills.
+    pub fn frost(&mut self) {
+        if self.last_box == u32::MAX || self.is_frosted(self.last_box) {
+            return;
+        }
+        if let Some(slot) = self.frosted.get_mut(self.frosted_len as usize) {
+            *slot = self.last_box;
+            self.frosted_len += 1;
+        }
+    }
+
+    fn is_frosted(&self, i: u32) -> bool {
+        self.frosted[..self.frosted_len as usize].contains(&i)
+    }
+
     /// Ask for another frame even if this one changed nothing.
     ///
     /// Damage can only see what changed *this* frame. When application state
@@ -1260,8 +1287,11 @@ impl<'a> Ui<'a> {
                 continue;
             };
             let shape = self.shape.get(i as usize).copied().unwrap_or(Shape::NONE);
-            self.draw
-                .push(Quad::solid(rect, clip, fill).shaped(shape).on(layer));
+            let quad = match self.is_frosted(i) {
+                true => Quad::frost(rect, clip, fill),
+                false => Quad::solid(rect, clip, fill),
+            };
+            self.draw.push(quad.shaped(shape).on(layer));
         }
     }
 

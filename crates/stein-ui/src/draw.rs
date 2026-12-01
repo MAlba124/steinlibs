@@ -54,6 +54,8 @@ pub struct Quad {
     /// Paints above every lower layer, whatever the push order. Clamped to
     /// [`MAX_LAYER`] when pushed.
     pub layer: u8,
+    /// Frosted glass, see [`Quad::frost`].
+    pub frost: bool,
 }
 
 /// An image of its own, an entry of the shell's image table. Index in the
@@ -145,6 +147,7 @@ impl Quad {
             picture: ImageId::NONE,
             shape: Shape::NONE,
             layer: 0,
+            frost: false,
         }
     }
 
@@ -160,6 +163,7 @@ impl Quad {
             picture: ImageId::NONE,
             shape: Shape::NONE,
             layer: 0,
+            frost: false,
         }
     }
 
@@ -175,6 +179,7 @@ impl Quad {
             picture: ImageId::NONE,
             shape: Shape::NONE,
             layer: 0,
+            frost: false,
         }
     }
 
@@ -197,7 +202,21 @@ impl Quad {
             picture,
             shape: Shape::NONE,
             layer: 0,
+            frost: false,
         }
+    }
+
+    /// Frosted glass over `rect`: what the layers below drew, blurred,
+    /// saturated and tinted by `color` as far as its alpha goes, so
+    /// `0x99ffffff` is a light glass and an alpha of 0 or 255 a solid tint.
+    /// Put it on a layer above what it frosts. Every frost quad of a frame
+    /// sees the layers below the lowest one holding any, so a frost quad
+    /// does not frost another. A painter without blur fills it with
+    /// [`frost_fallback`] instead.
+    pub const fn frost(rect: Rect, clip: Rect, color: u32) -> Self {
+        let mut quad = Quad::solid(rect, clip, color);
+        quad.frost = true;
+        quad
     }
 
     /// The uv of a whole image.
@@ -234,6 +253,18 @@ impl Quad {
     pub fn is_picture(&self) -> bool {
         self.is_image() && !self.picture.is_none()
     }
+}
+
+/// What a frost quad of tint `color` is filled with where nothing blurs,
+/// the tint made nearly opaque so what is behind does not show through
+/// sharp.
+pub const fn frost_fallback(color: u32) -> u32 {
+    let alpha = match color >> 24 {
+        0 => 255,
+        alpha => alpha,
+    };
+    let alpha = 255 - (255 - alpha) / 6;
+    (alpha << 24) | (color & 0x00ff_ffff)
 }
 
 impl Quad {

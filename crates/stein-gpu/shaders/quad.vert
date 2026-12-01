@@ -12,7 +12,7 @@ struct Quad {
     vec4 uv;    // u v w h, normalised
     uint color; // ARGB, top byte alpha
     uint slot;  // texture table index, image quads
-    uint kind;  // 0 solid, 1 coverage, 2 image, 3 linear image, stroke in bits 8..16
+    uint kind;  // 0 solid, 1 coverage, 2 image, 3 linear image, 4 frost, stroke in bits 8..16
     uint radius; // corner radii as bytes, top left lowest
 };
 
@@ -34,6 +34,7 @@ layout(push_constant, std430) uniform Root {
 
 const uint SOLID = 0u;
 const uint COVERAGE = 1u;
+const uint FROST = 4u;
 
 layout(location = 0) out vec2 v_uv;
 layout(location = 1) out vec4 v_color;
@@ -98,7 +99,7 @@ void main() {
         ivec2 hi = min(min(d + g, ifloor(q.clip.zw)), min(screen, d - s + asz));
         p = mix(vec2(lo), vec2(max(hi, lo)), corner);
         v_origin = d - s;
-    } else if (kind == SOLID) {
+    } else if (kind == SOLID || kind == FROST) {
         // paint.rs fill_quad. The clipped rect truncated to whole pixels.
         ivec2 lo = ifloor(max(max(q.rect.xy, q.clip.xy), vec2(0.0)));
         ivec2 hi = min(ifloor(max(min(q.rect.zw, q.clip.zw), vec2(0.0))), screen);
