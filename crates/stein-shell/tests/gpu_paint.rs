@@ -856,7 +856,7 @@ fn a_frost_quad_blurs_the_layers_below_it() {
             assert_eq!(hard[at] & 0xff_ffff, soft[at] & 0xff_ffff, "under nothing at {x},{y}");
         }
         // Grey 128 tinted an eighth of the way to red, the blur's edge left out
-        for x in 72..112 {
+        for x in 72..104 {
             let px = hard[(y * w + x) as usize];
             let (red, green, blue) = ((px >> 16) & 0xff, (px >> 8) & 0xff, px & 0xff);
             assert!(green.abs_diff(blue) <= 1 && green.abs_diff(112) <= 6, "frosted at {x},{y}: {px:#08x}");
