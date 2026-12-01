@@ -47,8 +47,12 @@
 //! target ◄── base copied, then the quads from the split on, frost quads sampling the 1/2
 //! ```
 //!
-//! A frame without one takes the plain path and costs nothing more. The
-//! blur spreads a change under the glass past its own rect, so the damage
+//! A frame without one takes the plain path and costs nothing more. When
+//! the quads under the glass are the same as last frame's, a clock ticking
+//! in a frosted bar say, the base and its blur are kept and only the copy
+//! and the quads over it are drawn. Glyph atlas bytes are not part of that
+//! sameness, so a repacked atlas shows under the glass from the next change
+//! below it. The blur spreads a change under the glass past its own rect, so the damage
 //! hint grows to cover every frost quad near a damaged rect. A scene that
 //! drew its own passes first gets the fallback tint instead, the base
 //! would not hold what it drew.
@@ -198,6 +202,8 @@ struct FrostTex {
 struct Frost {
     size: [u32; 2],
     levels: [FrostTex; FROST_LEVELS + 1],
+    /// What the base holds, see [`base_key`], none until it is drawn.
+    drawn: Option<u64>,
 }
 
 /// The render target and the readback it is copied into, for one size.
@@ -274,6 +280,8 @@ pub struct GpuPaint {
     blur: Option<BlurPass>,
     /// The damage hint grown around frost quads, reused.
     grown: Vec<[u32; 4]>,
+    /// Frames that drew and blurred the frost base, since the painter opened.
+    blurs: u64,
 }
 
 impl Drop for GpuPaint {
@@ -312,6 +320,7 @@ impl GpuPaint {
             frost: None,
             blur: None,
             grown: Vec::new(),
+            blurs: 0,
         })
     }
 
@@ -322,6 +331,11 @@ impl GpuPaint {
     /// Images of the table uploaded so far and their bytes.
     pub fn uploads(&self) -> Uploads {
         self.pictures.uploads
+    }
+
+    /// Frames that drew and blurred what is under the glass, the rest kept it.
+    pub fn blurs(&self) -> u64 {
+        self.blurs
     }
 
     /// Images of the table the GPU holds now.
@@ -432,7 +446,8 @@ impl GpuPaint {
         let split = if drew { None } else { frost_split(quads) };
         self.fit_frost(split, p.begun.size)?;
         let list = self.stage_quads(p.begun.frame, quads, atlas, split)?;
-        self.record_frame(&p.begun, list, drew);
+        let under = split.map_or(0, |split| base_key(quads.get(..split).unwrap_or(&[]), atlas, p.begun.clear));
+        self.record_frame(&p.begun, list, drew, under);
         self.gpu.submit(p.begun.frame, &[&self.cmds])?;
         if let Some(split) = split {
             grow_damage(damage, quads.get(split..).unwrap_or(&[]), p.begun.size, &mut self.grown);
@@ -509,6 +524,7 @@ impl GpuPaint {
         self.frost = Some(Frost {
             size,
             levels: [a?, b?, c?, d?, e?],
+            drawn: None,
         });
         Ok(())
     }
@@ -526,21 +542,26 @@ impl GpuPaint {
     }
 
     /// Record the quads into `b`'s target, through the frost chain when
-    /// the frame has glass.
-    fn record_frame(&mut self, b: &Begun, staged: Staged, drew: bool) {
-        let (Some(over), Some(frost), Some(blur)) = (&staged.over, &self.frost, &self.blur) else {
+    /// the frame has glass. `under` is what the base holds this frame, its
+    /// drawing and blur skipped when the base already holds it.
+    fn record_frame(&mut self, b: &Begun, staged: Staged, drew: bool, under: u64) {
+        let (Some(over), Some(frost), Some(blur)) = (&staged.over, &mut self.frost, &self.blur) else {
             record_quads(&mut self.cmds, &self.pass, b, staged, drew);
             return;
         };
         let cmds = &mut self.cmds;
-        let base = frost.levels[0];
-        cmds.begin_pass(one_target(Target::Texture(base.texture), Load::Clear(b.clear), b.size));
-        self.pass.record(cmds, staged.list, b.size, staged.atlas);
-        cmds.end_pass();
-        for (from, to, step) in frost_steps() {
-            cmds.barrier(Stage::COLOR_OUT, Stage::FRAGMENT, Hazard::NONE);
-            let to = frost.levels[to];
-            blur.record(cmds, TextureSlot(FROST_SLOT + from as u32), to.texture, to.size, step, FROST_SPREAD);
+        if frost.drawn != Some(under) {
+            frost.drawn = Some(under);
+            self.blurs += 1;
+            let base = frost.levels[0];
+            cmds.begin_pass(one_target(Target::Texture(base.texture), Load::Clear(b.clear), b.size));
+            self.pass.record(cmds, staged.list, b.size, staged.atlas);
+            cmds.end_pass();
+            for (from, to, step) in frost_steps() {
+                cmds.barrier(Stage::COLOR_OUT, Stage::FRAGMENT, Hazard::NONE);
+                let to = frost.levels[to];
+                blur.record(cmds, TextureSlot(FROST_SLOT + from as u32), to.texture, to.size, step, FROST_SPREAD);
+            }
         }
         cmds.barrier(Stage::COLOR_OUT, Stage::FRAGMENT, Hazard::NONE);
         cmds.begin_pass(one_target(b.target, Load::Clear(b.clear), b.size));
@@ -668,7 +689,8 @@ impl GpuPaint {
         let split = if drew { None } else { frost_split(quads) };
         self.fit_frost(split, b.size)?;
         let list = self.stage_quads(b.frame, quads, atlas, split)?;
-        self.record_frame(&b, list, drew);
+        let under = split.map_or(0, |split| base_key(quads.get(..split).unwrap_or(&[]), atlas, b.clear));
+        self.record_frame(&b, list, drew, under);
         let canvas = self.canvas.as_ref().ok_or(PaintError::ShortBuffer)?;
         record_download(&mut self.cmds, canvas);
         let point = self.gpu.submit(b.frame, &[&self.cmds])?;
@@ -972,6 +994,38 @@ pub fn grow_damage(damage: &[[u32; 4]], over: &[Quad], size: [u32; 2], out: &mut
             out.push([x0, y0, x1.ceil() as u32 - x0, y1.ceil() as u32 - y0]);
         }
     }
+}
+
+/// What a frost base drawn from `quads` over `clear` holds, FNV-1a over
+/// every field that changes a pixel, the image atlas's version and the
+/// glyph atlas's size.
+fn base_key(quads: &[Quad], atlas: &Atlas<'_>, clear: [f32; 4]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut eat = |word: u32| {
+        for byte in word.to_le_bytes() {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    for value in clear {
+        eat(value.to_bits());
+    }
+    eat(atlas.size[0]);
+    eat(atlas.size[1]);
+    eat(atlas.images.version as u32);
+    eat((atlas.images.version >> 32) as u32);
+    for quad in quads {
+        for value in [quad.rect.min, quad.rect.max, quad.clip.min, quad.clip.max].into_iter().flatten() {
+            eat(value.to_bits());
+        }
+        for value in quad.uv {
+            eat(value.to_bits());
+        }
+        eat(quad.color);
+        eat(quad.picture.0);
+        eat(u32::from_le_bytes(quad.shape.radius));
+        eat(u32::from(quad.shape.stroke) | u32::from(quad.layer) << 8 | u32::from(quad.image) << 16 | u32::from(quad.frost) << 17);
+    }
+    hash
 }
 
 /// The blur's passes, level from, level to, which way. Down to the last

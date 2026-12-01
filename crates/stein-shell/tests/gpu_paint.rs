@@ -863,6 +863,17 @@ fn a_frost_quad_blurs_the_layers_below_it() {
             assert!(red.abs_diff(144) <= 6, "tinted at {x},{y}: {px:#08x}");
         }
     }
+    assert_eq!(g.blurs(), 1);
+    // Only the glass changed, what is under it is kept
+    let last = quads.len() - 1;
+    quads[last].color = 0x30ff_0000;
+    g.paint(&mut hard, w as usize, [w, h], &quads, &atlas, &all).unwrap();
+    assert_eq!(g.blurs(), 1, "the base is kept");
+    let px = hard[(30 * w + 90) as usize];
+    assert!(((px >> 16) & 0xff).abs_diff(150) <= 6, "the new tint over the kept blur: {px:#08x}");
+    quads[1].color = 0xff00_ff00;
+    g.paint(&mut hard, w as usize, [w, h], &quads, &atlas, &all).unwrap();
+    assert_eq!(g.blurs(), 2, "a change under the glass blurs again");
     quads.pop();
     g.paint(&mut hard, w as usize, [w, h], &quads, &atlas, &all).unwrap();
     paint_regions(Blend::Scalar, &mut soft, w as usize, &quads, &atlas, &all);
