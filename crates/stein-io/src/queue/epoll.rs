@@ -46,8 +46,8 @@ impl Poll {
             tv_nsec: 0,
         };
         let value = Timespec {
-            tv_sec: after.as_secs() as i64,
-            tv_nsec: after.subsec_nanos() as i64,
+            tv_sec: after.as_secs().min(i32::MAX as u64) as _,
+            tv_nsec: after.subsec_nanos() as _,
         };
         let spec = Itimerspec {
             it_interval: zero,
@@ -102,8 +102,8 @@ impl Poll {
         out: &mut [Event; EVENTS],
     ) -> Result<(usize, bool), Errno> {
         let ts = timeout.map(|d| rustix::time::Timespec {
-            tv_sec: d.as_secs() as i64,
-            tv_nsec: d.subsec_nanos() as i64,
+            tv_sec: d.as_secs().min(i32::MAX as u64) as _,
+            tv_nsec: d.subsec_nanos() as _,
         });
         let mut events = [core::mem::MaybeUninit::<epoll::Event>::uninit(); EVENTS];
         let (got, _) = epoll::wait(&self.ep, &mut events[..], ts.as_ref())?;
@@ -362,7 +362,44 @@ pub(super) mod sys {
     }
 
     /// Bionic wraps it from API 26, the libc crate does not bind it.
-    #[cfg(target_os = "android")]
+    /// ARM32 EABI reorders arguments as `(fd, flags, offset, len)` and splits 64-bit values
+    /// into 32-bit words explicitly to avoid AAPCS variadic padding in `r3`.
+    #[cfg(all(target_os = "android", target_arch = "arm"))]
+    pub(in crate::queue) fn sync_range(fd: RawFd, at: u64, len: u32, flags: u32) -> i32 {
+        #[cfg(target_endian = "little")]
+        let (off_lo, off_hi, len_lo, len_hi) = (at as u32, (at >> 32) as u32, len, 0u32);
+        #[cfg(target_endian = "big")]
+        let (off_lo, off_hi, len_lo, len_hi) = ((at >> 32) as u32, at as u32, 0u32, len);
+        retry(|| unsafe {
+            libc::syscall(
+                libc::SYS_arm_sync_file_range,
+                fd,
+                flags,
+                off_lo,
+                off_hi,
+                len_lo,
+                len_hi,
+            )
+        } as isize)
+    }
+
+    #[cfg(all(target_os = "android", target_arch = "x86"))]
+    pub(in crate::queue) fn sync_range(fd: RawFd, at: u64, len: u32, flags: u32) -> i32 {
+        let (off_lo, off_hi) = (at as u32, (at >> 32) as u32);
+        retry(|| unsafe {
+            libc::syscall(
+                libc::SYS_sync_file_range,
+                fd,
+                off_lo,
+                off_hi,
+                len,
+                0u32,
+                flags,
+            )
+        } as isize)
+    }
+
+    #[cfg(all(target_os = "android", target_pointer_width = "64"))]
     pub(in crate::queue) fn sync_range(fd: RawFd, at: u64, len: u32, flags: u32) -> i32 {
         let (at, len) = (at as libc::off64_t, len as libc::off64_t);
         retry(|| unsafe { libc::syscall(libc::SYS_sync_file_range, fd, at, len, flags) } as isize)

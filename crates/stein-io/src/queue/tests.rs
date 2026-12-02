@@ -145,6 +145,7 @@ both!(
     a_burst_on_a_repeating_receive_comes_in_one_reap,
     punted_reads_land_where_they_were_asked,
     a_punted_push_lands_alone_and_in_a_chain,
+    a_nowait_push_lands_cached_alone_and_in_a_chain,
 );
 
 fn a_directory_is_made_and_removed(want: Want) {
@@ -648,6 +649,85 @@ fn a_punted_push_lands_alone_and_in_a_chain(want: Want) {
     assert_eq!(q.in_flight(), 0);
     drop(q);
     let _ = std::fs::remove_file(&p);
+}
+
+/// A `push_nowait` read lands inline when pages are cached, alone and in a chain, and on
+/// fixed buffers.
+fn a_nowait_push_lands_cached_alone_and_in_a_chain(want: Want) {
+    let fixture_path = tmp("nowait-push", want);
+    let payload: Vec<u8> = (0..16 * 1024u32).map(|index| (index % 227) as u8).collect();
+    std::fs::write(&fixture_path, &payload).expect("fixture");
+    let file = std::fs::File::open(&fixture_path).expect("open");
+    let mut ring = queue(want);
+    let fd = Fd::Raw(file.as_raw_fd());
+    let mut seen = Vec::new();
+    // Warm the file in page cache first.
+    let mut warm = vec![0u8; payload.len()];
+    let warm_op = Op::Read {
+        fd,
+        mem: mem(&mut warm),
+        at: 0,
+    };
+    assert_eq!(
+        one(&mut ring, warm_op, 1).result(),
+        Ok(payload.len() as u32)
+    );
+    let mut alone = [0u8; 4096];
+    let nowait_op = Op::Read {
+        fd,
+        mem: mem(&mut alone),
+        at: 4096,
+    };
+    ring.push_nowait(nowait_op, 2).expect("nowait push");
+    assert_eq!(wait(&mut ring, 2, &mut seen).result(), Ok(4096));
+    assert_eq!(&alone[..], &payload[4096..8192]);
+    let (mut first, mut second) = ([0u8; 1024], [0u8; 1024]);
+    ring.link();
+    ring.push_nowait(
+        Op::Read {
+            fd,
+            mem: mem(&mut first),
+            at: 0,
+        },
+        3,
+    )
+    .expect("chain head");
+    ring.push_nowait(
+        Op::Read {
+            fd,
+            mem: mem(&mut second),
+            at: 1024,
+        },
+        4,
+    )
+    .expect("chain tail");
+    assert_eq!(wait(&mut ring, 3, &mut seen).result(), Ok(1024));
+    assert_eq!(wait(&mut ring, 4, &mut seen).result(), Ok(1024));
+    assert_eq!(&first[..], &payload[..1024]);
+    assert_eq!(&second[..], &payload[1024..2048]);
+    let mut slab = vec![0u8; 4096];
+    // SAFETY: slab outlives the queue below.
+    let region = unsafe { ring.register(slab.as_mut_ptr(), slab.len(), true) }.expect("region");
+    let fixed_mem = ring.mem(region, 0, 2048).expect("mem");
+    if ring.backend() == Backend::Uring {
+        assert!(
+            fixed_mem.fixed().is_some(),
+            "expected a registered fixed buffer slot on io_uring"
+        );
+    }
+    ring.push_nowait(
+        Op::Read {
+            fd,
+            mem: fixed_mem,
+            at: 8192,
+        },
+        5,
+    )
+    .expect("fixed nowait");
+    assert_eq!(wait(&mut ring, 5, &mut seen).result(), Ok(2048));
+    drop(ring);
+    assert_eq!(&slab[..2048], &payload[8192..10_240]);
+    let _ = std::fs::remove_file(&fixture_path);
 }
 
 fn a_poll_reports_a_pipe_readable(want: Want) {

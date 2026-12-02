@@ -9,7 +9,7 @@ use rustix::fs::{Mode, OFlags, ResolveFlags};
 use rustix::io::Errno;
 use rustix::net::SocketAddrAny;
 
-use super::slot::{Side, Slot, State};
+use super::slot::{PushMode, Side, Slot, State};
 use super::{
     BufRingEntry, Cqe, F_BUFFER, F_POSTED, FOREVER, Fd, Groups, Key, Mem, Op, RingFlags, Setup,
 };
@@ -82,7 +82,7 @@ impl Ring {
 
     /// `side` belongs to a free slot, so nothing else touches it until the completion.
     /// The entry is built once, flags and user data included, and written to the ring.
-    /// `punt` asks for a worker from the start, as [`Setup::punt_reads`] does for reads.
+    /// `mode` picks normal, punted (`IOSQE_ASYNC`), or non-blocking (`RWF_NOWAIT`).
     #[inline]
     pub(super) fn push(
         &mut self,
@@ -90,18 +90,24 @@ impl Ring {
         side: &mut Side,
         key: Key,
         link: bool,
-        punt: bool,
+        mode: PushMode,
     ) -> Result<(), IoError> {
         if link {
-            return self.push_linked(op, side, key, punt);
+            return self.push_linked(op, side, key, mode);
         }
-        let flags = if punt || (self.punt_reads && punted(op)) {
-            squeue::Flags::ASYNC
-        } else {
-            squeue::Flags::empty()
+        let flags = match mode {
+            PushMode::Punted => squeue::Flags::ASYNC,
+            PushMode::Nowait => squeue::Flags::empty(),
+            PushMode::Normal if self.punt_reads && punted(op) => squeue::Flags::ASYNC,
+            PushMode::Normal => squeue::Flags::empty(),
         };
-        let e = encode(op, side, key, flags)?;
-        self.queue(&e)
+        let rw_flags = if mode == PushMode::Nowait {
+            libc::RWF_NOWAIT
+        } else {
+            0
+        };
+        let entry = encode(op, side, key, flags, rw_flags)?;
+        self.queue(&entry)
     }
 
     /// [`Ring::push`] of an entry that carries `IO_LINK`, see [`encode_linked`].
@@ -111,14 +117,19 @@ impl Ring {
         op: &Op,
         side: &mut Side,
         key: Key,
-        punt: bool,
+        mode: PushMode,
     ) -> Result<(), IoError> {
         let mut flags = squeue::Flags::IO_LINK;
-        if punt || (self.punt_reads && punted(op)) {
+        if mode == PushMode::Punted || (mode == PushMode::Normal && self.punt_reads && punted(op)) {
             flags |= squeue::Flags::ASYNC;
         }
-        let e = encode_linked(op, side, key, flags)?;
-        self.queue(&e)
+        let rw_flags = if mode == PushMode::Nowait {
+            libc::RWF_NOWAIT
+        } else {
+            0
+        };
+        let entry = encode_linked(op, side, key, flags, rw_flags)?;
+        self.queue(&entry)
     }
 
     pub(super) fn cancel(&mut self, key: Key) -> Result<(), IoError> {
@@ -409,18 +420,19 @@ fn punted(op: &Op) -> bool {
     matches!(*op, Op::Read { at, .. } if at != super::POSITION)
 }
 
-/// The entry for `op` tagged `key`, with `flags`. Headers the kernel reads go into the
-/// slot's side. Inlined so the entry is built in place once and written to the ring.
+/// The entry for `op` tagged `key`, with `flags` and read `rw_flags`. Headers the kernel reads
+/// go into the slot's side. Inlined so the entry is built in place once and written to the ring.
 #[inline]
 pub(super) fn encode(
     op: &Op,
     side: &mut Side,
     key: Key,
     flags: squeue::Flags,
+    rw_flags: i32,
 ) -> Result<squeue::Entry, IoError> {
     let e = match *op {
         Op::Nop => opcode::Nop::new().build(),
-        Op::Read { fd, mem, at } => read(fd, mem, at),
+        Op::Read { fd, mem, at } => read(fd, mem, at, rw_flags),
         Op::Write { fd, mem, at } => write(fd, mem, at),
         Op::Recv { fd, mem } => on!(fd, f => opcode::Recv::new(f, mem.ptr, mem.len).build()),
         Op::RecvMulti { fd, group } => on!(fd, f => opcode::RecvMulti::new(f, group.0).build()),
@@ -514,9 +526,10 @@ fn encode_linked(
     side: &mut Side,
     key: Key,
     flags: squeue::Flags,
+    rw_flags: i32,
 ) -> Result<squeue::Entry, IoError> {
     let Op::Send { fd, mem } = *op else {
-        return encode(op, side, key, flags);
+        return encode(op, side, key, flags, rw_flags);
     };
     let send = NOSIGNAL as i32 | libc::MSG_WAITALL;
     let e = on!(fd, f => opcode::Send::new(f, mem.ptr, mem.len).flags(send).build());
@@ -679,10 +692,20 @@ pub(super) fn statx_flags(empty: bool, follow: bool) -> i32 {
     empty | nofollow
 }
 
-fn read(fd: Fd, mem: Mem, at: u64) -> squeue::Entry {
+fn read(fd: Fd, mem: Mem, at: u64, rw_flags: i32) -> squeue::Entry {
     match mem.fixed() {
-        Some(i) => on!(fd, f => opcode::ReadFixed::new(f, mem.ptr, mem.len, i).offset(at).build()),
-        None => on!(fd, f => opcode::Read::new(f, mem.ptr, mem.len).offset(at).build()),
+        Some(index) => on!(fd, target => {
+            opcode::ReadFixed::new(target, mem.ptr, mem.len, index)
+                .offset(at)
+                .rw_flags(rw_flags)
+                .build()
+        }),
+        None => on!(fd, target => {
+            opcode::Read::new(target, mem.ptr, mem.len)
+                .offset(at)
+                .rw_flags(rw_flags)
+                .build()
+        }),
     }
 }
 

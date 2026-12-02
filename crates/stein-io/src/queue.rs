@@ -52,7 +52,7 @@ pub use rustix::fs::{Statx, StatxTimestamp};
 pub use slot::Owned;
 
 use hold::Holds;
-use slot::{Behind, Side, Slot, State, Watch};
+use slot::{Behind, PushMode, Side, Slot, State, Watch};
 
 /// No slot, end of a list.
 pub(crate) const NONE: u32 = u32::MAX;
@@ -713,7 +713,7 @@ impl Queue {
     /// Queue an operation tagged `user`. On the ring nothing is submitted until
     /// [`Queue::submit`] or [`Queue::tick`]. On the readiness backends file ops run here.
     pub fn push(&mut self, op: Op, user: u64) -> Result<Key, IoError> {
-        self.push_with(op, user, None, false, false)
+        self.push_with(op, user, None, false, PushMode::Normal)
     }
 
     /// [`Queue::push`] of an entry the kernel hands to a worker from the start
@@ -723,14 +723,21 @@ impl Queue {
     /// push one that will likely complete at once with [`Queue::push`]. Joins a
     /// [`Queue::link`] chain as a push does. No effect on `epoll`.
     pub fn push_punted(&mut self, op: Op, user: u64) -> Result<Key, IoError> {
-        self.push_with(op, user, None, false, true)
+        self.push_with(op, user, None, false, PushMode::Punted)
+    }
+
+    /// [`Queue::push`] of a non-blocking read (`RWF_NOWAIT`), completing inline when pages
+    /// are resident or failing with `EAGAIN` instead of blocking or punting to a worker.
+    /// Joins a [`Queue::link`] chain as a push does. No effect on non-read ops or readiness.
+    pub fn push_nowait(&mut self, op: Op, user: u64) -> Result<Key, IoError> {
+        self.push_with(op, user, None, false, PushMode::Nowait)
     }
 
     /// [`Queue::push`] of an entry on the caller's own behalf, a re-arm say, that never
     /// joins a [`Queue::link`] chain and leaves a pending link to the next push. While a
     /// chain is open it waits in its slot and goes out once the chain ends.
     pub fn push_apart(&mut self, op: Op, user: u64) -> Result<Key, IoError> {
-        self.push_with(op, user, None, true, false)
+        self.push_with(op, user, None, true, PushMode::Normal)
     }
 
     /// Push a [`Op::SendMsg`] with `control` copied into the slot. At most [`CONTROL_ROOM`] bytes.
@@ -741,7 +748,7 @@ impl Queue {
                 max: CONTROL_ROOM,
             });
         }
-        self.push_with(op, user, Some(control), false, false)
+        self.push_with(op, user, Some(control), false, PushMode::Normal)
     }
 
     /// Close `fd` as an operation. The queue owns it from here and never closes it again,
@@ -753,12 +760,18 @@ impl Queue {
     /// a [`Queue::link`] chain runs once the chain ends, whatever its outcome.
     pub fn close(&mut self, fd: OwnedFd, user: u64) -> Result<Key, CloseRefused> {
         let raw = fd.into_raw_fd();
-        self.push_with(Op::Close { fd: Closing(raw) }, user, None, false, false)
-            .map_err(|error| CloseRefused {
-                // SAFETY: just taken from an `OwnedFd`, and the op never ran.
-                fd: unsafe { OwnedFd::from_raw_fd(raw) },
-                error,
-            })
+        self.push_with(
+            Op::Close { fd: Closing(raw) },
+            user,
+            None,
+            false,
+            PushMode::Normal,
+        )
+        .map_err(|error| CloseRefused {
+            // SAFETY: just taken from an `OwnedFd`, and the op never ran.
+            fd: unsafe { OwnedFd::from_raw_fd(raw) },
+            error,
+        })
     }
 
     /// Inlined into each public push, so its constant arguments fold away.
@@ -769,10 +782,10 @@ impl Queue {
         user: u64,
         control: Option<&[u8]>,
         apart: bool,
-        punt: bool,
+        mode: PushMode,
     ) -> Result<Key, IoError> {
         if self.chain != Chain::Closed || self.link {
-            return self.push_chained(op, user, control, apart, punt);
+            return self.push_chained(op, user, control, apart, mode);
         }
         // No chain pending, so the entry goes straight out. A free slot carries no chain
         // state, see `free_slot`.
@@ -781,7 +794,7 @@ impl Queue {
         if let Some(bytes) = control {
             self.copy_control(i, &mut op, bytes);
         }
-        let key = self.arm(i, op, user, punt);
+        let key = self.arm(i, op, user, mode);
         let pushed = match &mut self.engine {
             // SAFETY: slot `i` was free, so the kernel holds no pointer into its side.
             #[cfg(target_os = "linux")]
@@ -790,7 +803,7 @@ impl Queue {
                 unsafe { &mut *self.sides.at(i as usize) },
                 key,
                 false,
-                punt,
+                mode,
             ),
             Engine::Ready(_) => {
                 self.start_ready(i);
@@ -815,11 +828,11 @@ impl Queue {
         user: u64,
         control: Option<&[u8]>,
         apart: bool,
-        punt: bool,
+        mode: PushMode,
     ) -> Result<Key, IoError> {
         // Taken first, so a refused push leaves no link for the next.
         let link = !apart && core::mem::take(&mut self.link);
-        let pushed = self.push_slot(op, user, control, apart, link, punt);
+        let pushed = self.push_slot(op, user, control, apart, link, mode);
         if pushed.is_err() && !apart {
             // The chain lost its member, so it ends here.
             self.break_chain();
@@ -853,12 +866,12 @@ impl Queue {
 
     /// Take free slot `i` for `op`. Its chain fields keep what `free_slot` left.
     #[inline]
-    fn arm(&mut self, i: u32, op: Op, user: u64, punt: bool) -> Key {
+    fn arm(&mut self, i: u32, op: Op, user: u64, mode: PushMode) -> Key {
         let s = &mut self.slots[i as usize];
         self.free = s.next;
         (s.op, s.user, s.state, s.cancel, s.next, s.wait_next) =
             (op, user, State::Flying, false, NONE, NONE);
-        (s.progress, s.punt, s.whole) = (0, punt, false);
+        (s.progress, s.mode, s.whole) = (0, mode, false);
         let key = Key::new(i, s.generation);
         self.live += 1;
         if let Some(n) = group_of(&op).and_then(|g| self.groups.ops.get_mut(g)) {
@@ -874,7 +887,7 @@ impl Queue {
         control: Option<&[u8]>,
         apart: bool,
         link: bool,
-        punt: bool,
+        mode: PushMode,
     ) -> Result<Key, IoError> {
         let i = self.take_slot(&op)?;
         // A broken chain ends before anything joins it. An entry apart may wait behind it.
@@ -898,9 +911,9 @@ impl Queue {
         if wait {
             // Only the error matters, the entry goes out later with its own key.
             // SAFETY: as above, slot `i` is free.
-            uring::encode(&op, unsafe { &mut *side }, Key(0), uring::NO_FLAGS)?;
+            uring::encode(&op, unsafe { &mut *side }, Key(0), uring::NO_FLAGS, 0)?;
         }
-        let key = self.arm(i, op, user, punt);
+        let key = self.arm(i, op, user, mode);
         let s = &mut self.slots[i as usize];
         // Read by `epoll` only, the ring sends a linked send whole by its flags.
         s.whole = link;
@@ -919,7 +932,7 @@ impl Queue {
             Engine::Uring(r) => {
                 let sent = if after { &Op::Nop } else { &op };
                 // SAFETY: as above, slot `i` was free.
-                let pushed = r.push(sent, unsafe { &mut *side }, key, link, punt);
+                let pushed = r.push(sent, unsafe { &mut *side }, key, link, mode);
                 if pushed.is_ok() && !apart {
                     closed = linked && !link;
                     self.chain = if link { Chain::Open } else { Chain::Closed };
@@ -1007,7 +1020,7 @@ impl Queue {
                 Behind::Op => {
                     let sent = if s.void { &Op::Nop } else { &s.op };
                     // SAFETY: the slot's own side, which no entry of the kernel names yet.
-                    r.push(sent, unsafe { &mut *self.sides.at(i) }, key, false, s.punt)
+                    r.push(sent, unsafe { &mut *self.sides.at(i) }, key, false, s.mode)
                 }
                 Behind::Cancel => r.cancel(key),
             };

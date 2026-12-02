@@ -22,6 +22,14 @@ pub(super) enum State {
     Done,
 }
 
+/// Submission mode for a ring entry, kept while waiting behind a link chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PushMode {
+    Normal,
+    Punted,
+    Nowait,
+}
+
 /// A ring entry waiting for a [`super::Queue::link`] chain to close, see
 /// [`super::Queue::push_apart`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,8 +110,9 @@ pub(super) struct Slot {
     pub(super) behind: Behind,
     /// Cancelled before it went out, so a nop goes in its place and it ends with `ECANCELED`.
     pub(super) void: bool,
-    /// Pushed by [`super::Queue::push_punted`], the entry carries `IOSQE_ASYNC`.
-    pub(super) punt: bool,
+    /// Submission mode requested by the caller, ring only.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(super) mode: PushMode,
 }
 
 impl Slot {
@@ -126,7 +135,7 @@ impl Slot {
             after_chain: false,
             behind: Behind::None,
             void: false,
-            punt: false,
+            mode: PushMode::Normal,
         }
     }
 }

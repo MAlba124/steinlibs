@@ -924,7 +924,9 @@ pub(super) mod sys {
     /// `connect(2)`, see [`unblocked`] for a blocking socket.
     pub(super) fn connect(fd: RawFd, to: SocketAddr) -> i32 {
         let any = SocketAddrAny::from(to);
-        retry(|| unsafe { libc::connect(fd, any.as_ptr().cast(), any.addr_len()) } as isize)
+        #[allow(clippy::unnecessary_cast)]
+        let addr_len = any.addr_len() as libc::socklen_t;
+        retry(|| unsafe { libc::connect(fd, any.as_ptr().cast(), addr_len) } as isize)
     }
 
     pub(super) fn recv(fd: RawFd, m: Mem) -> i32 {
@@ -945,6 +947,8 @@ pub(super) mod sys {
     pub(super) fn send_to(fd: RawFd, m: Mem, to: SocketAddr) -> i32 {
         let any = SocketAddrAny::from(to);
         let flags = libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL;
+        #[allow(clippy::unnecessary_cast)]
+        let addr_len = any.addr_len() as libc::socklen_t;
         retry(|| unsafe {
             libc::sendto(
                 fd,
@@ -952,7 +956,7 @@ pub(super) mod sys {
                 m.len(),
                 flags,
                 any.as_ptr().cast(),
-                any.addr_len(),
+                addr_len,
             )
         })
     }
@@ -988,7 +992,9 @@ pub(super) mod sys {
         (hdr.msg_iov, hdr.msg_iovlen) = (&mut iov, 1);
         (hdr.msg_control, hdr.msg_controllen) = (control.ptr().cast(), control.len() as _);
         if let Some(any) = &any {
-            (hdr.msg_name, hdr.msg_namelen) = (any.as_ptr().cast_mut().cast(), any.addr_len());
+            #[allow(clippy::unnecessary_cast)]
+            let addr_len = any.addr_len() as libc::socklen_t;
+            (hdr.msg_name, hdr.msg_namelen) = (any.as_ptr().cast_mut().cast(), addr_len);
         }
         let flags = libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL;
         retry(|| unsafe { libc::sendmsg(fd, &hdr, flags) })
@@ -1024,8 +1030,9 @@ pub(super) mod sys {
         if n < 0 {
             return n;
         }
+        #[allow(clippy::unnecessary_cast)]
         let words = [
-            hdr.msg_namelen,
+            hdr.msg_namelen as u32,
             word(hdr.msg_controllen),
             n as u32,
             hdr.msg_flags as u32,
@@ -1078,8 +1085,12 @@ pub(super) mod sys {
             return false;
         }
         // SAFETY: `fstat` succeeded and filled it.
-        let mode = unsafe { st.assume_init() }.st_mode & libc::S_IFMT;
-        mode == libc::S_IFREG || mode == libc::S_IFBLK
+        #[allow(clippy::unnecessary_cast)]
+        let mode = (unsafe { st.assume_init() }.st_mode as u32) & (libc::S_IFMT as u32);
+        #[allow(clippy::unnecessary_cast)]
+        {
+            mode == libc::S_IFREG as u32 || mode == libc::S_IFBLK as u32
+        }
     }
 
     /// Lacks `O_NONBLOCK`. A failed ask counts as blocking, the cautious answer.
