@@ -49,6 +49,10 @@ required-features = ["driver"]
 name = "wake"
 required-features = ["driver"]
 
+[[test]]
+name = "stress_close"
+required-features = ["driver"]
+
 [[bench]]
 name = "overhead"
 harness = false
