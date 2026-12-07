@@ -1,8 +1,15 @@
 [package]
 name = "stein-arena"
+description = "Arena, bump and in-place growing list allocators, each over one reserved mapping that never moves"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+documentation = "https://docs.rs/stein-arena"
+readme = "README.md"
+keywords = ["arena", "bump", "allocator", "mmap", "memory"]
+categories = ["memory-management", "os::unix-apis"]
 
 [dependencies]
 rustix = { version = "1.1.5", features = ["mm", "param"] }

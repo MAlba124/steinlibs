@@ -1,6 +1,4 @@
-//! Bump allocation over one reserved mapping. Never grows, full is an error.
-//!
-//! Under `vm.overcommit_memory=2` reservations count against the commit limit.
+#![doc = include_str!("../README.md")]
 
 use core::fmt;
 use rustix::io::Errno;
