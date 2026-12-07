@@ -808,6 +808,22 @@ fn check_a_length_past_the_buffer_is_refused(back: Backend) {
         "{back:?} recv_into overflow"
     );
     let b = io.alloc().expect("buffer");
+    assert!(
+        matches!(
+            io.recv_into(fd, b, u32::MAX, 1),
+            Err(IoError::TooLong { max: 64, .. })
+        ),
+        "{back:?} recv_into end past usize on 32-bit"
+    );
+    let b = io.alloc().expect("buffer");
+    assert!(
+        matches!(
+            io.read_at_into(r, 0, b, u32::MAX, 1),
+            Err(IoError::TooLong { max: 64, .. })
+        ),
+        "{back:?} read_at_into end past usize on 32-bit"
+    );
+    let b = io.alloc().expect("buffer");
     let read = io.read_at_into(r, 0, b, 1, 64);
     assert!(refused(read), "{back:?} read_at_into");
     assert_eq!(

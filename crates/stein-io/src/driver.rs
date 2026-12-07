@@ -540,9 +540,10 @@ impl Io {
     }
 
     /// `buf` back if one buffer holds `len` bytes at `at`. Else it is freed as for a
-    /// failed call and the error is [`IoError::TooLong`] with the end as its length.
+    /// failed call and the error is [`IoError::TooLong`] with the end as its length, saturated
+    /// where it passes `usize`.
     fn fits(&mut self, buf: BufId, at: u32, len: u32) -> Result<BufId, IoError> {
-        let end = at as usize + len as usize;
+        let end = (at as usize).saturating_add(len as usize);
         let max = self.bufs.size() as usize;
         if end <= max {
             return Ok(buf);
