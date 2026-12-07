@@ -10,6 +10,8 @@ documentation = "https://docs.rs/stein-json"
 readme = "README.md"
 keywords = ["json", "parser", "simd", "no-std", "zero-copy"]
 categories = ["parser-implementations", "encoding", "no-std", "no-std::no-alloc"]
+# Only what builds, tests and documents the crate ships, never an untracked note.
+include = ["/src/**/*.rs", "/tests/**/*.rs", "/benches/**/*.rs", "/README.md", "/LICENSE"]
 
 [features]
 default = ["std"]
