@@ -55,7 +55,7 @@ fn read(doc: &Doc<'_>) {
         let Some(node) = doc.node(i) else {
             continue;
         };
-        match node.kind {
+        match node.kind() {
             Kind::String => string(doc, i, &mut buf),
             Kind::Number => {
                 assert!(doc.number(i).is_some(), "node {i} has its literal");
@@ -68,7 +68,7 @@ fn read(doc: &Doc<'_>) {
                 assert!(doc.index(i, len).is_none());
             }
             Kind::Object => object(doc, i, &mut buf),
-            Kind::True | Kind::False => assert_eq!(doc.bool(i), Some(node.kind == Kind::True)),
+            Kind::True | Kind::False => assert_eq!(doc.bool(i), Some(node.kind() == Kind::True)),
             Kind::Null => assert!(doc.is_null(i)),
         }
     }

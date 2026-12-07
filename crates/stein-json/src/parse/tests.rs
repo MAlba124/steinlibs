@@ -78,6 +78,29 @@ fn subtrees_are_contiguous_and_siblings_one_jump() {
 }
 
 #[test]
+fn nodes_and_spans_read_through_accessors() {
+    assert_eq!(core::mem::size_of::<Node>(), 16);
+    let src = br#"{"k": "a\nb", "n": [12]}"#;
+    let mut nodes = nodes_for(src);
+    let d = parse(src, &mut nodes).unwrap();
+    let root = d.node(ROOT).unwrap();
+    assert_eq!(root.kind(), Kind::Object);
+    assert!(!root.is_escaped());
+    assert_eq!(root.end() as usize, d.nodes().len());
+    assert_eq!(root.span().at(), 0);
+    assert_eq!(root.span().len() as usize, src.len());
+    assert!(!root.span().is_empty());
+    let text = d.node(d.get(ROOT, "k").unwrap()).unwrap();
+    assert!(text.is_escaped());
+    assert_eq!(text.span().of(src), br"a\nb");
+    let array = d.get(ROOT, "n").unwrap();
+    let number = d.node(d.index(array, 0).unwrap()).unwrap();
+    assert_eq!(number.kind(), Kind::Number);
+    assert_eq!(number.end(), array + 2);
+    assert!(Span::EMPTY.is_empty());
+}
+
+#[test]
 fn empty_containers() {
     let src = b"{\"a\":[],\"b\":{},\"c\":[ ]}";
     let mut nodes = nodes_for(src);

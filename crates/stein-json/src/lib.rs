@@ -70,12 +70,30 @@ pub(crate) fn simd_level() -> Level {
 /// A range of the source. `u32` keeps a [`Node`] at sixteen bytes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Span {
-    pub at: u32,
-    pub len: u32,
+    at: u32,
+    len: u32,
 }
 
 impl Span {
     pub const EMPTY: Span = Span { at: 0, len: 0 };
+
+    /// The offset of the first byte in the source.
+    #[inline]
+    pub const fn at(self) -> u32 {
+        self.at
+    }
+
+    /// How many bytes it covers.
+    #[inline]
+    pub const fn len(self) -> u32 {
+        self.len
+    }
+
+    /// It covers no bytes.
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.len == 0
+    }
 
     /// The bytes. Out of range reads empty rather than panicking.
     #[inline]
@@ -97,19 +115,17 @@ pub enum Kind {
     Object,
 }
 
-/// One value.
+/// One value. Sixteen bytes, read through accessors so the layout can
+/// change without breaking callers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Node {
-    pub kind: Kind,
-    /// A string holds at least one escape, so it is not its own text.
-    pub escaped: bool,
-    /// [`Kind::String`]: between the quotes. [`Kind::Number`] and the
-    /// literals: the token. Containers: from the bracket through its match.
-    pub span: Span,
-    /// One past the last node of this subtree. The children are
-    /// `nodes[i + 1..end]` and the next sibling is at `end`.
-    pub end: u32,
+    kind: Kind,
+    escaped: bool,
+    span: Span,
+    end: u32,
 }
+
+const _: () = assert!(core::mem::size_of::<Node>() == 16);
 
 impl Node {
     pub const EMPTY: Node = Node {
@@ -118,6 +134,34 @@ impl Node {
         span: Span::EMPTY,
         end: 0,
     };
+
+    /// What sort of value it is.
+    #[inline]
+    pub const fn kind(self) -> Kind {
+        self.kind
+    }
+
+    /// A string holds at least one escape, so its source is not its text.
+    /// Always false for other kinds.
+    #[inline]
+    pub const fn is_escaped(self) -> bool {
+        self.escaped
+    }
+
+    /// Where it is in the source. [`Kind::String`] between the quotes,
+    /// [`Kind::Number`] and the literals the token, containers from the
+    /// bracket through its match.
+    #[inline]
+    pub const fn span(self) -> Span {
+        self.span
+    }
+
+    /// One past the last node of this subtree. The children of node `i`
+    /// are `nodes[i + 1..end]` and its next sibling is at `end`.
+    #[inline]
+    pub const fn end(self) -> u32 {
+        self.end
+    }
 }
 
 /// What went wrong, and the byte it went wrong at.
