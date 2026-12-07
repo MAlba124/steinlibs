@@ -749,7 +749,7 @@ pub struct Queue {
     /// Provided buffer ring pages, see [`Queue::add_ring`].
     rings: Pinned<RingPage>,
     slots: Box<[Slot]>,
-    /// Readiness state per fd number, grown for higher ones.
+    /// Readiness state per fd number, grown for higher ones, see [`Owned::new`].
     watches: Vec<Watch>,
     /// Free slot list head.
     free: u32,

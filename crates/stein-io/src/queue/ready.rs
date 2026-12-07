@@ -164,8 +164,9 @@ impl Queue {
     }
 
     /// The raw fd, the watch table grown to cover it. Else finish the op, with `EMFILE`
-    /// for a queue without a table, which waits on no descriptor, or `EBADF`. The table
-    /// grows only for an open descriptor, so a bogus number allocates nothing.
+    /// for a queue without a table, which waits on no descriptor, `ENOMEM` for a table
+    /// that cannot grow that far, or `EBADF`. The table grows only for an open descriptor,
+    /// so a bogus number allocates nothing.
     fn watched(&mut self, i: u32, fd: Fd) -> Option<RawFd> {
         match fd {
             Fd::Raw(_) if self.watches.is_empty() => {
@@ -175,15 +176,31 @@ impl Queue {
             Fd::Raw(fd) if fd >= 0 && (fd as usize) < self.watches.len() => Some(fd),
             Fd::Raw(fd) if fd >= 0 && sys::is_open(fd) => {
                 // Rare, the table starts sized for the expected descriptors.
-                let n = (fd as usize + 1).next_power_of_two();
-                self.watches.resize(n, Watch::EMPTY);
-                Some(fd)
+                if self.cover(fd as usize) {
+                    return Some(fd);
+                }
+                self.finish(i, -Errno::NOMEM.raw_os_error(), 0, true);
+                None
             }
             _ => {
                 self.finish(i, -Errno::BADF.raw_os_error(), 0, true);
                 None
             }
         }
+    }
+
+    /// Grow the watch table past `fd`, to the next power of two. False, the table as it
+    /// was, when that memory cannot be had, so a number near `RLIMIT_NOFILE`'s top fails
+    /// its op rather than the process.
+    #[cold]
+    pub(super) fn cover(&mut self, fd: usize) -> bool {
+        let n = fd.saturating_add(1).next_power_of_two();
+        let more = n.saturating_sub(self.watches.len());
+        if self.watches.try_reserve_exact(more).is_err() {
+            return false;
+        }
+        self.watches.resize(n, Watch::EMPTY);
+        true
     }
 
     fn list(&mut self, fd: RawFd, on: Wait) -> List {

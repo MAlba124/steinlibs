@@ -199,6 +199,9 @@ pub(super) struct Watch {
     pub(super) poll: List,
 }
 
+/// `Owned::new` promises under 32 bytes a number.
+const _: () = assert!(size_of::<Watch>() < 32);
+
 impl Watch {
     pub(super) const EMPTY: Watch = Watch {
         added: false,
@@ -221,6 +224,12 @@ impl Owned {
     /// `ops` operations in flight. The readiness backends watch descriptors below `fds` without
     /// growing its table, higher ones grow it. Zero `fds` waits on no descriptor, socket
     /// and pipe ops on them end with `EMFILE`.
+    ///
+    /// The table is indexed by descriptor number, under 32 bytes a number. One open
+    /// descriptor waited on grows it to the next power of two above its number, so it is
+    /// bounded by the highest number the process may hold, its `RLIMIT_NOFILE`. The
+    /// kernel's own table already costs 8 bytes a number up to there. A growth whose
+    /// memory cannot be had ends the op with `ENOMEM`.
     pub fn new(ops: usize, fds: usize) -> Owned {
         Owned::with_rings(ops, fds, 0)
     }
