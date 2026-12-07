@@ -150,15 +150,15 @@ impl<'a> Doc<'a> {
     }
 
     /// The elements of an array, or the keys and values of an object in
-    /// turn. Empty for anything else.
+    /// turn. Empty for anything else, and for an index past the document.
     pub fn children(&self, i: u32) -> Children<'a> {
-        let end = match self.node(i) {
-            Some(n) if matches!(n.kind, Kind::Array | Kind::Object) => n.end,
-            _ => i + 1,
+        let (at, end) = match self.node(i) {
+            Some(n) if matches!(n.kind, Kind::Array | Kind::Object) => (i.saturating_add(1), n.end),
+            _ => (i, i),
         };
         Children {
             nodes: self.nodes,
-            at: i + 1,
+            at,
             end,
         }
     }

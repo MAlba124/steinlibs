@@ -101,6 +101,22 @@ fn nodes_and_spans_read_through_accessors() {
 }
 
 #[test]
+fn an_unknown_index_reads_empty() {
+    let src = br#"{"a":[1,2]}"#;
+    let mut nodes = nodes_for(src);
+    let d = parse(src, &mut nodes).unwrap();
+    let past = d.nodes().len() as u32;
+    for i in [past, past + 7, u32::MAX - 1, u32::MAX] {
+        assert_eq!(d.children(i).count(), 0, "{i}");
+        assert_eq!(d.entries(i).count(), 0, "{i}");
+        assert_eq!(d.len(i), 0, "{i}");
+        assert_eq!(d.index(i, 0), None, "{i}");
+        assert_eq!(d.get(i, "a"), None, "{i}");
+        assert_eq!(d.raw(i), b"", "{i}");
+    }
+}
+
+#[test]
 fn empty_containers() {
     let src = b"{\"a\":[],\"b\":{},\"c\":[ ]}";
     let mut nodes = nodes_for(src);
