@@ -28,6 +28,11 @@ pub enum IoError {
         /// Longest path that fits.
         max: usize,
     },
+    /// A path with a NUL byte inside, which the kernel would take for its end.
+    NulInPath {
+        /// Index of the first NUL.
+        at: usize,
+    },
     /// Neither backend could be started.
     NoBackend {
         /// Why `io_uring` failed to start.
@@ -96,6 +101,7 @@ impl fmt::Display for IoError {
             Self::PathTooLong { len, max } => {
                 write!(f, "a path of {len} bytes does not fit a buffer of {max}")
             }
+            Self::NulInPath { at } => write!(f, "a path with a NUL byte at {at}"),
             Self::NoBackend { uring, epoll } => write!(
                 f,
                 "no usable backend: io_uring failed with {uring}, epoll with {epoll}"

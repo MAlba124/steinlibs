@@ -504,6 +504,7 @@ impl Io {
                 max,
             });
         }
+        whole_path(to)?;
         let bid = self.path_buf(from, 0)?;
         let second = from.len() + 1;
         // Still the caller's, lent once both paths are in.
@@ -589,7 +590,8 @@ impl Io {
     }
 
     /// Caller-held buffer with NUL-terminated `path` at `at`. [`IoError::TooLong`] when a
-    /// buffer has no room past `at` even for the NUL, whatever the path.
+    /// buffer has no room past `at` even for the NUL, whatever the path, and
+    /// [`IoError::NulInPath`] for a path with a NUL inside.
     fn path_buf(&mut self, path: &[u8], at: u32) -> Result<BufId, IoError> {
         let start = at as usize;
         let size = self.bufs.size() as usize;
@@ -605,6 +607,7 @@ impl Io {
                 max,
             });
         }
+        whole_path(path)?;
         let bid = self.bufs.take().map_err(|_| IoError::BuffersFull)?;
         let bytes = self.bufs.bytes_mut(&bid);
         bytes[start..start + path.len()].copy_from_slice(path);
@@ -689,6 +692,14 @@ impl Io {
         };
         let buf = self.landed(bid, filled);
         self.retire(id, Ok(len), Some(buf));
+    }
+}
+
+/// [`IoError::NulInPath`] for a path the kernel would cut at a NUL inside it.
+fn whole_path(path: &[u8]) -> Result<(), IoError> {
+    match path.iter().position(|byte| *byte == 0) {
+        Some(at) => Err(IoError::NulInPath { at }),
+        None => Ok(()),
     }
 }
 

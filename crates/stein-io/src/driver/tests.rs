@@ -1487,6 +1487,7 @@ mod chained_post;
 mod disk;
 mod mail;
 mod open2;
+mod path_bytes;
 mod review;
 mod review2;
 mod review3;
