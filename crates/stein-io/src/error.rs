@@ -33,13 +33,6 @@ pub enum IoError {
         /// Index of the first NUL.
         at: usize,
     },
-    /// Neither backend could be started.
-    NoBackend {
-        /// Why `io_uring` failed to start.
-        uring: rustix::io::Errno,
-        /// Why the readiness backend failed to start.
-        epoll: rustix::io::Errno,
-    },
     /// The kernel refused a call the driver made on its own behalf.
     Kernel(rustix::io::Errno),
     /// Every region slot is taken. Regions are never freed.
@@ -102,10 +95,6 @@ impl fmt::Display for IoError {
                 write!(f, "a path of {len} bytes does not fit a buffer of {max}")
             }
             Self::NulInPath { at } => write!(f, "a path with a NUL byte at {at}"),
-            Self::NoBackend { uring, epoll } => write!(
-                f,
-                "no usable backend: io_uring failed with {uring}, epoll with {epoll}"
-            ),
             Self::Kernel(e) => write!(f, "the kernel refused a driver call: {e}"),
             Self::RegionsFull => write!(f, "no free region slots"),
             Self::OutOfRegion { at, len, size } => {
