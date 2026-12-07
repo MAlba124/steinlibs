@@ -534,9 +534,21 @@ pub enum Op {
         /// Wait only while the word holds this value.
         value: u32,
     },
-    /// Post `value` to another ring's completion queue with [`F_POSTED`]. Ring only.
+    /// Post `value` to another ring's completion queue with [`F_POSTED`]. Ring only, the
+    /// readiness backends complete it with `EOPNOTSUPP`.
+    ///
+    /// `ring` is a raw number, as every descriptor of this API is, and the queue does not
+    /// check what it names. Whatever `io_uring` instance holds the number when the entry
+    /// starts gets a completion with `user_data` set to `value`, `res` to `i32::MIN` and no
+    /// flags. A queue of this crate reads that as a posted value, see [`Cqe::is_posted`].
+    /// Other `io_uring` code in the process that trusts its own `user_data` reads it as one
+    /// of its completions, a forged one. So name only a queue of this crate, and keep the
+    /// number open until this op's final completion, since a post behind a [`Queue::link`]
+    /// looks the number up only when it starts. A number that is closed fails with `EBADF`,
+    /// one that names something other than a ring with `EBADFD`. The driver posts only to
+    /// a ring it adopted, see `Io::peer`.
     Post {
-        /// The other ring's descriptor.
+        /// The other ring's descriptor number, open until the final completion.
         ring: RawFd,
         /// What its [`Cqe::user`] carries.
         value: u64,

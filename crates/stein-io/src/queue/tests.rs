@@ -907,6 +907,21 @@ fn a_ring_posts_a_value_into_another() {
     );
 }
 
+/// The number a post names is not checked, the kernel refuses one that is no ring.
+#[cfg(uring)]
+#[test]
+fn a_post_to_a_number_that_is_no_ring_fails() {
+    let mut q = queue(Want::Uring);
+    let (rx, _tx) = crate::queue::fds::pipe(true).expect("pipe");
+    let pipe = Op::Post {
+        ring: rx.as_raw_fd(),
+        value: 1,
+    };
+    assert_eq!(one(&mut q, pipe, 1).result(), Err(Errno::BADFD));
+    let closed = Op::Post { ring: -1, value: 2 };
+    assert_eq!(one(&mut q, closed, 2).result(), Err(Errno::BADF));
+}
+
 #[cfg(uring)]
 #[test]
 fn a_registered_file_is_read_by_index() {
