@@ -45,7 +45,9 @@ let bump = Bump::reserve(1 << 20).expect("reserve 1 MiB of address space");
 assert!(bump.is_empty());
 ```
 
-Under `vm.overcommit_memory=2` reservations count against the commit limit.
+Unix only, through `mmap` and `madvise`. Tested on 64-bit and 32-bit Linux. Other Unix
+targets such as Android, macOS and the BSDs are meant to work but are not tested here.
+Windows, WASI, Redox, Hurd and the console targets fail to build with a message saying so. Under `vm.overcommit_memory=2` reservations count against the commit limit.
 
 The minimum supported Rust version is 1.100.
 

@@ -1,5 +1,18 @@
 #![doc = include_str!("../README.md")]
 
+#[cfg(any(
+    not(unix),
+    target_os = "espidf",
+    target_os = "horizon",
+    target_os = "vita",
+    target_os = "redox",
+    target_os = "hurd",
+))]
+compile_error!(
+    "stein-arena supports Unix targets with mmap and madvise only, such as Linux, Android, \
+     macOS and the BSDs. This target is not one of them."
+);
+
 use core::fmt;
 use rustix::mm::{Advice, MapFlags, ProtFlags};
 
@@ -187,10 +200,25 @@ const DISPOSABLE: Advice = Advice::LinuxDontNeed;
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 const DISPOSABLE: Advice = Advice::DontNeed;
 
-/// NORESERVE keeps a big cap out of the commit charge. The BSDs lack it.
-#[cfg(not(any(target_os = "freebsd", target_os = "dragonfly")))]
+/// NORESERVE keeps a big cap out of the commit charge. The targets listed are the ones
+/// rustix has no NORESERVE for.
+#[cfg(not(any(
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "aix",
+    target_os = "hurd",
+    target_os = "nto",
+    target_os = "redox",
+)))]
 const RESERVE: MapFlags = MapFlags::PRIVATE.union(MapFlags::NORESERVE);
-#[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
+#[cfg(any(
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "aix",
+    target_os = "hurd",
+    target_os = "nto",
+    target_os = "redox",
+))]
 const RESERVE: MapFlags = MapFlags::PRIVATE;
 
 /// A fresh anonymous mapping of `bytes`, page aligned, untouched.
