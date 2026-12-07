@@ -2,7 +2,8 @@
 //! ASCII, rustfmt, clippy and rustdoc with warnings as errors, the tests (nextest when it is
 //! installed, the doctests through cargo test since nextest runs none) and a build of every
 //! fuzz target when cargo-fuzz is installed. Every feature is on, so the h3 client and the
-//! json oracle are checked too.
+//! json oracle are checked too. stein-json is also built without its default features for a
+//! target with no standard library, when that target is installed.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -89,6 +90,7 @@ fn check() -> Result<(), XtaskError> {
     } else {
         cargo(&root, "tests", &[&["test"][..], &all].concat(), None)?;
     }
+    no_std(&root)?;
     if installed(&root, "fuzz") {
         cargo(&root, "fuzz build", &["fuzz", "build"], None)?;
     } else {
@@ -96,6 +98,44 @@ fn check() -> Result<(), XtaskError> {
     }
     eprintln!("xtask: all checks passed");
     Ok(())
+}
+
+/// A target with no standard library, so a `std` that slips into a no_std build fails to build.
+const NO_STD_TARGET: &str = "thumbv7em-none-eabihf";
+
+/// stein-json without default features, and with `alloc` alone, for [`NO_STD_TARGET`].
+fn no_std(root: &Path) -> Result<(), XtaskError> {
+    if !target_installed(root, NO_STD_TARGET) {
+        eprintln!("xtask: no_std build skipped, the {NO_STD_TARGET} target is not installed");
+        return Ok(());
+    }
+    let base = ["build", "-p", "stein-json", "--target", NO_STD_TARGET];
+    cargo(
+        root,
+        "no_std build",
+        &[&base[..], &["--no-default-features"]].concat(),
+        None,
+    )?;
+    let alloc = ["--no-default-features", "--features", "alloc"];
+    cargo(
+        root,
+        "no_std alloc build",
+        &[&base[..], &alloc].concat(),
+        None,
+    )
+}
+
+/// Whether the toolchain cargo runs with has the standard library for `target`.
+fn target_installed(root: &Path, target: &str) -> bool {
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let mut c = Command::new(rustc);
+    c.args(["--print", "target-libdir", "--target", target])
+        .current_dir(root);
+    c.output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .is_some_and(|dir| Path::new(dir.trim()).is_dir())
 }
 
 /// The cargo that runs this, so a toolchain override holds for every step.

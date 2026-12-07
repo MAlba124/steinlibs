@@ -21,8 +21,13 @@
 //! [`write`](mod@write) escapes strings the other way, for building small documents.
 //!
 //! Strings, whitespace and number arrays are scanned 32 bytes at a time
-//! through `fearless_simd`, at the level detected once per parse, which
+//! through `fearless_simd`, at the level picked once per call, which
 //! puts a document of several megabytes through in a few milliseconds.
+//! With the `std` feature, on by default, the level is the best the CPU
+//! has, detected at run time. Without it the level is the one the target
+//! guarantees at compile time, SSE2 on x86-64 and Neon on aarch64, raised
+//! by `-C target-cpu` or `-C target-feature`, and plain scalar lanes on
+//! targets with no vector unit.
 //!
 //! `no_std`, no `unsafe`, and no allocation without the `alloc` feature.
 
@@ -36,6 +41,8 @@ extern crate std;
 extern crate alloc;
 
 use core::fmt;
+
+use fearless_simd::Level;
 
 pub mod doc;
 /// The byte at a time parser the lane one must agree with, for the tests and
@@ -52,6 +59,13 @@ pub use doc::{Children, Doc, Entries, ROOT};
 pub use parse::parse_vec;
 pub use parse::{MAX_DEPTH, count, parse};
 pub use text::Text;
+
+/// The SIMD level a call runs at. Detected at run time when
+/// `fearless_simd` has `std`, the target's compile time level otherwise.
+#[inline]
+pub(crate) fn simd_level() -> Level {
+    Level::try_detect().unwrap_or_else(Level::baseline)
+}
 
 /// A range of the source. `u32` keeps a [`Node`] at sixteen bytes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

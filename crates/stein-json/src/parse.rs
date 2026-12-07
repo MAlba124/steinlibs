@@ -3,13 +3,13 @@
 //! Strings and whitespace runs are scanned 32 bytes at a time: one load,
 //! a few compares and a bitmask find the next quote, backslash or control
 //! byte. The punctuation between values is one byte at a time, since it
-//! comes one byte at a time. The SIMD level is detected once per parse and
+//! comes one byte at a time. The SIMD level is picked once per parse and
 //! the whole walk is compiled for it, falling back to plain lanes where
 //! there is no vector unit.
 //!
 //! Nodes go to a `Sink`: a counter, a fixed slice, or a growing `Vec`.
 
-use fearless_simd::{Level, Simd, SimdBase, dispatch, u8x32};
+use fearless_simd::{Simd, SimdBase, dispatch, u8x32};
 
 use crate::doc::Doc;
 use crate::text;
@@ -51,7 +51,7 @@ fn run<K: Sink>(src: &[u8], sink: K) -> Result<K, JsonError> {
     if src.len() > u32::MAX as usize {
         return Err(err(ErrorKind::TooLarge, 0));
     }
-    let level = Level::new();
+    let level = crate::simd_level();
     dispatch!(level, simd => Parser::new(simd, src, sink).run())
 }
 

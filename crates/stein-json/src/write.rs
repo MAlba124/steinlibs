@@ -6,7 +6,7 @@
 //! byte and the bytes after it are copied again, shifted, so every copy is
 //! a fixed 32 bytes rather than a run of some length.
 
-use fearless_simd::{Level, Simd, SimdBase, dispatch, u8x32};
+use fearless_simd::{Simd, SimdBase, dispatch, u8x32};
 
 /// The output buffer is full.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,7 +17,7 @@ pub struct Full;
 /// goes as it is.
 pub fn string(out: &mut [u8], at: usize, s: &str) -> Result<usize, Full> {
     let n = put(out, at, b"\"")?;
-    let n = dispatch!(Level::new(), simd => body(simd, out, n, s.as_bytes()))?;
+    let n = dispatch!(crate::simd_level(), simd => body(simd, out, n, s.as_bytes()))?;
     put(out, n, b"\"")
 }
 
