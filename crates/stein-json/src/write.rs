@@ -28,7 +28,7 @@ impl core::error::Error for Full {}
 pub fn string(out: &mut [u8], at: usize, s: &str) -> Result<usize, Full> {
     let n = put(out, at, b"\"")?;
     let n = dispatch!(crate::simd_level(), simd => body(simd, out, n, s.as_bytes()))?;
-    put(out, n, b"\"")
+    emit(out, n, b"\"")
 }
 
 /// The contents between the quotes.
@@ -51,12 +51,12 @@ fn body<S: Simd>(simd: S, out: &mut [u8], mut n: usize, bytes: &[u8]) -> Result<
     for (j, &b) in rest.iter().enumerate() {
         if b == b'"' || b == b'\\' || b < 0x20 {
             let i = from + j;
-            n = put(out, n, &bytes[plain..i])?;
+            n = emit(out, n, &bytes[plain..i])?;
             n = escape(out, n, b)?;
             plain = i + 1;
         }
     }
-    put(out, n, &bytes[plain..])
+    emit(out, n, &bytes[plain..])
 }
 
 /// The block of `bytes` at `at` to `out[n..]`, `m` its escape mask.
@@ -107,7 +107,7 @@ fn escape(out: &mut [u8], at: usize, b: u8) -> Result<usize, Full> {
         b'\t' => b"\\t",
         _ => return control(out, at, b),
     };
-    put(out, at, e)
+    emit(out, at, e)
 }
 
 /// `\u00XX` for a control byte.
@@ -121,12 +121,23 @@ fn control(out: &mut [u8], at: usize, b: u8) -> Result<usize, Full> {
         HEX[(b >> 4) as usize],
         HEX[(b & 0xf) as usize],
     ];
-    put(out, at, &e)
+    emit(out, at, &e)
 }
 
-/// Copy raw bytes, punctuation or a number, at `out[at..]`.
+/// Copy raw bytes, punctuation or a number, at `out[at..]`. [`Full`] for
+/// an `at` past the end of `out`, however large.
 #[inline]
 pub fn put(out: &mut [u8], at: usize, b: &[u8]) -> Result<usize, Full> {
+    if at > out.len() {
+        return Err(Full);
+    }
+    emit(out, at, b)
+}
+
+/// [`put`] for an `at` already within `out`. Both lengths are at most
+/// `isize::MAX`, so their sum cannot overflow.
+#[inline]
+fn emit(out: &mut [u8], at: usize, b: &[u8]) -> Result<usize, Full> {
     let dst = out.get_mut(at..at + b.len()).ok_or(Full)?;
     dst.copy_from_slice(b);
     Ok(at + b.len())
@@ -229,6 +240,17 @@ mod tests {
     fn full_is_an_error_with_a_message() {
         let error: &dyn core::error::Error = &Full;
         assert_eq!(std::format!("{error}"), "json: the output buffer is full");
+    }
+
+    #[test]
+    fn an_offset_past_the_buffer_is_full() {
+        let mut out = [0u8; 8];
+        for at in [9, usize::MAX - 1, usize::MAX] {
+            assert_eq!(put(&mut out, at, b"x"), Err(Full), "{at}");
+            assert_eq!(string(&mut out, at, "x"), Err(Full), "{at}");
+            assert_eq!(string_array(&mut out, at, &["x"]), Err(Full), "{at}");
+        }
+        assert_eq!(put(&mut out, 8, b""), Ok(8));
     }
 
     #[test]
