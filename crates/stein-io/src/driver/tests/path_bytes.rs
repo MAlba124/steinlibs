@@ -49,3 +49,26 @@ fn a_path_with_a_nul_inside_is_refused() {
         check_a_path_with_a_nul_inside_is_refused(back);
     }
 }
+
+/// A rename holds two paths and two NULs, so a buffer of one byte has no room for it,
+/// empty paths or not, and keeps its buffer.
+fn check_a_rename_on_one_byte_buffers_is_refused(back: Backend) {
+    driver!(io, back, ops = 8, bufs = 4, size = 1);
+    let refused = io.rename(CWD, b"", CWD, b"");
+    assert!(
+        matches!(refused, Err(IoError::TooLong { len: 2, max: 1 })),
+        "{back:?} {refused:?}"
+    );
+    assert_eq!(
+        io.bufs().available(),
+        4,
+        "{back:?} a refused rename kept its buffer"
+    );
+}
+
+#[test]
+fn a_rename_on_one_byte_buffers_is_refused() {
+    for back in backends() {
+        check_a_rename_on_one_byte_buffers_is_refused(back);
+    }
+}

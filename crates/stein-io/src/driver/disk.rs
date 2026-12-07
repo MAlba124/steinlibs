@@ -479,7 +479,8 @@ impl Io {
         Ok(id)
     }
 
-    /// Both paths must fit one buffer together. Completes with `Ok(0)`.
+    /// Both paths and their two NULs must fit one buffer together, [`IoError::TooLong`] for
+    /// a buffer of fewer than two bytes. Completes with `Ok(0)`.
     pub fn rename(
         &mut self,
         from_dir: RawFd,
@@ -497,7 +498,10 @@ impl Io {
         to_dir: RawFd,
         to: &[u8],
     ) -> Result<OpId, IoError> {
-        let max = (self.bufs.size() as usize).saturating_sub(2);
+        let size = self.bufs.size() as usize;
+        let Some(max) = size.checked_sub(2) else {
+            return Err(IoError::TooLong { len: 2, max: size });
+        };
         if from.len() + to.len() > max {
             return Err(IoError::PathTooLong {
                 len: from.len() + to.len(),
