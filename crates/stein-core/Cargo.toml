@@ -1,8 +1,15 @@
 [package]
 name = "stein-core"
+description = "no_std generational handle pool, block buffer pool and frame-pruned keyed store over caller-supplied storage"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+documentation = "https://docs.rs/stein-core"
+readme = "README.md"
+keywords = ["generational", "handle", "pool", "no-std", "slab"]
+categories = ["data-structures", "memory-management", "no-std"]
 
 [dependencies]
 

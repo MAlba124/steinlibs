@@ -11,18 +11,20 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
+repository = "https://github.com/MAlba124/steinlibs"
+rust-version = "1.100"
 
 [workspace.dependencies]
-stein-core = { path = "crates/stein-core" }
-stein-arena = { path = "crates/stein-arena" }
+stein-core = { path = "crates/stein-core", version = "0.1.0" }
+stein-arena = { path = "crates/stein-arena", version = "0.1.0" }
 stein-hash = { path = "crates/stein-hash" }
 stein-url = { path = "crates/stein-url" }
 stein-xml = { path = "crates/stein-xml" }
 stein-http = { path = "crates/stein-http" }
 stein-dns = { path = "crates/stein-dns" }
-stein-json = { path = "crates/stein-json" }
+stein-json = { path = "crates/stein-json", version = "0.1.0" }
 stein-tls = { path = "crates/stein-tls" }
-stein-io = { path = "crates/stein-io" }
+stein-io = { path = "crates/stein-io", version = "0.1.0" }
 stein-dbus = { path = "crates/stein-dbus" }
 stein-layout = { path = "crates/stein-layout" }
 stein-ui = { path = "crates/stein-ui" }
