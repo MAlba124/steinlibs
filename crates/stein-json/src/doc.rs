@@ -18,28 +18,35 @@ impl<'a> Doc<'a> {
         Doc { src, nodes }
     }
 
+    /// The input the document was parsed from.
     pub fn src(&self) -> &'a [u8] {
         self.src
     }
 
+    /// Every node of the document in document order, the root first. A
+    /// node's index here is the `u32` every reader takes.
     pub fn nodes(&self) -> &'a [Node] {
         self.nodes
     }
 
+    /// Node `i`, or `None` past the end of the document.
     #[inline]
     pub fn node(&self, i: u32) -> Option<Node> {
         self.nodes.get(i as usize).copied()
     }
 
+    /// The kind of node `i`, or `None` past the end of the document.
     #[inline]
     pub fn kind(&self, i: u32) -> Option<Kind> {
         self.node(i).map(|n| n.kind)
     }
 
+    /// Node `i` is `null`.
     pub fn is_null(&self, i: u32) -> bool {
         self.kind(i) == Some(Kind::Null)
     }
 
+    /// Node `i` as a boolean, `None` when it is not `true` or `false`.
     pub fn bool(&self, i: u32) -> Option<bool> {
         match self.kind(i)? {
             Kind::True => Some(true),
@@ -48,7 +55,7 @@ impl<'a> Doc<'a> {
         }
     }
 
-    /// A string value, escapes unresolved.
+    /// A string value, escapes unresolved. `None` for any other kind.
     pub fn text(&self, i: u32) -> Option<Text<'a>> {
         let n = self.node(i)?;
         if n.kind != Kind::String {
@@ -59,13 +66,13 @@ impl<'a> Doc<'a> {
         Some(Text::new(raw, n.escaped))
     }
 
-    /// A string that needs no decoding. `None` for one with escapes, which
-    /// [`Doc::text`] reads.
+    /// A string that needs no decoding, borrowed from the input. `None` for
+    /// one with escapes, even a valid one, which [`Doc::text`] reads.
     pub fn str(&self, i: u32) -> Option<&'a str> {
         self.text(i)?.as_str()
     }
 
-    /// A number's literal.
+    /// A number's literal as written. `None` for any other kind.
     pub fn number(&self, i: u32) -> Option<&'a str> {
         let n = self.node(i)?;
         if n.kind != Kind::Number {
@@ -74,23 +81,27 @@ impl<'a> Doc<'a> {
         core::str::from_utf8(n.span.of(self.src)).ok()
     }
 
-    /// A number with no fraction or exponent that fits.
+    /// A number with no fraction or exponent that fits an `i64`. `-0` reads
+    /// as 0.
     pub fn i64(&self, i: u32) -> Option<i64> {
         self.number(i)?.parse().ok()
     }
 
+    /// A number with no sign, fraction or exponent that fits a `u64`.
     pub fn u64(&self, i: u32) -> Option<u64> {
         self.number(i)?.parse().ok()
     }
 
+    /// Any number as the nearest `f64`. A literal past the `f64` range reads
+    /// as an infinity, and one too small as zero, so a caller that needs a
+    /// finite value checks for it.
     pub fn f64(&self, i: u32) -> Option<f64> {
         self.number(i)?.parse().ok()
     }
 
-    /// Every element of array `i` as a `u32` into `out`, the shape of an
-    /// LSP semantic token array. How many were written, or `None` when `i`
-    /// is not an array, an element is not a whole number that fits, or
-    /// `out` is too short.
+    /// Every element of array `i` as a `u32` into `out`. How many were
+    /// written, or `None` when `i` is not an array, an element is not a
+    /// whole number that fits, or `out` is too short.
     pub fn u32s_into(&self, i: u32, out: &mut [u32]) -> Option<usize> {
         self.decode_u32s(i, out).ok()
     }
@@ -133,7 +144,8 @@ impl<'a> Doc<'a> {
         Ok(written)
     }
 
-    /// The whole encoding of a value as written.
+    /// The whole encoding of a value as written, a string with its quotes.
+    /// Empty past the end of the document.
     pub fn raw(&self, i: u32) -> &'a [u8] {
         let Some(n) = self.node(i) else {
             return &[];
@@ -163,7 +175,8 @@ impl<'a> Doc<'a> {
         }
     }
 
-    /// How many elements an array has, or entries an object.
+    /// How many elements an array has, or entries an object, counted by
+    /// walking the siblings. 0 for anything else.
     pub fn len(&self, i: u32) -> usize {
         match self.kind(i) {
             Some(Kind::Object) => self.children(i).count() / 2,
@@ -171,7 +184,8 @@ impl<'a> Doc<'a> {
         }
     }
 
-    /// Element `n` of an array.
+    /// Element `n` of an array, found by walking `n` siblings. `None` when
+    /// `i` is not an array or has `n` elements or fewer.
     pub fn index(&self, i: u32, n: usize) -> Option<u32> {
         match self.kind(i)? {
             Kind::Array => self.children(i).nth(n),
@@ -192,8 +206,10 @@ impl<'a> Doc<'a> {
         Entries { children }
     }
 
-    /// The value under `key` in object `i`. A linear scan; the last match
-    /// wins when a key repeats.
+    /// The value under `key` in object `i`, compared after decoding escapes.
+    /// Every entry is scanned, since the last match wins when a key repeats,
+    /// so a lookup costs the whole object. `None` when `i` is not an object
+    /// or has no such key.
     pub fn get(&self, i: u32, key: &str) -> Option<u32> {
         self.entries(i)
             .filter(|&(k, _)| self.text(k).is_some_and(|t| t.eq_str(key)))
@@ -201,18 +217,23 @@ impl<'a> Doc<'a> {
             .map(|(_, v)| v)
     }
 
+    /// [`Doc::get`] then [`Doc::text`].
     pub fn get_text(&self, i: u32, key: &str) -> Option<Text<'a>> {
         self.text(self.get(i, key)?)
     }
 
+    /// [`Doc::get`] then [`Doc::str`], so a value with escapes reads as
+    /// `None`, the same as a missing key. [`Doc::get_text`] reads it.
     pub fn get_str(&self, i: u32, key: &str) -> Option<&'a str> {
         self.str(self.get(i, key)?)
     }
 
+    /// [`Doc::get`] then [`Doc::i64`].
     pub fn get_i64(&self, i: u32, key: &str) -> Option<i64> {
         self.i64(self.get(i, key)?)
     }
 
+    /// [`Doc::get`] then [`Doc::bool`].
     pub fn get_bool(&self, i: u32, key: &str) -> Option<bool> {
         self.bool(self.get(i, key)?)
     }

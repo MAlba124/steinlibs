@@ -1,5 +1,6 @@
 #![doc = include_str!("../README.md")]
 #![no_std]
+#![warn(missing_docs)]
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used, clippy::panic))]
 
 #[cfg(test)]
@@ -64,6 +65,7 @@ pub struct Span {
 }
 
 impl Span {
+    /// No bytes at the start of the source.
     pub const EMPTY: Span = Span { at: 0, len: 0 };
 
     /// The offset of the first byte in the source.
@@ -92,15 +94,25 @@ impl Span {
     }
 }
 
+/// The kinds of value in the JSON grammar. The grammar is fixed, so this
+/// list is complete and may be matched exhaustively.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Kind {
+    /// `null`.
     Null,
+    /// `false`.
     False,
+    /// `true`.
     True,
+    /// A number literal, kept as written and read by [`Doc::number`] and
+    /// the typed readers.
     Number,
+    /// A string, read by [`Doc::text`].
     String,
+    /// An array. Its children are its elements.
     Array,
+    /// An object. Its children are its keys and values in turn.
     Object,
 }
 
@@ -117,6 +129,7 @@ pub struct Node {
 const _: () = assert!(core::mem::size_of::<Node>() == 16);
 
 impl Node {
+    /// A `null` with an empty span, to fill a node slice before a parse.
     pub const EMPTY: Node = Node {
         kind: Kind::Null,
         escaped: false,

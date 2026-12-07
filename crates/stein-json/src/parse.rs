@@ -15,7 +15,8 @@ use crate::doc::Doc;
 use crate::text;
 use crate::{ErrorKind, JsonError, Kind, Node, Span};
 
-/// Deepest nesting accepted. Sway's tree is a dozen deep at most.
+/// Deepest nesting accepted. The open containers live on a fixed stack
+/// of this many entries, and one more is [`ErrorKind::TooDeep`].
 pub const MAX_DEPTH: usize = 128;
 
 /// How many nodes `src` needs, so the caller can size the slice.

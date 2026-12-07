@@ -22,6 +22,7 @@ impl fmt::Display for TooLong {
 impl core::error::Error for TooLong {}
 
 impl Text<'static> {
+    /// The empty string.
     pub const EMPTY: Text<'static> = Text {
         raw: "",
         escaped: false,
@@ -43,6 +44,8 @@ impl<'a> Text<'a> {
         self.raw
     }
 
+    /// It holds at least one escape, so [`Text::as_str`] is `None` and
+    /// [`Text::get`] decodes into the buffer.
     pub fn is_escaped(&self) -> bool {
         self.escaped
     }
