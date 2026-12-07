@@ -540,8 +540,9 @@ pub enum Op {
 }
 
 /// The backend a queue runs on. Every variant exists on every target, one a target lacks
-/// fails to start.
+/// fails to start. More backends may come, so a match needs a wildcard arm.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Backend {
     /// Readiness, emulating completion. Linux.
     Epoll,
@@ -560,8 +561,10 @@ impl Backend {
     pub const READINESS: Backend = Backend::Kqueue;
 }
 
-/// How a ring was set up.
+/// How a ring was set up. A newer kernel feature may add a setup, so a match needs a
+/// wildcard arm.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RingFlags {
     /// Not a ring.
     None,
@@ -573,8 +576,10 @@ pub enum RingFlags {
     Plain,
 }
 
-/// The backend [`Queue::new`] asks for.
+/// The backend [`Queue::new`] asks for. Grows with [`Backend`], so a match needs a
+/// wildcard arm.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Want {
     /// The ring, else `epoll`. `kqueue` on Apple targets.
     Any,
@@ -650,6 +655,7 @@ impl core::fmt::Debug for Refused {
 
 /// A close that never reached the queue, returning the descriptor.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct CloseRefused {
     /// The descriptor, still open and the caller's again.
     pub fd: OwnedFd,

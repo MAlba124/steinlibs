@@ -4,7 +4,6 @@
 use std::os::fd::RawFd;
 
 use io_uring::IoUring;
-use stein_io::Buf;
 use stein_io::driver::{Backend, Io, RingFlags, Storage};
 use stein_io::op::Completion;
 use stein_io::queue::{Cqe, Owned, Queue, Setup, Want};
@@ -66,7 +65,7 @@ fn touch(io: &mut Io) {
         held.push(b);
     }
     for id in held {
-        io.release(Buf { id, len: 0 });
+        io.release(id);
     }
 }
 

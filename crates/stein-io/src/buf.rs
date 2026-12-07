@@ -57,9 +57,11 @@ impl BufId {
     }
 }
 
-/// A buffer the caller holds, from a completion. `len` is how much the kernel wrote.
+/// A buffer the caller holds, from a completion. `len` is how much the kernel wrote. Only
+/// the driver makes one, a [`BufId`] from [`crate::Io::alloc`] goes back by itself.
 #[must_use = "a buffer neither released nor handed to an operation is lost to the arena"]
 #[derive(Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Buf {
     /// The buffer, to read with [`crate::Io::filled`] and hand back with
     /// [`crate::Io::release`] or to another operation.
