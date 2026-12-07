@@ -10,7 +10,7 @@ use std::vec::Vec;
 
 use super::corpus::{self, Rng};
 use crate::oracle;
-use crate::{ErrorKind, Node, count, parse, parse_vec};
+use crate::{ErrorKind, Node, count, parse};
 
 fn shown(src: &[u8]) -> String {
     let s = String::from_utf8_lossy(&src[..src.len().min(120)]);
@@ -32,13 +32,22 @@ fn same(src: &[u8]) {
     let ra = oracle::parse(src, &mut a);
     let rb = parse(src, &mut b).map(|d| d.nodes().len());
     assert_eq!(rb, ra, "parse of {}", shown(src));
-    let mut v = Vec::new();
-    let rv = parse_vec(src, &mut v).map(|d| d.nodes().len());
-    assert_eq!(rv, ra, "parse_vec of {}", shown(src));
     if let Ok(n) = ra {
         assert_eq!(want, Ok(n));
         assert!(a[..n] == b[..n], "nodes of {}", shown(src));
-        assert!(v[..n] == a[..n], "vec nodes of {}", shown(src));
+    }
+    #[cfg(feature = "alloc")]
+    same_vec(src, ra, &a);
+}
+
+/// `parse_vec` gives the oracle's result `ra` and nodes `want`.
+#[cfg(feature = "alloc")]
+fn same_vec(src: &[u8], ra: Result<usize, crate::JsonError>, want: &[Node]) {
+    let mut v = Vec::new();
+    let rv = crate::parse_vec(src, &mut v).map(|d| d.nodes().len());
+    assert_eq!(rv, ra, "parse_vec of {}", shown(src));
+    if let Ok(n) = ra {
+        assert!(v[..n] == want[..n], "vec nodes of {}", shown(src));
     }
 }
 

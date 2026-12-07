@@ -227,6 +227,7 @@ fn too_few_nodes_is_an_error_not_a_panic() {
 }
 
 #[test]
+#[cfg(feature = "alloc")]
 fn a_vector_is_storage_and_the_doc_is_the_document() {
     let mut nodes = Vec::new();
     let d = parse_vec(br#"{"a":[1,2,3],"b":"x"}"#, &mut nodes).unwrap();
@@ -244,6 +245,7 @@ fn a_vector_is_storage_and_the_doc_is_the_document() {
 }
 
 #[test]
+#[cfg(feature = "alloc")]
 fn token_arrays_decode_to_u32s() {
     let src =
         br#"{"data":[0,7,12,4294967295,3],"bad":[1,-2],"frac":[1.5],"big":[4294967296],"s":["1"]}"#;
@@ -268,6 +270,7 @@ fn token_arrays_decode_to_u32s() {
 }
 
 #[test]
+#[cfg(feature = "alloc")]
 fn a_failed_u32s_keeps_only_what_it_decoded() {
     let mut nodes = Vec::new();
     let mut out = vec![9, 9, 9];

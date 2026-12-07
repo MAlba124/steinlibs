@@ -28,6 +28,11 @@ stein-arena.workspace = true
 [[bench]]
 name = "json"
 harness = false
+required-features = ["alloc"]
+
+[[test]]
+name = "alloc"
+required-features = ["alloc"]
 
 [lints]
 workspace = true
