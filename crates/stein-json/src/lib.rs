@@ -123,11 +123,28 @@ impl Node {
 /// What went wrong, and the byte it went wrong at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct JsonError {
-    pub kind: ErrorKind,
-    pub at: u32,
+    kind: ErrorKind,
+    at: u32,
 }
 
+impl JsonError {
+    /// What went wrong.
+    #[inline]
+    pub const fn kind(&self) -> ErrorKind {
+        self.kind
+    }
+
+    /// The offset into the input of the byte the parse stopped at. For
+    /// [`ErrorKind::TooLarge`] it is 0.
+    #[inline]
+    pub const fn at(&self) -> u32 {
+        self.at
+    }
+}
+
+/// Why a parse failed. New kinds may be added in a minor release.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ErrorKind {
     /// The input ended inside a value.
     Truncated,

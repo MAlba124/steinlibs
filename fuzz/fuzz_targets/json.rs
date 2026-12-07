@@ -44,7 +44,7 @@ fn short(src: &[u8], n: usize) {
         let ra = oracle::parse(src, &mut a);
         let rb = parse(src, &mut b).map(|d| d.nodes().len());
         assert_eq!(rb, ra, "{len} of {n} nodes");
-        assert_eq!(ra.map_err(|e| e.kind), Err(ErrorKind::TooManyNodes));
+        assert_eq!(ra.map_err(|e| e.kind()), Err(ErrorKind::TooManyNodes));
     }
 }
 
