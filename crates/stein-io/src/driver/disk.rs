@@ -223,7 +223,9 @@ impl Io {
         Ok(id)
     }
 
-    /// Completes with a buffer [`crate::file::meta`] decodes. Follows symlinks.
+    /// Completes with a buffer [`crate::file::meta`] decodes. Follows symlinks. The result
+    /// lands before the path in one buffer, so buffers of [`queue::STATX_LEN`] bytes or less
+    /// are [`IoError::TooLong`].
     pub fn stat(&mut self, path: &[u8]) -> Result<OpId, IoError> {
         self.call(|io| io.stat_in(path))
     }
@@ -585,10 +587,17 @@ impl Io {
         Ok(id)
     }
 
-    /// Caller-held buffer with NUL-terminated `path` at `at`.
+    /// Caller-held buffer with NUL-terminated `path` at `at`. [`IoError::TooLong`] when a
+    /// buffer has no room past `at` even for the NUL, whatever the path.
     fn path_buf(&mut self, path: &[u8], at: u32) -> Result<BufId, IoError> {
         let start = at as usize;
-        let max = (self.bufs.size() as usize).saturating_sub(start + 1);
+        let size = self.bufs.size() as usize;
+        let Some(max) = size.checked_sub(start + 1) else {
+            return Err(IoError::TooLong {
+                len: start + 1,
+                max: size,
+            });
+        };
         if path.len() > max {
             return Err(IoError::PathTooLong {
                 len: path.len(),

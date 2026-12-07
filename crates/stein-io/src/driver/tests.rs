@@ -1005,9 +1005,21 @@ fn check_a_path_too_long_for_a_buffer_is_refused(back: Backend) {
         io.open(&long),
         Err(IoError::PathTooLong { len: 100, .. })
     ));
-    // Stat also holds the statx struct, so its limit is lower.
-    assert!(matches!(io.stat(b"/tmp"), Err(IoError::PathTooLong { .. })));
     assert_eq!(io.bufs().available(), 4, "a refused path kept its buffer");
+}
+
+/// A stat's buffer holds the statx result before the path, so one without that room is
+/// refused for its size whatever the path, and keeps its buffer.
+fn check_a_stat_on_buffers_without_statx_room_is_refused(back: Backend) {
+    driver!(io, back, ops = 8, bufs = 4, size = 64);
+    for path in [&b""[..], b"/tmp"] {
+        let refused = io.stat(path);
+        assert!(
+            matches!(refused, Err(IoError::TooLong { max: 64, .. })),
+            "{back:?} {path:?} {refused:?}"
+        );
+    }
+    assert_eq!(io.bufs().available(), 4, "a refused stat kept its buffer");
 }
 
 fn check_a_directory_opens_and_lists(back: Backend) {
@@ -1116,6 +1128,13 @@ fn stat_reports_what_a_path_is() {
 fn a_path_too_long_for_a_buffer_is_refused() {
     for b in backends() {
         check_a_path_too_long_for_a_buffer_is_refused(b);
+    }
+}
+
+#[test]
+fn a_stat_on_buffers_without_statx_room_is_refused() {
+    for b in backends() {
+        check_a_stat_on_buffers_without_statx_room_is_refused(b);
     }
 }
 
