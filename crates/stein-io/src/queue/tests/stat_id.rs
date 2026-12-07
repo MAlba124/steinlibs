@@ -6,7 +6,7 @@ use rustix::fs::FileType;
 use std::os::unix::fs::MetadataExt as _;
 
 /// The device number std reports, from statx's halves.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn dev_of(sx: &Statx) -> u64 {
     rustix::fs::makedev(sx.stx_dev_major, sx.stx_dev_minor)
 }
@@ -47,8 +47,8 @@ fn a_descriptor_stat_carries_its_identity_and_mount(want: Want) {
         assert_ne!(sx.stx_mask & StatxFlags::MNT_ID.bits(), 0, "{want:?}");
         assert_eq!(sx.stx_mnt_id, direct.stx_mnt_id, "{want:?}");
     }
-    // No mount id on Darwin, so none is claimed.
-    #[cfg(target_vendor = "apple")]
+    // No mount id on Darwin or from Android's `fstat`, so none is claimed.
+    #[cfg(any(target_vendor = "apple", target_os = "android"))]
     assert_eq!(sx.stx_mask & STATX_MNT_ID, 0, "{want:?}");
     assert_eq!(sx.stx_mtime.tv_sec, md.mtime(), "{want:?}");
 

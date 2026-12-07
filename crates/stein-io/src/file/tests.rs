@@ -94,7 +94,7 @@ fn serialize_carries_the_identity_and_the_mount() {
 }
 
 /// A device number with every part set. Darwin's major is 8 bits, its minor 24.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 const DEV: (u32, u32) = (0x1234_5678, 0x9abc_def0);
 #[cfg(target_vendor = "apple")]
 const DEV: (u32, u32) = (0xab, 0xcd_ef01);

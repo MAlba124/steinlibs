@@ -15,19 +15,19 @@ fn direct(io: &Io, fd: RawFd) -> FileMeta {
     file::from_statx(&rustix::fs::statx(f, "", AtFlags::EMPTY_PATH, ASKED).expect("statx"))
 }
 
-/// The meta a direct `fstat` of an owned `fd` gives.
-#[cfg(target_vendor = "apple")]
+/// The meta a direct `fstat` of an owned `fd` gives, as Darwin and Android stat one.
+#[cfg(any(target_vendor = "apple", target_os = "android"))]
 fn direct(io: &Io, fd: RawFd) -> FileMeta {
     file::stat_now(io.fd(fd).expect("owned")).expect("fstat")
 }
 
-/// Every kernel since 5.8 gives a mount id, Darwin never does.
+/// Every kernel since 5.8 gives a mount id, Darwin and Android's `fstat` never do.
 fn mount_as_expected(m: &FileMeta) -> bool {
     m.mnt_id.is_some() == cfg!(target_os = "linux")
 }
 
-/// `O_PATH` on Linux. Darwin has none, a plain read-only open stands in.
-#[cfg(target_os = "linux")]
+/// `O_PATH` on Linux and Android. Darwin has none, a plain read-only open stands in.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 const DIR_FLAGS: OFlags = OFlags::PATH.union(OFlags::DIRECTORY);
 #[cfg(target_vendor = "apple")]
 const DIR_FLAGS: OFlags = OFlags::RDONLY.union(OFlags::DIRECTORY);

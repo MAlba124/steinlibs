@@ -123,7 +123,7 @@ both!(
     #[cfg(target_os = "linux")]
     a_splice_moves_bytes_through_a_pipe,
     a_file_is_reserved_and_cut,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     a_file_past_four_gib_keeps_its_offsets,
     a_socket_option_is_set,
     a_ring_from_the_store_takes_receives,
@@ -1182,8 +1182,12 @@ fn a_file_is_reserved_and_cut(want: Want) {
 }
 
 /// Four GiB and one byte, past a 32-bit `off_t`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 const PAST_FOUR_GIB: u64 = (1 << 32) + 1;
 
+/// Fails on a 32-bit target whose readiness calls take a 32-bit `off_t`. A 64-bit one
+/// passes either way, so run it on one, i686 say.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn a_file_past_four_gib_keeps_its_offsets(want: Want) {
     use std::os::unix::fs::FileExt;
     let p = tmp("large", want);

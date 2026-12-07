@@ -126,8 +126,8 @@ fn every_control_message_is_walked() {
     assert_eq!(controls(&[]).count(), 0);
 }
 
-/// The family of a `sockaddr_in`, a `u16` on Linux.
-#[cfg(target_os = "linux")]
+/// The family of a `sockaddr_in`, a `u16` on Linux and Android.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn family(name: &mut [u8; 16]) {
     name[..2].copy_from_slice(&(libc::AF_INET as u16).to_ne_bytes());
 }

@@ -11,7 +11,7 @@ fn pair(kind: SocketType) -> (OwnedFd, OwnedFd) {
 }
 
 /// A local socket keeping record bounds. Darwin has no `SEQPACKET` there.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 const RECORDS: SocketType = SocketType::SEQPACKET;
 #[cfg(target_vendor = "apple")]
 const RECORDS: SocketType = SocketType::DGRAM;
