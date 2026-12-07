@@ -10,6 +10,8 @@ documentation = "https://docs.rs/stein-io"
 readme = "README.md"
 keywords = ["io-uring", "epoll", "kqueue", "async-io", "completion"]
 categories = ["asynchronous", "network-programming", "filesystem", "os::linux-apis", "os::unix-apis"]
+# Only what builds, tests and documents the crate ships, never an untracked note.
+include = ["/src/**/*.rs", "/tests/**/*.rs", "/examples/**/*.rs", "/benches/**/*.rs", "/README.md", "/LICENSE"]
 
 [features]
 default = ["driver"]
