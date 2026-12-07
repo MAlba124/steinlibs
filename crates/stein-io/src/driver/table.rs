@@ -36,6 +36,11 @@ impl Table {
         self.slots.len()
     }
 
+    /// Slots whose generation ran out, neither live nor free.
+    pub(super) fn retired(&self) -> usize {
+        self.slots.len() - self.free_len as usize - self.live as usize
+    }
+
     /// `None` when full.
     pub(super) fn insert(&mut self, op: Op) -> Option<OpId> {
         if self.free_len == 0 {

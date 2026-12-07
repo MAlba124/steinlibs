@@ -56,6 +56,15 @@ Dropping a `Queue` or an `Io` with operations in flight cancels them and waits u
 seconds for the kernel to let go. If it does not, the memory it may still touch is leaked
 on purpose rather than freed.
 
+## Design choices
+
+These are deliberate, and each has a cost the user should know about.
+
+- Operation slots retire. A driver slot serves 2^31 operations and a queue slot 2^32,
+  then each retires for good, so an id or key that old never names a new operation. A
+  long running process loses capacity slowly. `Io::retired_ops` and
+  `Queue::retired_slots` count what is lost, and only a new driver or queue gets it back.
+
 The minimum supported Rust version is 1.100.
 
 Licensed under the MIT license, see `LICENSE`.

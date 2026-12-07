@@ -72,6 +72,16 @@ struct Span {
     writes: bool,
 }
 
+/// The driver. Owns an arena of equal buffers, an operation table and the descriptors it
+/// is given, over a [`Queue`].
+///
+/// Each slot of the operation table serves 2^31 operations, then retires for good, so an
+/// [`OpId`] from 2^31 uses ago never names a new operation. This is deliberate. A table of
+/// `n` slots with at most `peak` operations in flight runs about `(n - peak) * 2^31`
+/// operations before an [`IoError::OpsFull`] comes from lost slots rather than load. With
+/// 1000 slots and 100 in flight that is 61 years at a thousand operations per second and
+/// 22 days at a million. [`Io::retired_ops`] counts the lost slots, and only a new driver
+/// gets them back.
 pub struct Io {
     /// Drained by the drop below before any field goes. The ring's kernel context may
     /// outlive the queue through a dup of its fd, [`Io::mailbox`] hands one out, but once
@@ -330,6 +340,13 @@ impl Io {
     /// Excludes ops whose completion is queued but not yet taken.
     pub fn in_flight(&self) -> usize {
         self.ops.len() - self.retired
+    }
+
+    /// Operation slots that served their 2^31 operations and are gone for good, see
+    /// [`Io`]. An [`IoError::OpsFull`] while this is above zero may be lost capacity
+    /// rather than load.
+    pub fn retired_ops(&self) -> usize {
+        self.ops.retired()
     }
 
     /// False for completed, cancelled, or unknown ops.

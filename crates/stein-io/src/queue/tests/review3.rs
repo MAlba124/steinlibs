@@ -164,6 +164,7 @@ fn a_slot_retires_when_its_generation_runs_out(want: Want) {
     assert_eq!(key.generation(), u32::MAX);
     assert_eq!(wait(&mut q, 1, &mut Vec::new()).res, 0);
     assert_eq!(q.room(), 0, "{want:?} a retired slot counted as room");
+    assert_eq!(q.retired_slots(), 1, "{want:?} the retired slot is counted");
     let again = q.push(Op::Nop, 2);
     assert!(
         matches!(again, Err(IoError::OpsFull)),

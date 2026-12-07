@@ -716,6 +716,13 @@ impl Queue {
         self.slots.len() - self.live as usize - self.retired as usize
     }
 
+    /// Slots that served their 2^32 operations and are gone for good, as a reuse would
+    /// let a [`Key`] that old name a new operation. Not counted in [`Queue::room`], and
+    /// only a new queue gets them back.
+    pub fn retired_slots(&self) -> usize {
+        self.retired as usize
+    }
+
     /// Presize the readiness watch table for descriptors below `n`, which also lets a queue
     /// made without one wait on descriptors. No-op on the ring.
     pub fn reserve_fds(&mut self, n: usize) {
