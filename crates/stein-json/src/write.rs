@@ -8,7 +8,7 @@
 
 use core::fmt;
 
-use fearless_simd::{Simd, SimdBase, dispatch, u8x32};
+use fearless_simd::{Level, Simd, SimdBase, dispatch, u8x32};
 
 /// The output buffer is full.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,8 +26,14 @@ impl core::error::Error for Full {}
 /// Quotes, backslashes and control bytes are escaped, everything else
 /// goes as it is.
 pub fn string(out: &mut [u8], at: usize, s: &str) -> Result<usize, Full> {
+    string_at(crate::simd_level(), out, at, s)
+}
+
+/// [`string`] at `level`.
+#[inline]
+pub(crate) fn string_at(level: Level, out: &mut [u8], at: usize, s: &str) -> Result<usize, Full> {
     let n = put(out, at, b"\"")?;
-    let n = dispatch!(crate::simd_level(), simd => body(simd, out, n, s.as_bytes()))?;
+    let n = dispatch!(level, simd => body(simd, out, n, s.as_bytes()))?;
     emit(out, n, b"\"")
 }
 
@@ -185,35 +191,42 @@ mod tests {
     }
 
     /// Escapes on every lane offset of long strings, against a byte loop,
-    /// into a buffer exactly as large as needed and one byte short.
+    /// into a buffer exactly as large as needed and one byte short, at
+    /// every SIMD level the host runs and the scalar fallback.
     #[test]
     fn long_strings_match_the_byte_form() {
-        for len in [0usize, 1, 31, 32, 33, 63, 64, 65, 100, 1000] {
-            for at in (0..len.min(70)).chain(len.saturating_sub(3)..len) {
-                for bad in ['"', '\\', '\n', '\u{1}', '\u{1f}', 'é'] {
-                    let mut s: String = "x".repeat(len);
-                    s.replace_range(at..at + 1, &String::from(bad));
-                    let want = byte_form(&s);
-                    let mut out = vec![0u8; want.len()];
-                    let n = string(&mut out, 0, &s).unwrap();
-                    assert_eq!(&out[..n], want.as_bytes(), "{len} {at} {bad:?}");
-                    assert_eq!(string(&mut out[..n - 1], 0, &s), Err(Full));
+        for level in crate::test_levels() {
+            for len in [0usize, 1, 31, 32, 33, 63, 64, 65, 100, 1000] {
+                for at in (0..len.min(70)).chain(len.saturating_sub(3)..len) {
+                    for bad in ['"', '\\', '\n', '\u{1}', '\u{1f}', 'é'] {
+                        let mut s: String = "x".repeat(len);
+                        s.replace_range(at..at + 1, &String::from(bad));
+                        let want = byte_form(&s);
+                        let mut out = vec![0u8; want.len()];
+                        let n = string_at(level, &mut out, 0, &s).unwrap();
+                        let at_level = std::format!("{level:?} {len} {at} {bad:?}");
+                        assert_eq!(&out[..n], want.as_bytes(), "{at_level}");
+                        let short = string_at(level, &mut out[..n - 1], 0, &s);
+                        assert_eq!(short, Err(Full), "{at_level}");
+                    }
                 }
             }
         }
     }
 
-    /// Escapes packed as densely as they come, at every offset.
+    /// Escapes packed as densely as they come, at every offset and level.
     #[test]
     fn dense_escapes_match_the_byte_form() {
-        for start in 0..40 {
-            let s: String = (0..90)
-                .map(|i| if (i + start) % 3 == 0 { '"' } else { 'a' })
-                .collect();
-            let want = byte_form(&s);
-            let mut out = vec![0u8; want.len() + 40];
-            let n = string(&mut out, 7, &s).unwrap();
-            assert_eq!(&out[7..n], want.as_bytes(), "{start}");
+        for level in crate::test_levels() {
+            for start in 0..40 {
+                let s: String = (0..90)
+                    .map(|i| if (i + start) % 3 == 0 { '"' } else { 'a' })
+                    .collect();
+                let want = byte_form(&s);
+                let mut out = vec![0u8; want.len() + 40];
+                let n = string_at(level, &mut out, 7, &s).unwrap();
+                assert_eq!(&out[7..n], want.as_bytes(), "{level:?} {start}");
+            }
         }
     }
 

@@ -9,7 +9,7 @@
 //!
 //! Nodes go to a `Sink`: a counter, a fixed slice, or a growing `Vec`.
 
-use fearless_simd::{Simd, SimdBase, dispatch, u8x32};
+use fearless_simd::{Level, Simd, SimdBase, dispatch, u8x32};
 
 use crate::doc::Doc;
 use crate::text;
@@ -20,12 +20,28 @@ pub const MAX_DEPTH: usize = 128;
 
 /// How many nodes `src` needs, so the caller can size the slice.
 pub fn count(src: &[u8]) -> Result<usize, JsonError> {
-    run(src, Count { len: 0 }).map(|s| s.len)
+    count_at(crate::simd_level(), src)
+}
+
+/// [`count`] at `level`.
+#[inline]
+pub(crate) fn count_at(level: Level, src: &[u8]) -> Result<usize, JsonError> {
+    run(level, src, Count { len: 0 }).map(|s| s.len)
 }
 
 /// Parse a whole document into `nodes`.
 pub fn parse<'a>(src: &'a [u8], nodes: &'a mut [Node]) -> Result<Doc<'a>, JsonError> {
-    let sink = run(src, Fixed { nodes, len: 0 })?;
+    parse_at(crate::simd_level(), src, nodes)
+}
+
+/// [`parse`] at `level`.
+#[inline]
+pub(crate) fn parse_at<'a>(
+    level: Level,
+    src: &'a [u8],
+    nodes: &'a mut [Node],
+) -> Result<Doc<'a>, JsonError> {
+    let sink = run(level, src, Fixed { nodes, len: 0 })?;
     let len = sink.len;
     let nodes: &'a [Node] = sink.nodes;
     Ok(Doc::new(src, &nodes[..len]))
@@ -41,17 +57,27 @@ pub fn parse_vec<'a>(
     src: &'a [u8],
     nodes: &'a mut alloc::vec::Vec<Node>,
 ) -> Result<Doc<'a>, JsonError> {
-    let sink = run(src, Grow { nodes, len: 0 })?;
+    parse_vec_at(crate::simd_level(), src, nodes)
+}
+
+/// [`parse_vec`] at `level`.
+#[cfg(feature = "alloc")]
+#[inline]
+pub(crate) fn parse_vec_at<'a>(
+    level: Level,
+    src: &'a [u8],
+    nodes: &'a mut alloc::vec::Vec<Node>,
+) -> Result<Doc<'a>, JsonError> {
+    let sink = run(level, src, Grow { nodes, len: 0 })?;
     let len = sink.len;
     let nodes: &'a [Node] = sink.nodes;
     Ok(Doc::new(src, &nodes[..len]))
 }
 
-fn run<K: Sink>(src: &[u8], sink: K) -> Result<K, JsonError> {
+fn run<K: Sink>(level: Level, src: &[u8], sink: K) -> Result<K, JsonError> {
     if src.len() > u32::MAX as usize {
         return Err(err(ErrorKind::TooLarge, 0));
     }
-    let level = crate::simd_level();
     dispatch!(level, simd => Parser::new(simd, src, sink).run())
 }
 

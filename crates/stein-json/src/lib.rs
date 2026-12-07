@@ -35,6 +35,27 @@ pub(crate) fn simd_level() -> Level {
     Level::try_detect().unwrap_or_else(Level::baseline)
 }
 
+/// Every level this host can run, best first, then the scalar fallback,
+/// each normalised so a dispatch on it runs that level and no better one.
+#[cfg(test)]
+pub(crate) fn test_levels() -> std::vec::Vec<Level> {
+    let detected = simd_level();
+    let mut levels = std::vec::Vec::new();
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        levels.extend(detected.as_avx512().map(Level::Avx512));
+        levels.extend(detected.as_avx2().map(Level::Avx2));
+        levels.extend(detected.as_sse4_2().map(Level::Sse4_2));
+        levels.extend(detected.as_sse2().map(Level::Sse2));
+    }
+    #[cfg(target_arch = "aarch64")]
+    levels.extend(detected.as_neon().map(Level::Neon));
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    levels.extend(detected.as_wasm_simd128().map(Level::WasmSimd128));
+    levels.push(Level::fallback());
+    levels
+}
+
 /// A range of the source. `u32` keeps a [`Node`] at sixteen bytes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Span {

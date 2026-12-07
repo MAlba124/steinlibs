@@ -28,6 +28,8 @@ oracle = []
 fearless_simd = { version = "1.1", default-features = false, features = ["libm"] }
 
 [dev-dependencies]
+# Level::fallback, so the tests run the scalar lanes too.
+fearless_simd = { version = "1.1", default-features = false, features = ["libm", "force_support_fallback"] }
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 stein-arena.workspace = true
 

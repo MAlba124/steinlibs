@@ -5,12 +5,19 @@
 //! to put every kind of trouble on every lane offset.
 
 use std::string::String;
+use std::sync::LazyLock;
 use std::vec;
 use std::vec::Vec;
 
+use fearless_simd::Level;
+
 use super::corpus::{self, Rng};
 use crate::oracle;
-use crate::{ErrorKind, Node, count, parse};
+use crate::parse::{count_at, parse_at};
+use crate::{ErrorKind, Node};
+
+/// Every SIMD level the host runs and the scalar fallback.
+static LEVELS: LazyLock<Vec<Level>> = LazyLock::new(crate::test_levels);
 
 fn shown(src: &[u8]) -> String {
     let s = String::from_utf8_lossy(&src[..src.len().min(120)]);
@@ -21,37 +28,46 @@ fn shown(src: &[u8]) -> String {
     }
 }
 
-/// Every entry point agrees with the oracle on `src`.
+/// Every entry point at every level agrees with the oracle on `src`.
 fn same(src: &[u8]) {
     let want = oracle::count(src);
-    assert_eq!(count(src), want, "count of {}", shown(src));
     // A node takes at least one byte, so this always holds them all.
     let cap = src.len() + 1;
     let mut a = vec![Node::EMPTY; cap];
     let mut b = vec![Node::EMPTY; cap];
     let ra = oracle::parse(src, &mut a);
-    let rb = parse(src, &mut b).map(|d| d.nodes().len());
-    assert_eq!(rb, ra, "parse of {}", shown(src));
     if let Ok(n) = ra {
         assert_eq!(want, Ok(n));
-        assert!(a[..n] == b[..n], "nodes of {}", shown(src));
     }
-    #[cfg(feature = "alloc")]
-    same_vec(src, ra, &a);
+    for &level in LEVELS.iter() {
+        let counted = count_at(level, src);
+        assert_eq!(counted, want, "count at {level:?} of {}", shown(src));
+        let rb = parse_at(level, src, &mut b).map(|d| d.nodes().len());
+        assert_eq!(rb, ra, "parse at {level:?} of {}", shown(src));
+        if let Ok(n) = ra {
+            assert!(a[..n] == b[..n], "nodes at {level:?} of {}", shown(src));
+        }
+        #[cfg(feature = "alloc")]
+        same_vec(level, src, ra, &a);
+    }
 }
 
-/// `parse_vec` gives the oracle's result `ra` and nodes `want`.
+/// `parse_vec` at `level` gives the oracle's result `ra` and nodes `want`.
 #[cfg(feature = "alloc")]
-fn same_vec(src: &[u8], ra: Result<usize, crate::JsonError>, want: &[Node]) {
+fn same_vec(level: Level, src: &[u8], ra: Result<usize, crate::JsonError>, want: &[Node]) {
     let mut v = Vec::new();
-    let rv = crate::parse_vec(src, &mut v).map(|d| d.nodes().len());
-    assert_eq!(rv, ra, "parse_vec of {}", shown(src));
+    let rv = crate::parse::parse_vec_at(level, src, &mut v).map(|d| d.nodes().len());
+    assert_eq!(rv, ra, "parse_vec at {level:?} of {}", shown(src));
     if let Ok(n) = ra {
-        assert!(v[..n] == want[..n], "vec nodes of {}", shown(src));
+        assert!(
+            v[..n] == want[..n],
+            "vec nodes at {level:?} of {}",
+            shown(src)
+        );
     }
 }
 
-/// A slice too short fails at the same node either way.
+/// A slice too short fails at the same node either way, at every level.
 fn short(src: &[u8]) {
     let Ok(n) = oracle::count(src) else {
         return;
@@ -63,9 +79,28 @@ fn short(src: &[u8]) {
         let mut a = vec![Node::EMPTY; len];
         let mut b = vec![Node::EMPTY; len];
         let ra = oracle::parse(src, &mut a);
-        let rb = parse(src, &mut b).map(|d| d.nodes().len());
-        assert_eq!(rb, ra, "{len} nodes for {}", shown(src));
         assert_eq!(ra.map_err(|e| e.kind), Err(ErrorKind::TooManyNodes));
+        for &level in LEVELS.iter() {
+            let rb = parse_at(level, src, &mut b).map(|d| d.nodes().len());
+            assert_eq!(rb, ra, "{len} nodes at {level:?} for {}", shown(src));
+        }
+    }
+}
+
+/// Each test level dispatches as itself, so a run at it is not quietly
+/// raised to a better one, and the scalar fallback is among them.
+#[test]
+fn levels_dispatch_as_named() {
+    assert!(LEVELS.last().is_some_and(|level| level.is_fallback()));
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+    assert!(LEVELS.len() >= 2, "a vector level besides the fallback");
+    for &level in LEVELS.iter() {
+        let ran = fearless_simd::dispatch!(level, simd => fearless_simd::Simd::level(simd));
+        assert_eq!(
+            core::mem::discriminant(&ran),
+            core::mem::discriminant(&level),
+            "{level:?} ran as {ran:?}"
+        );
     }
 }
 
