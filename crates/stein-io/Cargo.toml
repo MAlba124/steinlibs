@@ -13,6 +13,11 @@ categories = ["asynchronous", "network-programming", "filesystem", "os::linux-ap
 # Only what builds, tests and documents the crate ships, never an untracked note.
 include = ["/src/**/*.rs", "/tests/**/*.rs", "/examples/**/*.rs", "/benches/**/*.rs", "/README.md", "/LICENSE"]
 
+[package.metadata.docs.rs]
+# Its default extra targets include Windows, where the crate refuses to build. These two
+# show the ring and epoll API and the kqueue one.
+targets = ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"]
+
 [features]
 default = ["driver"]
 # The driver over the queue. Buffers, op table, owned descriptors, file, dir and net helpers.
