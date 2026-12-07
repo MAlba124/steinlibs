@@ -142,6 +142,15 @@ impl core::error::Error for PoolError {}
 /// the columns cannot also hold a `Pool` over them. Rebuilding with [`Pool::new`] empties
 /// the pool, so it is no way to borrow the columns per call. A type that cannot carry `'a`
 /// has to keep the storage higher up, for example in a `main` or an arena that outlives it.
+///
+/// Each slot is used a fixed number of times by design. It hands out about 2^31 live
+/// generations, then retires for good, so no handle is ever issued twice and a stale one
+/// can never name a later value. The pool therefore lasts about `capacity() * 2^31`
+/// inserts, 160 days for 64 slots at 10 000 inserts a second. The free stack is last in
+/// first out, so the busiest slots retire first and `insert` starts to fail while
+/// `len()` is below `capacity()`. [`Pool::retired`] counts retired slots and tells a pool
+/// wearing out from a full one. Retirement survives a rebuild on the same columns. Only
+/// fresh zeroed columns start over, and only when no handle from the old ones survives.
 pub struct Pool<'a, T> {
     slots: &'a mut [Option<T>],
     generations: &'a mut [u32],

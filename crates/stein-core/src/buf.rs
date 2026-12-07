@@ -127,6 +127,13 @@ fn block_size(bytes: usize, blocks: usize) -> Result<usize, BufError> {
     Ok(size)
 }
 
+/// Equal blocks carved from caller storage, each with read and write cursors.
+///
+/// Each block is acquired a fixed number of times by design, about 2^31, then retires
+/// for good like a [`crate::handle::Pool`] slot, so no [`BlockId`] is ever issued twice.
+/// The pool lasts about `total_blocks() * 2^31` acquires. [`BlockPool::retired_blocks`]
+/// tells a pool wearing out from an exhausted one. Retirement survives a rebuild on the
+/// same `meta`.
 pub struct BlockPool<'a> {
     storage: &'a mut [u8],
     meta: &'a mut [BlockMeta],
