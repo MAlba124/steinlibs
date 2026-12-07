@@ -277,8 +277,8 @@ impl Queue {
         self.watches[fd as usize] = Watch::EMPTY;
     }
 
-    /// Whether the poller watches `fd`, for tests of `forget`.
-    #[cfg(test)]
+    /// Whether the poller watches `fd`, for the driver's tests of `forget`.
+    #[cfg(all(test, feature = "driver"))]
     pub(crate) fn is_watched(&self, fd: RawFd) -> bool {
         self.watches.get(fd as usize).is_some_and(|w| w.added)
     }

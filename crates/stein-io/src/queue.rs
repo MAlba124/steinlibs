@@ -1157,6 +1157,7 @@ impl Queue {
 
     /// A [`Queue::link`] is pending or a chain is open or broken, so a call that pushes
     /// nothing must end it. Nothing to end otherwise.
+    #[cfg(feature = "driver")]
     pub(crate) fn chain_pending(&self) -> bool {
         self.link || self.chain != Chain::Closed
     }
@@ -1196,6 +1197,7 @@ impl Queue {
     }
 
     /// Successful pushes that may join a chain, wrapping.
+    #[cfg(feature = "driver")]
     pub(crate) fn pushes(&self) -> u32 {
         self.pushes
     }
