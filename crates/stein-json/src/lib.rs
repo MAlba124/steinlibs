@@ -1,36 +1,4 @@
-//! JSON, RFC 8259, as a flat node table over the caller's bytes.
-//!
-//! ```text
-//! bytes -> parse -> Node[] -> get(root, "name") -> text -> unescape
-//! ```
-//!
-//! A parse walks the input once and writes one [`Node`] per value into a
-//! slice the caller supplies, or with the `alloc` feature a `Vec` it
-//! grows and reuses ([`parse_vec`]), in document order, so a subtree is a
-//! contiguous run and a sibling is one jump. Nothing is copied or decoded
-//! up front: a string is a span of its source between the quotes, a
-//! number the span of its literal. A string with no escapes reads back as
-//! a `&str` into the input; one with escapes is decoded on request into a
-//! buffer the caller passes, or compared in place without one.
-//!
-//! Strict: the whole grammar is checked, strings are UTF-8 with no raw
-//! control bytes and well formed escapes, surrogate pairs included, and
-//! anything after the root value is an error. Nesting is a fixed stack of
-//! [`MAX_DEPTH`], so hostile input is an error rather than a stack overflow.
-//!
-//! [`write`](mod@write) escapes strings the other way, for building small documents.
-//!
-//! Strings, whitespace and number arrays are scanned 32 bytes at a time
-//! through `fearless_simd`, at the level picked once per call, which
-//! puts a document of several megabytes through in a few milliseconds.
-//! With the `std` feature, on by default, the level is the best the CPU
-//! has, detected at run time. Without it the level is the one the target
-//! guarantees at compile time, SSE2 on x86-64 and Neon on aarch64, raised
-//! by `-C target-cpu` or `-C target-feature`, and plain scalar lanes on
-//! targets with no vector unit.
-//!
-//! `no_std`, no `unsafe`, and no allocation without the `alloc` feature.
-
+#![doc = include_str!("../README.md")]
 #![no_std]
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used, clippy::panic))]
 

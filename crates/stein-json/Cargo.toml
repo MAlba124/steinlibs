@@ -1,9 +1,15 @@
 [package]
 name = "stein-json"
+description = "Strict no_std JSON parser into a flat node table over the caller's bytes, scanned with SIMD lanes, plus a string writer"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "JSON as a flat node table over the caller's bytes, scanned by lanes. no_std, no alloc without the alloc feature."
+repository.workspace = true
+rust-version.workspace = true
+documentation = "https://docs.rs/stein-json"
+readme = "README.md"
+keywords = ["json", "parser", "simd", "no-std", "zero-copy"]
+categories = ["parser-implementations", "encoding", "no-std", "no-std::no-alloc"]
 
 [features]
 default = ["std"]
