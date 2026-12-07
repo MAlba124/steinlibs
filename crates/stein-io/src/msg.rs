@@ -74,8 +74,10 @@ pub struct Control<'a> {
     pub data: &'a [u8],
 }
 
-/// A parsed receive buffer, see [`parse`].
+/// A parsed receive buffer, see [`parse`]. More fields may come, so a pattern on it needs
+/// `..`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Msg<'a> {
     /// The received bytes, clamped to the buffer.
     pub payload: &'a [u8],

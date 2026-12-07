@@ -30,8 +30,9 @@ const CHUNK: u32 = 1 << 26;
 /// One tick's wait. A file op always completes, this only bounds a tick.
 const TICK: Duration = Duration::from_secs(1);
 
-/// Why a whole file call failed.
+/// Why a whole file call failed. More reasons may come, so a match needs a wildcard arm.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum WholeError {
     /// The driver itself failed or refused the op.
     Driver(IoError),

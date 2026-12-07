@@ -11,8 +11,10 @@ use crate::queue::Statx;
 /// Bytes of the statx head [`meta`] reads. Ends after `stx_mnt_id` at 144.
 pub const META_LEN: u32 = 152;
 
-/// What a stat says about a file, as [`meta`] reads it.
+/// What a stat says about a file, as [`meta`] reads it. More fields may come, so outside
+/// this crate one is built from [`FileMeta::default`] and its public fields set.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct FileMeta {
     /// Type and permission bits as in `st_mode`.
     pub mode: u16,
