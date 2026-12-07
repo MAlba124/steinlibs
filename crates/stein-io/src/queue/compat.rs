@@ -9,33 +9,45 @@ use core::ops::{BitOr, BitOrAssign};
 pub struct ResolveFlags(u64);
 
 impl ResolveFlags {
+    /// `RESOLVE_NO_XDEV`, the walk stays on the mount of `dir`.
     pub const NO_XDEV: ResolveFlags = ResolveFlags(0x01);
+    /// `RESOLVE_NO_MAGICLINKS`, no `/proc` style magic link is followed.
     pub const NO_MAGICLINKS: ResolveFlags = ResolveFlags(0x02);
+    /// `RESOLVE_NO_SYMLINKS`, no symlink is followed anywhere in the path.
     pub const NO_SYMLINKS: ResolveFlags = ResolveFlags(0x04);
+    /// `RESOLVE_BENEATH`, the walk never leaves `dir`, `EXDEV` if it would.
     pub const BENEATH: ResolveFlags = ResolveFlags(0x08);
+    /// `RESOLVE_IN_ROOT`, `dir` acts as the root, `..` and absolute links stop there.
     pub const IN_ROOT: ResolveFlags = ResolveFlags(0x10);
+    /// `RESOLVE_CACHED`, only a lookup the cache answers, `EAGAIN` otherwise.
     pub const CACHED: ResolveFlags = ResolveFlags(0x20);
 
+    /// No flags, an unrestricted walk.
     pub const fn empty() -> ResolveFlags {
         ResolveFlags(0)
     }
 
+    /// The raw `RESOLVE_*` bits.
     pub const fn bits(self) -> u64 {
         self.0
     }
 
+    /// Flags from raw bits, unknown ones kept.
     pub const fn from_bits_retain(bits: u64) -> ResolveFlags {
         ResolveFlags(bits)
     }
 
+    /// No bit set.
     pub const fn is_empty(self) -> bool {
         self.0 == 0
     }
 
+    /// Every bit of `other` is set.
     pub const fn contains(self, other: ResolveFlags) -> bool {
         self.0 & other.0 == other.0
     }
 
+    /// Any bit of `other` is set.
     pub const fn intersects(self, other: ResolveFlags) -> bool {
         self.0 & other.0 != 0
     }
@@ -59,8 +71,11 @@ impl BitOrAssign for ResolveFlags {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StatxTimestamp {
+    /// Seconds since the epoch.
     pub tv_sec: i64,
+    /// Nanoseconds past `tv_sec`, below one billion.
     pub tv_nsec: u32,
+    /// Padding, zero.
     pub __reserved: i32,
 }
 
@@ -68,27 +83,50 @@ pub struct StatxTimestamp {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Statx {
+    /// `STATX_*` bits of the fields filled, the basic stats and the birth time here,
+    /// never `STATX_MNT_ID`.
     pub stx_mask: u32,
+    /// Preferred I/O block size.
     pub stx_blksize: u32,
+    /// `STATX_ATTR_*` bits, zero here.
     pub stx_attributes: u64,
+    /// Hard links.
     pub stx_nlink: u32,
+    /// Owner's user id.
     pub stx_uid: u32,
+    /// Owner's group id.
     pub stx_gid: u32,
+    /// File type and permission bits, as `st_mode`.
     pub stx_mode: u16,
+    /// Padding, zero.
     pub __spare0: [u16; 1],
+    /// Inode number.
     pub stx_ino: u64,
+    /// Length in bytes.
     pub stx_size: u64,
+    /// 512-byte blocks allocated.
     pub stx_blocks: u64,
+    /// Which `stx_attributes` bits the file system supports, zero here.
     pub stx_attributes_mask: u64,
+    /// Last access.
     pub stx_atime: StatxTimestamp,
+    /// Creation, which Darwin keeps.
     pub stx_btime: StatxTimestamp,
+    /// Last status change.
     pub stx_ctime: StatxTimestamp,
+    /// Last modification.
     pub stx_mtime: StatxTimestamp,
+    /// Major number of the device a device file stands for.
     pub stx_rdev_major: u32,
+    /// Minor number of the device a device file stands for.
     pub stx_rdev_minor: u32,
+    /// Major number of the device holding the file, Darwin's 8-bit major.
     pub stx_dev_major: u32,
+    /// Minor number of the device holding the file, Darwin's 24-bit minor.
     pub stx_dev_minor: u32,
+    /// Mount id, zero here as Darwin has none.
     pub stx_mnt_id: u64,
+    /// Reserved, zero.
     pub __spare3: [u64; 13],
 }
 

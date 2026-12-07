@@ -54,6 +54,7 @@ fn widen(len: CmsgLen) -> usize {
 /// Control message alignment, a `size_t` on Linux and four bytes on Apple targets.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub const CMSG_ALIGN: usize = size_of::<usize>();
+/// Control message alignment, a `size_t` on Linux and four bytes on Apple targets.
 #[cfg(target_vendor = "apple")]
 pub const CMSG_ALIGN: usize = 4;
 
