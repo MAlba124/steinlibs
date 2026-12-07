@@ -4,6 +4,9 @@
 //!
 //! Descriptors are watched edge triggered for both directions with `EPOLLRDHUP`. A
 //! `timerfd` in the set is armed to the earliest deadline, so the epoll fd wakes for it.
+//!
+//! This backend serves the kernels the ring does not start on, those before 5.11 among
+//! them, so a wait never needs `epoll_pwait2`, see [`LONGEST`].
 
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::time::{Duration, Instant};
@@ -16,6 +19,11 @@ use crate::error::IoError;
 
 /// Timer epoll tag, above any fd.
 const TIMER: u64 = u64::MAX;
+/// Longest single wait, `i32::MAX` milliseconds or about 24.8 days. `rustix` refuses a
+/// longer one with `EINVAL` on its libc backend, which Android always uses, and on its raw
+/// backend passes it to `epoll_pwait2`, which kernels before 5.11 lack. A shorter one goes
+/// to `epoll_pwait` or `epoll_wait`, which every kernel this backend serves has.
+const LONGEST: Duration = Duration::from_millis(i32::MAX as u64);
 
 pub(super) struct Poll {
     ep: OwnedFd,
@@ -95,15 +103,48 @@ impl Poll {
     }
 
     /// Wait up to `timeout`, forever for `None`. Returns the events filled and whether the
-    /// timer fired.
+    /// timer fired. A timeout past [`LONGEST`] is a row of waits of at most that.
     pub(super) fn wait(
         &self,
         timeout: Option<Duration>,
         out: &mut [Event; EVENTS],
     ) -> Result<(usize, bool), Errno> {
-        let ts = timeout.map(|d| rustix::time::Timespec {
-            tv_sec: d.as_secs().min(i32::MAX as u64) as _,
-            tv_nsec: d.subsec_nanos() as _,
+        match timeout {
+            Some(far) if far > LONGEST => self.wait_long(far, out),
+            _ => self.wait_once(timeout, out),
+        }
+    }
+
+    /// [`Poll::wait`] past [`LONGEST`], until an event, the timer or the whole timeout.
+    #[cold]
+    fn wait_long(
+        &self,
+        mut left: Duration,
+        out: &mut [Event; EVENTS],
+    ) -> Result<(usize, bool), Errno> {
+        loop {
+            let step = left.min(LONGEST);
+            let began = Instant::now();
+            let got = self.wait_once(Some(step), out)?;
+            if got != (0, false) || step == left {
+                return Ok(got);
+            }
+            left = left.saturating_sub(began.elapsed());
+        }
+    }
+
+    /// One `epoll_wait` of at most [`LONGEST`].
+    fn wait_once(
+        &self,
+        timeout: Option<Duration>,
+        out: &mut [Event; EVENTS],
+    ) -> Result<(usize, bool), Errno> {
+        let ts = timeout.map(|d| {
+            let d = d.min(LONGEST);
+            rustix::time::Timespec {
+                tv_sec: d.as_secs() as _,
+                tv_nsec: d.subsec_nanos() as _,
+            }
         });
         let mut events = [core::mem::MaybeUninit::<epoll::Event>::uninit(); EVENTS];
         let (got, _) = epoll::wait(&self.ep, &mut events[..], ts.as_ref())?;

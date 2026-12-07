@@ -9,6 +9,11 @@ x86 and ARM among them, build on `epoll` alone, unless built with
 `RUSTFLAGS=--cfg=io_uring_skip_arch_check` to take that crate's bindings as they are. Tables are sized at start, and pushing and reaping an
 operation allocates nothing.
 
+The ring needs kernel 5.11, an older kernel gets `epoll`. Its waits use only `epoll_wait`
+and `epoll_pwait`, which every kernel with `epoll` has, cutting a wait past about 24.8 days
+into several. An operation that needs a newer call, `openat2` or `statx` say, fails there
+with `ENOSYS`.
+
 Two layers:
 
 - `queue::Queue`, always built: a slot queue that owns no buffers. The caller pushes a
