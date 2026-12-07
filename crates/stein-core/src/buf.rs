@@ -1,7 +1,8 @@
 //! Fixed-size block pool over caller-supplied storage.
 //!
 //! Block generations follow [`crate::handle`], even free, odd held, retired at the top,
-//! so a copied id refuses to release a block it no longer holds.
+//! so a copied id that no longer holds its block can neither release it nor read or write
+//! the next owner's bytes. Every accessor checks the generation, in release builds too.
 
 use crate::handle::{RETIRED, settle};
 
@@ -245,70 +246,82 @@ impl<'a> BlockPool<'a> {
         Ok(())
     }
 
-    /// Meta index for a held `id`.
-    fn at(&self, id: BlockId) -> usize {
-        let i = id.index as usize;
-        debug_assert!(
-            self.meta[i].generation == id.generation,
-            "block {i} used by a stale id"
-        );
-        i
+    /// Cursors of the block `id` names, while `id` holds it. `None` for a released,
+    /// reacquired or out of range id, so no accessor reaches another owner's bytes.
+    fn held(&self, id: BlockId) -> Option<BlockMeta> {
+        self.meta
+            .get(id.index as usize)
+            .copied()
+            .filter(|meta| meta.generation == id.generation)
     }
 
     fn start(&self, id: BlockId) -> usize {
         id.index as usize * self.block_size
     }
 
-    /// Written and not yet consumed bytes.
-    pub fn data(&self, id: BlockId) -> &[u8] {
+    /// Written and not yet consumed bytes. `None` when `id` does not hold its block.
+    pub fn data(&self, id: BlockId) -> Option<&[u8]> {
+        let meta = self.held(id)?;
         let start = self.start(id);
-        let m = self.meta[self.at(id)];
-        &self.storage[start + m.consumed as usize..start + m.filled as usize]
+        Some(&self.storage[start + meta.consumed as usize..start + meta.filled as usize])
     }
 
-    pub fn len(&self, id: BlockId) -> usize {
-        let m = self.meta[self.at(id)];
-        (m.filled - m.consumed) as usize
+    /// Count of written and not yet consumed bytes. `None` when `id` does not hold its
+    /// block.
+    pub fn len(&self, id: BlockId) -> Option<usize> {
+        self.held(id)
+            .map(|meta| (meta.filled - meta.consumed) as usize)
     }
 
-    pub fn is_empty(&self, id: BlockId) -> bool {
-        self.len(id) == 0
+    /// Whether every written byte is consumed. `None` when `id` does not hold its block.
+    pub fn is_empty(&self, id: BlockId) -> Option<bool> {
+        self.len(id).map(|len| len == 0)
     }
 
-    /// Space for `append`, counting compaction.
-    pub fn writable(&self, id: BlockId) -> usize {
-        let m = self.meta[self.at(id)];
-        self.block_size - (m.filled - m.consumed) as usize
+    /// Bytes the next [`BlockPool::append`] takes, counting compaction. `None` when `id`
+    /// does not hold its block.
+    pub fn writable(&self, id: BlockId) -> Option<usize> {
+        self.held(id)
+            .map(|meta| self.block_size - (meta.filled - meta.consumed) as usize)
     }
 
-    /// Append bytes, compacting first if needed.
+    /// Append all of `bytes` or none, compacting first if needed.
+    /// [`BlockError::NotHeld`] when `id` does not hold its block, [`BlockError::BlockFull`]
+    /// when the bytes do not fit.
     pub fn append(&mut self, id: BlockId, bytes: &[u8]) -> Result<(), BlockError> {
-        if bytes.len() > self.writable(id) {
+        let meta = self.held(id).ok_or(BlockError::NotHeld(id))?;
+        if bytes.len() > self.block_size - (meta.filled - meta.consumed) as usize {
             return Err(BlockError::BlockFull);
         }
-        let i = self.at(id);
-        if (self.block_size - self.meta[i].filled as usize) < bytes.len() {
-            self.compact(i);
+        let index = id.index as usize;
+        if (self.block_size - meta.filled as usize) < bytes.len() {
+            self.compact(index);
         }
-        let at = self.start(id) + self.meta[i].filled as usize;
+        let at = self.start(id) + self.meta[index].filled as usize;
         self.storage[at..at + bytes.len()].copy_from_slice(bytes);
         // Fits in u32, the block size does.
-        self.meta[i].filled += bytes.len() as u32;
+        self.meta[index].filled += bytes.len() as u32;
         Ok(())
     }
 
-    /// Mark `n` bytes at the front as consumed.
-    pub fn consume(&mut self, id: BlockId, n: usize) {
-        let i = self.at(id);
-        let m = &mut self.meta[i];
-        let avail = (m.filled - m.consumed) as usize;
-        debug_assert!(n <= avail, "consumed {n} of {avail} available");
-        let n = n.min(avail) as u32;
-        m.consumed += n;
-        if m.consumed == m.filled {
-            m.filled = 0;
-            m.consumed = 0;
+    /// Mark `count` bytes at the front as consumed, at most what is written.
+    /// [`BlockError::NotHeld`] when `id` does not hold its block.
+    pub fn consume(&mut self, id: BlockId, count: usize) -> Result<(), BlockError> {
+        let Some(meta) = self
+            .meta
+            .get_mut(id.index as usize)
+            .filter(|meta| meta.generation == id.generation)
+        else {
+            return Err(BlockError::NotHeld(id));
+        };
+        let avail = (meta.filled - meta.consumed) as usize;
+        debug_assert!(count <= avail, "consumed {count} of {avail} available");
+        meta.consumed += count.min(avail) as u32;
+        if meta.consumed == meta.filled {
+            meta.filled = 0;
+            meta.consumed = 0;
         }
+        Ok(())
     }
 
     /// Move block `i`'s live bytes to its front.
@@ -377,10 +390,10 @@ mod tests {
         let mut p = BlockPool::new(&mut s, &mut m, &mut f).expect("valid storage");
         let b = p.acquire().expect("free");
         p.append(b, b"hello").expect("fits");
-        assert_eq!(p.data(b), b"hello");
-        p.consume(b, 2);
-        assert_eq!(p.data(b), b"llo");
-        assert_eq!(p.len(b), 3);
+        assert_eq!(p.data(b), Some(&b"hello"[..]));
+        p.consume(b, 2).expect("held");
+        assert_eq!(p.data(b), Some(&b"llo"[..]));
+        assert_eq!(p.len(b), Some(3));
     }
 
     #[test]
@@ -389,9 +402,13 @@ mod tests {
         let mut p = BlockPool::new(&mut s, &mut m, &mut f).expect("valid storage");
         let b = p.acquire().expect("free");
         p.append(b, b"abcd").expect("fits");
-        p.consume(b, 4);
-        assert!(p.is_empty(b));
-        assert_eq!(p.writable(b), 8, "fully consumed block is fully writable");
+        p.consume(b, 4).expect("held");
+        assert_eq!(p.is_empty(b), Some(true));
+        assert_eq!(
+            p.writable(b),
+            Some(8),
+            "fully consumed block is fully writable"
+        );
     }
 
     #[test]
@@ -400,10 +417,10 @@ mod tests {
         let mut p = BlockPool::new(&mut s, &mut m, &mut f).expect("valid storage");
         let b = p.acquire().expect("free");
         p.append(b, b"abcdef").expect("fits");
-        p.consume(b, 4); // live = "ef", 4 bytes dead at the front
+        p.consume(b, 4).expect("held"); // live = "ef", 4 bytes dead at the front
         // 6 bytes would not fit after `filled` without compaction
         p.append(b, b"123456").expect("compaction makes room");
-        assert_eq!(p.data(b), b"ef123456");
+        assert_eq!(p.data(b), Some(&b"ef123456"[..]));
     }
 
     #[test]
@@ -412,7 +429,11 @@ mod tests {
         let mut p = BlockPool::new(&mut s, &mut m, &mut f).expect("valid storage");
         let b = p.acquire().expect("free");
         assert_eq!(p.append(b, b"toolong"), Err(BlockError::BlockFull));
-        assert!(p.is_empty(b), "failed append must not partially write");
+        assert_eq!(
+            p.is_empty(b),
+            Some(true),
+            "failed append must not partially write"
+        );
     }
 
     #[test]
@@ -423,7 +444,11 @@ mod tests {
         p.append(b, b"dirty").expect("fits");
         assert_eq!(p.release(b), Ok(()));
         let c = p.acquire().expect("free");
-        assert!(p.is_empty(c), "reused block must not carry old data");
+        assert_eq!(
+            p.is_empty(c),
+            Some(true),
+            "reused block must not carry old data"
+        );
     }
 
     #[test]
@@ -436,9 +461,9 @@ mod tests {
         p.append(a, b"aaaa").expect("fits");
         p.append(b, b"bbbb").expect("fits");
         p.append(c, b"cccc").expect("fits");
-        assert_eq!(p.data(a), b"aaaa");
-        assert_eq!(p.data(b), b"bbbb");
-        assert_eq!(p.data(c), b"cccc");
+        assert_eq!(p.data(a), Some(&b"aaaa"[..]));
+        assert_eq!(p.data(b), Some(&b"bbbb"[..]));
+        assert_eq!(p.data(c), Some(&b"cccc"[..]));
     }
 
     #[test]
@@ -452,7 +477,11 @@ mod tests {
         let mut p = BlockPool::new(&mut s, &mut m, &mut f).expect("valid storage");
         assert_eq!(p.free_blocks(), 1, "every block is free again");
         let b = p.acquire().expect("free");
-        assert!(p.is_empty(b), "a fresh pool must not inherit old cursors");
+        assert_eq!(
+            p.is_empty(b),
+            Some(true),
+            "a fresh pool must not inherit old cursors"
+        );
     }
 
     #[test]
@@ -520,10 +549,53 @@ mod tests {
         assert_eq!(a.index(), b.index(), "setup: the block is reused");
         p.append(b, b"live").expect("fits");
         assert_eq!(p.release(stale), Err(BlockError::NotHeld(stale)));
-        assert_eq!(p.data(b), b"live", "the owner lost its bytes");
+        assert_eq!(p.data(b), Some(&b"live"[..]), "the owner lost its bytes");
         let c = p.acquire().expect("one block is free");
         assert_ne!(c.index(), b.index(), "two owners of one block");
         assert_eq!(p.release(b), Ok(()));
+    }
+
+    #[test]
+    fn a_stale_id_cannot_read_or_write_the_next_owner() {
+        let (mut s, mut m, mut f) = blocks!(8, 1);
+        let mut p = BlockPool::new(&mut s, &mut m, &mut f).expect("valid storage");
+        let stale = p.acquire().expect("free");
+        assert_eq!(p.release(stale), Ok(()));
+        let owner = p.acquire().expect("free");
+        assert_eq!(stale.index(), owner.index(), "setup: the block is reused");
+        p.append(owner, b"live").expect("fits");
+
+        assert_eq!(p.data(stale), None);
+        assert_eq!(p.len(stale), None);
+        assert_eq!(p.is_empty(stale), None);
+        assert_eq!(p.writable(stale), None);
+        assert_eq!(p.append(stale, b"x"), Err(BlockError::NotHeld(stale)));
+        assert_eq!(p.consume(stale, 2), Err(BlockError::NotHeld(stale)));
+        assert_eq!(
+            p.data(owner),
+            Some(&b"live"[..]),
+            "the owner lost its bytes"
+        );
+        assert_eq!(p.writable(owner), Some(4));
+    }
+
+    #[test]
+    fn an_id_from_a_larger_pool_is_refused_without_a_panic() {
+        let (mut big_s, mut big_m, mut big_f) = blocks!(8, 4);
+        let mut big = BlockPool::new(&mut big_s, &mut big_m, &mut big_f).expect("valid storage");
+        let mut far = big.acquire().expect("free");
+        while let Ok(next) = big.acquire() {
+            far = next;
+        }
+        assert_eq!(far.index(), 3, "setup: past the small pool");
+
+        let (mut s, mut m, mut f) = blocks!(8, 1);
+        let mut p = BlockPool::new(&mut s, &mut m, &mut f).expect("valid storage");
+        assert_eq!(p.data(far), None);
+        assert_eq!(p.len(far), None);
+        assert_eq!(p.writable(far), None);
+        assert_eq!(p.append(far, b"x"), Err(BlockError::NotHeld(far)));
+        assert_eq!(p.consume(far, 1), Err(BlockError::NotHeld(far)));
     }
 
     #[cfg(target_pointer_width = "64")]

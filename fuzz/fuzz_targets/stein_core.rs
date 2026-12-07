@@ -139,7 +139,10 @@ fn pool(ops: &mut Ops<'_>) {
         return;
     };
     let old: Vec<Handle<u32>> = live.iter().map(|(h, _)| *h).chain(dead).collect();
-    retired += live.iter().filter(|(h, _)| h.generation() == LAST_LIVE).count();
+    retired += live
+        .iter()
+        .filter(|(h, _)| h.generation() == LAST_LIVE)
+        .count();
     assert_eq!(p.retired(), retired);
     while p.insert(0).is_ok() {}
     assert_eq!(p.len() + retired, n);
@@ -250,7 +253,7 @@ fn blocks(ops: &mut Ops<'_>) {
             0 => match p.acquire() {
                 Ok(id) => {
                     assert!(held.iter().all(|(h, _)| *h != id));
-                    assert!(p.is_empty(id));
+                    assert_eq!(p.is_empty(id), Some(true));
                     held.push((id, VecDeque::new()));
                 }
                 Err(e) => assert!(e == BlockError::Exhausted && held.len() == count),
@@ -262,7 +265,22 @@ fn blocks(ops: &mut Ops<'_>) {
             }
             5 if !dead.is_empty() => {
                 let id = dead[usize::from(ops.u8()) % dead.len()];
-                assert_eq!(p.release(id), Err(BlockError::NotHeld(id)), "a stale release taken");
+                assert_eq!(
+                    p.release(id),
+                    Err(BlockError::NotHeld(id)),
+                    "a stale release taken"
+                );
+                assert_eq!(p.data(id), None, "a stale id read a block");
+                assert_eq!(
+                    p.append(id, b"x"),
+                    Err(BlockError::NotHeld(id)),
+                    "a stale append taken"
+                );
+                assert_eq!(
+                    p.consume(id, 1),
+                    Err(BlockError::NotHeld(id)),
+                    "a stale consume taken"
+                );
             }
             2 | 3 if !held.is_empty() => {
                 let i = usize::from(ops.u8()) % held.len();
@@ -282,7 +300,7 @@ fn blocks(ops: &mut Ops<'_>) {
                 let i = usize::from(ops.u8()) % held.len();
                 let (id, model) = &mut held[i];
                 let n = usize::from(ops.u8()) % (model.len() + 1);
-                p.consume(*id, n);
+                assert_eq!(p.consume(*id, n), Ok(()));
                 model.drain(..n);
             }
             _ => {}
@@ -290,12 +308,12 @@ fn blocks(ops: &mut Ops<'_>) {
         assert_eq!(p.free_blocks(), count - held.len());
         for (id, model) in &held {
             assert!(
-                p.data(*id).iter().eq(model.iter()),
+                p.data(*id).is_some_and(|data| data.iter().eq(model.iter())),
                 "block {} bytes",
                 id.index()
             );
-            assert_eq!(p.len(*id), model.len());
-            assert_eq!(p.writable(*id), size - model.len());
+            assert_eq!(p.len(*id), Some(model.len()));
+            assert_eq!(p.writable(*id), Some(size - model.len()));
         }
     }
 

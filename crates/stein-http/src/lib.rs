@@ -445,7 +445,7 @@ impl<'a> Client<'a> {
             return Ok(c.tx);
         }
         // Nothing in flight, so stray bytes would parse as the next response.
-        if !self.blocks.is_empty(c.rx) {
+        if self.blocks.is_empty(c.rx) != Some(true) {
             return Err(Error::UnsolicitedInput);
         }
         Ok(c.tx)
@@ -461,7 +461,7 @@ impl<'a> Client<'a> {
         body: &[u8],
         asked_keep: bool,
     ) -> Result<RequestId, Error> {
-        if self.blocks.writable(tx) < bytes.len().saturating_add(body.len()) {
+        if self.blocks.writable(tx).unwrap_or(0) < bytes.len().saturating_add(body.len()) {
             return Err(Error::BuffersExhausted);
         }
         // Free the previous completed row. With one slot this is the room needed.
@@ -562,7 +562,10 @@ impl<'a> Client<'a> {
         else {
             return &[];
         };
-        self.blocks.data(c.rx).get(..c.body).unwrap_or(&[])
+        self.blocks
+            .data(c.rx)
+            .and_then(|data| data.get(..c.body))
+            .unwrap_or(&[])
     }
 
     /// Consume read body bytes on every connection and parse on.
@@ -578,7 +581,8 @@ impl<'a> Client<'a> {
             };
             let (rx, len) = (c.rx, core::mem::take(&mut c.body));
             self.pending_body -= 1;
-            self.blocks.consume(rx, len);
+            let consumed = self.blocks.consume(rx, len);
+            debug_assert!(consumed.is_ok(), "conn row named a block it did not hold");
             self.drive(conn);
         }
     }
@@ -592,7 +596,7 @@ impl<'a> Client<'a> {
     pub fn direct_body(&self, conn: ConnId) -> Option<(RequestId, u64)> {
         let c = self.conns.get(conn)?;
         let req = c.head?;
-        if !self.blocks.is_empty(c.rx) || c.body > 0 {
+        if self.blocks.is_empty(c.rx) != Some(true) || c.body > 0 {
             return None;
         }
         match self.reqs.get(req)?.decoder.state() {
@@ -686,15 +690,16 @@ impl<'a> Client<'a> {
                 continue;
             };
             let tx = c.tx;
-            let data = self.blocks.data(tx);
+            let data = self.blocks.data(tx).unwrap_or(&[]);
             if data.is_empty() {
                 self.pending_tx.remove(0);
                 continue;
             }
             let n = data.len().min(out.len());
             out[..n].copy_from_slice(&data[..n]);
-            self.blocks.consume(tx, n);
-            if self.blocks.is_empty(tx) {
+            let consumed = self.blocks.consume(tx, n);
+            debug_assert!(consumed.is_ok(), "the block was held a line above");
+            if self.blocks.is_empty(tx) != Some(false) {
                 self.pending_tx.remove(0);
             }
             return Some(n);
@@ -705,14 +710,15 @@ impl<'a> Client<'a> {
     /// Take bytes owed to one connection. For drivers with many sockets.
     pub fn poll_transmit_on(&mut self, conn: ConnId, out: &mut [u8]) -> Option<usize> {
         let tx = self.conns.get(conn)?.tx;
-        let data = self.blocks.data(tx);
+        let data = self.blocks.data(tx)?;
         if data.is_empty() || out.is_empty() {
             return None;
         }
         let n = data.len().min(out.len());
         out[..n].copy_from_slice(&data[..n]);
-        self.blocks.consume(tx, n);
-        if self.blocks.is_empty(tx) {
+        let consumed = self.blocks.consume(tx, n);
+        debug_assert!(consumed.is_ok(), "the block was held a line above");
+        if self.blocks.is_empty(tx) != Some(false) {
             self.pending_tx.retain(|p| *p != conn);
         }
         Some(n)

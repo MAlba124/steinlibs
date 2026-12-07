@@ -1,4 +1,4 @@
-//! Benchmarks for `Pool` and `KeyedStore`.
+//! Benchmarks for `Pool`, `BlockPool` and `KeyedStore`.
 
 // Setup failures are bench bugs.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -6,6 +6,7 @@
 use core::time::Duration;
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use std::hint::black_box;
+use stein_core::buf::{BlockId, BlockMeta, BlockPool};
 use stein_core::handle::{Handle, Pool};
 use stein_core::keyed::KeyedStore;
 
@@ -81,6 +82,43 @@ fn bench_pool(c: &mut Criterion) {
     g.finish();
 }
 
+fn bench_blocks(c: &mut Criterion) {
+    let mut g = c.benchmark_group("blocks_4096");
+    g.throughput(Throughput::Elements(1024));
+    let mut storage = vec![0u8; CAP * 64];
+    let mut meta = vec![BlockMeta::EMPTY; CAP];
+    let mut free = vec![0u32; CAP];
+    let mut p = BlockPool::new(&mut storage, &mut meta, &mut free).expect("valid storage");
+    let mut ids: Vec<BlockId> = Vec::with_capacity(CAP);
+    for _ in 0..CAP {
+        let id = p.acquire().expect("free");
+        p.append(id, b"0123456789abcdef").expect("fits");
+        ids.push(id);
+    }
+    // 1621 is coprime with 4096.
+    let order: Vec<BlockId> = (0..1024).map(|i| ids[(i * 1621) % CAP]).collect();
+
+    g.bench_function("data_x1024", |b| {
+        b.iter(|| {
+            let mut bytes = 0usize;
+            for id in &order {
+                bytes += p.data(black_box(*id)).map_or(0, <[u8]>::len);
+            }
+            black_box(bytes)
+        });
+    });
+
+    g.bench_function("append_consume_x1024", |b| {
+        b.iter(|| {
+            for id in &order {
+                p.append(black_box(*id), b"0123").expect("fits");
+                p.consume(black_box(*id), 4).expect("held");
+            }
+        });
+    });
+    g.finish();
+}
+
 fn bench_keyed(c: &mut Criterion) {
     let mut g = c.benchmark_group("keyed_4096");
     g.throughput(Throughput::Elements(1024));
@@ -126,6 +164,6 @@ criterion_group! {
     config = Criterion::default()
         .warm_up_time(Duration::from_millis(500))
         .measurement_time(Duration::from_secs(2));
-    targets = bench_pool, bench_keyed
+    targets = bench_pool, bench_blocks, bench_keyed
 }
 criterion_main!(benches);

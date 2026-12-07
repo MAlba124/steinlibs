@@ -153,7 +153,7 @@ impl Decoder {
         block: BlockId,
         out: &mut [u8],
     ) -> (Step, Option<Transition>) {
-        let data = pool.data(block);
+        let data = pool.data(block).unwrap_or(&[]);
         if data.len() > self.max_head {
             return self.fail(Error::HeadersTooLarge);
         }
@@ -182,7 +182,8 @@ impl Decoder {
             Ok(s) => s,
             Err(e) => return self.fail(e),
         };
-        pool.consume(block, consumed);
+        let taken = pool.consume(block, consumed);
+        debug_assert!(taken.is_ok(), "the block was held when parsed");
 
         (
             Step::Head {
@@ -206,7 +207,7 @@ impl Decoder {
         block: BlockId,
         remaining: u64,
     ) -> (Step, Option<Transition>) {
-        let avail = pool.len(block) as u64;
+        let avail = pool.len(block).unwrap_or(0) as u64;
         if avail == 0 {
             return (Step::NeedMore, None);
         }
@@ -235,7 +236,7 @@ impl Decoder {
         pool: &mut BlockPool,
         block: BlockId,
     ) -> (Step, Option<Transition>) {
-        let data = pool.data(block);
+        let data = pool.data(block).unwrap_or(&[]);
         let Some(eol) = find_crlf(data) else {
             if data.len() > self.max_head {
                 return self.fail(Error::Malformed);
@@ -252,7 +253,8 @@ impl Decoder {
         let Ok(size) = u64::from_str_radix(text, 16) else {
             return self.fail(Error::Malformed);
         };
-        pool.consume(block, eol + 2);
+        let taken = pool.consume(block, eol + 2);
+        debug_assert!(taken.is_ok(), "the block was held when parsed");
         let to = if size == 0 {
             State::Complete
         } else {
@@ -272,14 +274,15 @@ impl Decoder {
         pool: &mut BlockPool,
         block: BlockId,
     ) -> (Step, Option<Transition>) {
-        let data = pool.data(block);
+        let data = pool.data(block).unwrap_or(&[]);
         if data.len() < 2 {
             return (Step::NeedMore, None);
         }
         if &data[..2] != b"\r\n" {
             return self.fail(Error::Malformed);
         }
-        pool.consume(block, 2);
+        let taken = pool.consume(block, 2);
+        debug_assert!(taken.is_ok(), "the block was held when parsed");
         (
             Step::NeedMore,
             Some(Transition {
@@ -295,7 +298,7 @@ impl Decoder {
         block: BlockId,
         remaining: u64,
     ) -> (Step, Option<Transition>) {
-        let avail = pool.len(block) as u64;
+        let avail = pool.len(block).unwrap_or(0) as u64;
         if avail == 0 {
             return (Step::NeedMore, None);
         }
