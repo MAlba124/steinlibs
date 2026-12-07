@@ -125,7 +125,7 @@ impl Io {
         Ok(Waker(Arc::new(theirs)))
     }
 
-    fn arm_wake(&mut self, fd: RawFd) -> Result<(), IoError> {
+    pub(super) fn arm_wake(&mut self, fd: RawFd) -> Result<(), IoError> {
         let poll = queue::Op::Poll {
             fd: raw(fd),
             events: libc::POLLIN as u32,

@@ -278,43 +278,39 @@ fn a_forgotten_driver_keeps_its_arena() {
 }
 
 /// Finding 5 (t5), a waker whose eventfd lies past the readiness watch table spun
-/// forever in harvest. The table grows instead.
+/// forever in harvest. The table grows instead. `F_DUPFD` puts the eventfd at the lowest
+/// free number past the table, so descriptors other tests open or close never decide
+/// where it lands, and the test holds no pile of descriptors that could take theirs.
 #[test]
 fn a_waker_on_a_high_fd_wakes_the_readiness_backend() {
-    const HOLD: usize = FD_ROOM + 100;
-    if !raise_nofile(HOLD as libc::rlim_t + 256) {
+    const PAST_TABLE: usize = FD_ROOM + 64;
+    if !raise_nofile(PAST_TABLE as libc::rlim_t + 256) {
         return;
     }
-    // Tests on other threads close descriptors too, so a waker that took a freed low
-    // number tries again.
-    for _ in 0..10 {
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let null = std::fs::File::open("/dev/null").expect("null");
-            let hold: Vec<OwnedFd> = (0..HOLD)
-                .map(|_| OwnedFd::from(null.try_clone().expect("dup")))
-                .collect();
-            let mut io =
-                Io::with_backend(Storage::new(8, 8), 64, Backend::READINESS).expect("driver");
-            let w = io.waker().expect("waker");
-            let high = io.wake.as_ref().map_or(0, |f| f.as_raw_fd());
-            let first = io
-                .tick(Some(Duration::from_millis(10)))
-                .map(|_| io.next_completion());
-            w.wake();
-            let woke = pump(&mut io).map(|c| (c.kind, c.result));
-            let _ = tx.send((high, first.is_ok(), woke));
-            drop(hold);
-        });
-        let (high, ticked, woke) = rx.recv_timeout(LIMIT).expect("harvest spun");
-        if (high as usize) < FD_ROOM {
-            continue;
-        }
-        assert!(ticked);
-        assert_eq!(woke, Some((Kind::Wake, Ok(0))));
-        return;
-    }
-    panic!("the waker never landed past the table");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut io = Io::with_backend(Storage::new(8, 8), 64, Backend::READINESS).expect("driver");
+        let low = crate::queue::fds::waker().expect("wake descriptor");
+        let high = rustix::io::fcntl_dupfd_cloexec(&low, PAST_TABLE as RawFd).expect("dup");
+        drop(low);
+        let number = high.as_raw_fd();
+        io.arm_wake(number).expect("arm");
+        io.wake = Some(high);
+        let w = io.waker().expect("waker");
+        let first = io
+            .tick(Some(Duration::from_millis(10)))
+            .map(|_| io.next_completion());
+        w.wake();
+        let woke = pump(&mut io).map(|c| (c.kind, c.result));
+        let _ = tx.send((number, first.is_ok(), woke));
+    });
+    let (number, ticked, woke) = rx.recv_timeout(LIMIT).expect("harvest spun");
+    assert!(
+        number as usize >= FD_ROOM,
+        "the wake descriptor sits past the table"
+    );
+    assert!(ticked);
+    assert_eq!(woke, Some((Kind::Wake, Ok(0))));
 }
 
 /// Soft `RLIMIT_NOFILE` to at least `n`, false if the hard limit is lower.
