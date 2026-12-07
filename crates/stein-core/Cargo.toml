@@ -10,6 +10,8 @@ documentation = "https://docs.rs/stein-core"
 readme = "README.md"
 keywords = ["generational", "handle", "pool", "no-std", "slab"]
 categories = ["data-structures", "memory-management", "no-std"]
+# Only what builds, tests and documents the crate ships, never an untracked note.
+include = ["/src/**/*.rs", "/benches/**/*.rs", "/README.md", "/LICENSE"]
 
 [dependencies]
 
