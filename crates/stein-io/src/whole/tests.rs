@@ -162,3 +162,29 @@ fn a_file_past_the_address_space_is_too_large() {
         let _ = std::fs::remove_dir_all(&d);
     }
 }
+
+/// A `/proc` file states size zero, yet holds bytes. They are read to the end, a driver
+/// buffer at a time, so a file longer than one buffer comes back whole too.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn a_proc_file_that_states_no_size_reads_whole() {
+    for (path, size) in [
+        ("/proc/self/cmdline", PATH_BYTES),
+        ("/proc/self/mountinfo", 512),
+    ] {
+        let want = std::fs::read(path).expect("std read");
+        assert!(want.len() > 64, "{path} is too short to tell");
+        let stated = std::fs::metadata(path).expect("meta").len();
+        assert_eq!(stated, 0, "{path} states a size");
+        for back in [Backend::Uring, Backend::READINESS] {
+            let Ok(mut io) = Io::with_backend(Storage::new(4, 4), size, back) else {
+                continue;
+            };
+            let got = read_in(&mut io, path.as_bytes(), CHUNK).expect("read");
+            assert_eq!(got, want, "{back:?} {path} in {size} byte buffers");
+            assert_eq!(io.bufs().available(), 4, "{back:?} a buffer leaked");
+        }
+    }
+    let mounts = std::fs::read("/proc/self/mountinfo").expect("std read");
+    assert!(mounts.len() > 512, "the mount table fits one buffer");
+}

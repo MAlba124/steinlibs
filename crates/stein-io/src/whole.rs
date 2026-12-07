@@ -1,7 +1,8 @@
 //! Whole files and directories in one blocking call, for startup and tools.
 //!
 //! ```text
-//! read:  open --> stat --> region of the size --> reads until full --> close --> Vec
+//! read:  open --> stat --> region of the size --> reads until full
+//!        --> buffer reads until one moves nothing --> close --> Vec
 //! write: region of the bytes --> open, create, truncate --> writes until done --> close
 //! ```
 //!
@@ -85,8 +86,11 @@ fn own() -> Result<Io, WholeError> {
     Ok(Io::new(Storage::new(4, 4), PATH_BYTES)?)
 }
 
-/// Every byte of the file at `path`, as long as its stat says. [`WholeError::TooLarge`]
-/// when that length passes `usize`.
+/// Every byte of the file at `path`, to its end. The length its stat gives is read into one
+/// region, then reads go on a driver buffer at a time until one moves nothing, so a file
+/// that states size zero, as `/proc` and `/sys` ones do, or one that grew since, comes back
+/// whole, as with `std::fs::read`. A file that never ends, `/dev/zero` say, never returns.
+/// [`WholeError::TooLarge`] when the length passes `usize` or memory.
 pub fn read(path: &[u8]) -> Result<Vec<u8>, WholeError> {
     read_in(&mut own()?, path, CHUNK)
 }
@@ -151,9 +155,16 @@ pub(crate) fn read_in(io: &mut Io, path: &[u8], chunk: u32) -> Result<Vec<u8>, W
 
 fn read_fd(io: &mut Io, fd: i32, chunk: u32) -> Result<Vec<u8>, WholeError> {
     let size = size_of(io, fd)?;
-    if size == 0 {
-        return Ok(Vec::new());
-    }
+    let mut bytes = match size {
+        0 => Vec::new(),
+        _ => read_sized(io, fd, size, chunk)?,
+    };
+    read_rest(io, fd, &mut bytes)?;
+    Ok(bytes)
+}
+
+/// The `size` bytes a stat gave, into one region.
+fn read_sized(io: &mut Io, fd: i32, size: u64, chunk: u32) -> Result<Vec<u8>, WholeError> {
     let room = usize::try_from(size).map_err(|_| WholeError::TooLarge { size })?;
     let region = io.add_region(vec![0u8; room].into_boxed_slice())?;
     let mut at = 0u64;
@@ -167,6 +178,32 @@ fn read_fd(io: &mut Io, fd: i32, chunk: u32) -> Result<Vec<u8>, WholeError> {
         at += u64::from(moved);
     }
     Ok(io.region(region).to_vec())
+}
+
+/// Bytes past what the stat said, read a driver buffer at a time until a read moves none.
+fn read_rest(io: &mut Io, fd: i32, bytes: &mut Vec<u8>) -> Result<(), WholeError> {
+    loop {
+        let at = bytes.len() as u64;
+        let id = io.read_at(fd, at)?;
+        let done = wait(io, id)?;
+        let Some(buf) = done.buf else {
+            return Ok(());
+        };
+        let filled = io.filled(&buf);
+        let moved = filled.len();
+        let room = bytes.try_reserve(moved);
+        if room.is_ok() {
+            bytes.extend_from_slice(filled);
+        }
+        io.release(buf);
+        if room.is_err() {
+            let size = at.saturating_add(moved as u64);
+            return Err(WholeError::TooLarge { size });
+        }
+        if moved == 0 {
+            return Ok(());
+        }
+    }
 }
 
 /// [`write`] on `io`, `chunk` bytes a write at most.
