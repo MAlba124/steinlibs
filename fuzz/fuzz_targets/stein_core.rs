@@ -46,10 +46,6 @@ fuzz_target!(|data: &[u8]| {
 /// Last generation a slot or block is handed out at before it retires.
 const LAST_LIVE: u32 = u32::MAX - 2;
 
-fn generation<T>(h: Handle<T>) -> u32 {
-    h.to_user_data() as u32
-}
-
 fn pool(ops: &mut Ops<'_>) {
     let n = usize::from(ops.u8() % 33);
     let mut slots = vec![None; n];
@@ -77,7 +73,7 @@ fn pool(ops: &mut Ops<'_>) {
                     Some(h) => {
                         assert!(live.len() + retired < n, "an insert past capacity");
                         assert!(live.iter().all(|(l, _)| l.slot() != h.slot()));
-                        let g = generation(h);
+                        let g = h.generation();
                         assert!(g & 1 == 1 && g <= LAST_LIVE, "issued {h:?}");
                         assert!(dead.iter().all(|d| !p.contains(*d)), "a dead handle revived");
                         live.push((h, v));
@@ -88,7 +84,7 @@ fn pool(ops: &mut Ops<'_>) {
             2 if !live.is_empty() => {
                 let (h, v) = live.swap_remove(usize::from(ops.u8()) % live.len());
                 assert_eq!(p.remove(h), Some(v));
-                if generation(h) == LAST_LIVE {
+                if h.generation() == LAST_LIVE {
                     retired += 1;
                 }
                 dead.push(h);
@@ -109,12 +105,10 @@ fn pool(ops: &mut Ops<'_>) {
                 live[i].1 = v;
             }
             _ => {
-                let h = Handle::<u32>::from_user_data(
-                    u64::from(ops.u32()) << 32 | u64::from(ops.u32()),
-                );
+                let h = Handle::<u32>::from_parts(ops.u32(), ops.u32());
                 let is_live = live.iter().any(|(l, _)| *l == h);
                 assert_eq!(p.contains(h), is_live, "contains of {h:?}");
-                assert_eq!(Handle::<u32>::from_user_data(h.to_user_data()), h);
+                assert_eq!(Handle::<u32>::from_bits(h.to_bits()), h);
             }
         }
         assert_eq!(p.len(), live.len());
@@ -142,7 +136,7 @@ fn pool(ops: &mut Ops<'_>) {
         return;
     };
     let old: Vec<Handle<u32>> = live.iter().map(|(h, _)| *h).chain(dead).collect();
-    retired += live.iter().filter(|(h, _)| generation(*h) == LAST_LIVE).count();
+    retired += live.iter().filter(|(h, _)| h.generation() == LAST_LIVE).count();
     assert_eq!(p.retired(), retired);
     while p.insert(0).is_some() {}
     assert_eq!(p.len() + retired, n);

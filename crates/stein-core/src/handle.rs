@@ -47,22 +47,50 @@ impl<T> core::fmt::Debug for Handle<T> {
 }
 
 impl<T> Handle<T> {
-    pub fn slot(&self) -> u32 {
+    /// Slot index in the pool's columns. Stable for the life of the value.
+    pub const fn slot(&self) -> u32 {
         self.index
     }
 
-    /// Pack into `io_uring` `user_data`. Inverse of [`Handle::from_user_data`].
-    pub fn to_user_data(&self) -> u64 {
+    /// Generation the slot was at when this handle was issued. Odd for a handle a pool
+    /// issued.
+    pub const fn generation(&self) -> u32 {
+        self.generation
+    }
+
+    /// Handle naming `slot` at `generation`. Any pair is accepted, it resolves only while
+    /// a pool holds a value there at that generation, so check it with [`Pool::contains`]
+    /// or the accessors.
+    #[must_use]
+    pub const fn from_parts(slot: u32, generation: u32) -> Self {
+        Handle {
+            index: slot,
+            generation,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Pack into one `u64`, the slot in the high 32 bits and the generation in the low
+    /// 32 bits. The layout is stable. Inverse of [`Handle::from_bits`].
+    pub const fn to_bits(&self) -> u64 {
         (self.index as u64) << 32 | self.generation as u64
     }
 
-    /// Unpack a completion's `user_data`. Untrusted, check with [`Pool::contains`].
-    pub fn from_user_data(bits: u64) -> Self {
-        Handle {
-            index: (bits >> 32) as u32,
-            generation: bits as u32,
-            _marker: PhantomData,
-        }
+    /// Unpack a `u64` made by [`Handle::to_bits`]. Untrusted, check with [`Pool::contains`].
+    #[must_use]
+    pub const fn from_bits(bits: u64) -> Self {
+        Handle::from_parts((bits >> 32) as u32, bits as u32)
+    }
+
+    /// Same as [`Handle::to_bits`], for an `io_uring` `user_data` field.
+    pub const fn to_user_data(&self) -> u64 {
+        self.to_bits()
+    }
+
+    /// Same as [`Handle::from_bits`], for a completion's `user_data`.
+    #[must_use]
+    pub const fn from_user_data(bits: u64) -> Self {
+        Handle::from_bits(bits)
     }
 }
 
@@ -508,6 +536,22 @@ mod tests {
         // Late completion naming a reused slot.
         let stale: Handle<u32> = Handle::from_user_data(bits);
         assert!(p.get(stale).is_none());
+    }
+
+    #[test]
+    fn parts_and_bits_round_trip_with_the_documented_layout() {
+        let handle: Handle<u32> = Handle::from_parts(3, 7);
+        assert_eq!((handle.slot(), handle.generation()), (3, 7));
+        assert_eq!(handle.to_bits(), (3 << 32) | 7, "slot high, generation low");
+        assert_eq!(Handle::<u32>::from_bits(handle.to_bits()), handle);
+        assert_eq!(handle.to_user_data(), handle.to_bits());
+        assert_eq!(Handle::<u32>::from_user_data(handle.to_bits()), handle);
+
+        let (mut s, mut g, mut f) = pool!(u32, 2);
+        let mut p = Pool::new(&mut s, &mut g, &mut f).expect("lengths agree");
+        let issued = p.insert(1).expect("cap");
+        let rebuilt = Handle::from_parts(issued.slot(), issued.generation());
+        assert_eq!(p.get(rebuilt), Some(&1));
     }
 
     #[test]

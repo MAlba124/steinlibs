@@ -52,7 +52,7 @@ impl Table {
 
     fn contains(&self, h: OpId) -> bool {
         let i = h.slot() as usize;
-        let generation = h.to_user_data() as u32;
+        let generation = h.generation();
         i < self.slots.len() && generation & 1 == 1 && self.generations[i] == generation
     }
 
@@ -95,7 +95,7 @@ impl Table {
 }
 
 fn id(slot: usize, generation: u32) -> OpId {
-    OpId::from_user_data(((slot as u64) << 32) | generation as u64)
+    OpId::from_parts(slot as u32, generation)
 }
 
 #[cfg(test)]

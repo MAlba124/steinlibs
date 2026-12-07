@@ -40,7 +40,7 @@ fn check_a_stale_cancel_keeps_a_live_send_memory(back: Backend, forged: bool) {
     assert!(io.is_live(send), "{back:?} the send finished early");
     assert_eq!(send.slot(), conn.slot(), "the slot was not reused");
     let stale = if forged {
-        OpId::from_user_data(u64::from(send.slot()) << 32)
+        OpId::from_parts(send.slot(), 0)
     } else {
         conn
     };
