@@ -15,13 +15,17 @@ use crate::buf::Buf;
 /// breaking release of it is a breaking release of this crate.
 pub type OpId = Handle<Op>;
 
+/// What an operation did, carried by its [`Completion`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Kind {
+    /// Completes when the socket connected, or with the connect's error.
     Connect,
     /// Into a buffer the driver supplies.
     Recv,
+    /// From a caller buffer. Short writes are resubmitted.
     Send,
+    /// Not delivered, the driver closes without a completion.
     Close,
     /// Owns no descriptor.
     Timeout,
@@ -37,14 +41,22 @@ pub enum Kind {
     Write,
     /// Completes with a new driver-owned descriptor and the peer address.
     Accept,
+    /// A datagram into a buffer the driver supplies, with its sender in
+    /// [`Completion::addr`].
     RecvFrom,
+    /// A datagram to an address.
     SendTo,
+    /// Reserve a file range.
     Fallocate,
     /// Data only or data and metadata.
     Sync,
+    /// Cut or extend a file to a length.
     Truncate,
+    /// Rename a path.
     Rename,
+    /// Remove a file or an empty directory.
     Unlink,
+    /// Make a directory.
     Mkdir,
     /// Read directory names into a region. Blocks the caller.
     List,
@@ -52,6 +64,7 @@ pub enum Kind {
     ReadMem,
     /// Write a region range to a file.
     WriteMem,
+    /// Set a socket option from a caller buffer.
     SetSockOpt,
     /// Receive an exact length into a caller-held buffer.
     RecvInto,
@@ -152,7 +165,10 @@ impl Op {
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct Completion {
+    /// The operation, as its call returned it. Not a real id for [`Kind::Msg`] and
+    /// [`Kind::Wake`].
     pub op: OpId,
+    /// What the operation did.
     pub kind: Kind,
     /// The descriptor, or `-1` for a timeout.
     pub fd: RawFd,

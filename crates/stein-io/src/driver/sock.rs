@@ -4,7 +4,8 @@ use super::*;
 use crate::msg;
 
 impl Io {
-    /// The socket is driver-owned and named by [`Op::fd`].
+    /// The socket is driver-owned and named by the completion's [`Completion::fd`], or by
+    /// [`Io::op_fd`] while the connect is in flight.
     pub fn connect(&mut self, addr: SocketAddr) -> Result<OpId, IoError> {
         self.call(|io| io.connect_in(addr))
     }

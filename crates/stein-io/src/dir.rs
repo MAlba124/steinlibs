@@ -12,6 +12,7 @@ use rustix::fs::RawDir;
 use rustix::io::Errno;
 use std::os::fd::BorrowedFd;
 
+/// One directory entry, as [`entries`] reads it.
 pub struct DirEntry<'a> {
     /// Bare name. Never `.` or `..`.
     pub name: &'a [u8],
@@ -45,6 +46,8 @@ pub fn list(
 /// Packed entry header. `u16` name length, one type byte.
 pub const PACK_HEAD: usize = 3;
 
+/// Longest entry name in bytes, Linux's `NAME_MAX`. [`PACK_HEAD`] plus this is room for any
+/// one entry, so a [`pack`] into that many bytes never fails with `EINVAL`.
 pub const NAME_MAX: usize = 255;
 
 /// Pack as many whole entries as fit into `out`, as [`entries`] reads them.
@@ -270,6 +273,7 @@ pub fn entries(bytes: &[u8]) -> Entries<'_> {
     Entries { bytes }
 }
 
+/// Iterator over the entries [`pack`] wrote, see [`entries`].
 pub struct Entries<'a> {
     bytes: &'a [u8],
 }

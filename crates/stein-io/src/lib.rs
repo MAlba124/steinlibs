@@ -1,5 +1,6 @@
 #![doc = include_str!("../README.md")]
 #![forbid(clippy::disallowed_methods)]
+#![warn(missing_docs)]
 
 #[cfg(feature = "driver")]
 pub mod buf;

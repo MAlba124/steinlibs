@@ -63,15 +63,21 @@ pub const CMSG_HDR: usize = LEN + 8;
 /// Max data [`encode`] takes.
 pub const CMSG_MAX: usize = CONTROL_ROOM - CMSG_HDR;
 
+/// One control message, read by [`first`] or written by [`encode`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Control<'a> {
+    /// `cmsg_level`, such as `SOL_SOCKET` or `SOL_UDP`.
     pub level: i32,
+    /// `cmsg_type`, such as `SCM_RIGHTS` or `UDP_GRO`.
     pub kind: i32,
+    /// The message's data, without header or padding.
     pub data: &'a [u8],
 }
 
+/// A parsed receive buffer, see [`parse`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Msg<'a> {
+    /// The received bytes, clamped to the buffer.
     pub payload: &'a [u8],
     /// The first control message.
     pub control: Option<Control<'a>>,

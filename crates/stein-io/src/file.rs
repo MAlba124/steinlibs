@@ -11,13 +11,18 @@ use crate::queue::Statx;
 /// Bytes of the statx head [`meta`] reads. Ends after `stx_mnt_id` at 144.
 pub const META_LEN: u32 = 152;
 
+/// What a stat says about a file, as [`meta`] reads it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FileMeta {
     /// Type and permission bits as in `st_mode`.
     pub mode: u16,
+    /// Length in bytes.
     pub size: u64,
+    /// Last modification, seconds since the epoch.
     pub mtime_sec: i64,
+    /// Nanoseconds past `mtime_sec`.
     pub mtime_nsec: u32,
+    /// Inode number, unique within `dev`.
     pub ino: u64,
     /// `makedev(stx_dev_major, stx_dev_minor)`, as std's `MetadataExt::dev`.
     pub dev: u64,
@@ -26,16 +31,19 @@ pub struct FileMeta {
 }
 
 impl FileMeta {
+    /// The type bits of `mode`.
     pub fn file_type(&self) -> FileType {
         // `RawMode` is `u32` on Linux and `u16` on Apple targets.
         let mode = self.mode as rustix::fs::RawMode;
         FileType::from_raw_mode(mode)
     }
 
+    /// A regular file.
     pub fn is_regular(&self) -> bool {
         self.file_type() == FileType::RegularFile
     }
 
+    /// A directory.
     pub fn is_dir(&self) -> bool {
         self.file_type() == FileType::Directory
     }

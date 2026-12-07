@@ -30,15 +30,26 @@ const CHUNK: u32 = 1 << 26;
 /// One tick's wait. A file op always completes, this only bounds a tick.
 const TICK: Duration = Duration::from_secs(1);
 
+/// Why a whole file call failed.
 #[derive(Debug)]
 pub enum WholeError {
     /// The driver itself failed or refused the op.
     Driver(IoError),
     /// The op failed with `errno`.
-    Os { op: Kind, errno: Errno },
+    Os {
+        /// The operation that failed.
+        op: Kind,
+        /// What the kernel said.
+        errno: Errno,
+    },
     /// The file ended at `at` before the `size` its stat gave, or a write
     /// moved nothing.
-    Short { at: u64, size: u64 },
+    Short {
+        /// Bytes moved before it stopped.
+        at: u64,
+        /// Bytes it should have moved.
+        size: u64,
+    },
     /// The stat came back without metadata.
     NoStat,
 }

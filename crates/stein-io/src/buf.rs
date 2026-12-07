@@ -61,7 +61,10 @@ impl BufId {
 #[must_use = "a buffer neither released nor handed to an operation is lost to the arena"]
 #[derive(Debug, PartialEq, Eq)]
 pub struct Buf {
+    /// The buffer, to read with [`crate::Io::filled`] and hand back with
+    /// [`crate::Io::release`] or to another operation.
     pub id: BufId,
+    /// Bytes the kernel wrote from the start of the buffer.
     pub len: u32,
 }
 
@@ -117,6 +120,8 @@ impl<T> DerefMut for Col<'_, T> {
     }
 }
 
+/// The driver's arena of equal buffers and who holds each, the caller, the kernel or the
+/// provided ring. Read through [`crate::Io::bufs`], changed only by the driver.
 pub struct Bufs<'a> {
     /// The arena. Raw, since the kernel writes buffers it holds while the caller reads others.
     mem: Pinned<u8>,
@@ -220,6 +225,7 @@ impl<'a> Bufs<'a> {
         self.reserved
     }
 
+    /// Whether `id` is one of the provided ring's buffers rather than the free list's.
     pub fn in_ring(&self, id: &BufId) -> bool {
         self.index(id).is_some_and(|i| self.ring_at(i))
     }
@@ -234,18 +240,22 @@ impl<'a> Bufs<'a> {
         true
     }
 
+    /// Bytes in each buffer.
     pub fn size(&self) -> u32 {
         self.size
     }
 
+    /// Buffers in the arena, the ring's included.
     pub fn count(&self) -> usize {
         self.count as usize
     }
 
+    /// Buffers on the free list, not counting free ones in the ring.
     pub fn available(&self) -> usize {
         self.free_len as usize
     }
 
+    /// No buffer on the free list, so [`Bufs::take`] fails.
     pub fn is_empty(&self) -> bool {
         self.free_len == 0
     }

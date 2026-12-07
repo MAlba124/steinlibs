@@ -188,6 +188,7 @@ impl Io {
         Ok(io)
     }
 
+    /// How the ring was set up, [`RingFlags::None`] on a readiness backend.
     pub fn ring_flags(&self) -> RingFlags {
         self.q.ring_flags()
     }
@@ -253,6 +254,7 @@ impl Io {
         self.ring_free = entries;
     }
 
+    /// The backend this driver started on.
     pub fn backend(&self) -> Backend {
         self.q.backend()
     }
@@ -264,6 +266,7 @@ impl Io {
         self.q.as_fd()
     }
 
+    /// The arena, to read its size and how many buffers are free.
     pub fn bufs(&self) -> &Bufs<'static> {
         &self.bufs
     }
@@ -354,10 +357,13 @@ impl Io {
         self.ops.get(id).is_some_and(|o| !o.done)
     }
 
+    /// The descriptor a live op works on, `None` for a timeout or an unknown id.
     pub fn op_fd(&self, id: OpId) -> Option<RawFd> {
         self.ops.get(id).map(|o| o.fd).filter(|&fd| fd >= 0)
     }
 
+    /// A [`Kind::Timeout`] that completes with `Ok(0)` once `after` passed. A cancelled
+    /// one never completes, see [`Io::cancel`].
     pub fn timeout(&mut self, after: Duration) -> Result<OpId, IoError> {
         self.call(|io| io.timeout_in(after))
     }
@@ -396,6 +402,8 @@ impl Io {
         borrow(&self.owned, fd)
     }
 
+    /// The local address of an owned socket, `None` for an unknown number or a socket that
+    /// is not an internet one.
     pub fn local_addr(&self, fd: RawFd) -> Option<SocketAddr> {
         net::local_addr(borrow(&self.owned, fd)?).ok()
     }
@@ -592,6 +600,8 @@ impl Io {
         self.q.submit()
     }
 
+    /// The oldest completion not taken yet. A final one frees its [`OpId`] here, so the
+    /// id names nothing once its final completion is taken.
     pub fn next_completion(&mut self) -> Option<Completion> {
         // Read in place, popped once straight to the caller.
         let c = self.done.front()?;

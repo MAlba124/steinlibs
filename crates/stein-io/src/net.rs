@@ -87,6 +87,7 @@ pub fn udp_bind(addr: SocketAddr) -> Result<OwnedFd, Errno> {
     Ok(fd)
 }
 
+/// Local address of a bound internet socket. A socket of another family is an error.
 pub fn local_addr(fd: impl AsFd) -> Result<SocketAddr, Errno> {
     SocketAddr::try_from(net::getsockname(fd)?)
 }
@@ -109,6 +110,7 @@ pub enum Started {
     Done,
     /// Wait for writable.
     Pending,
+    /// The connect failed at once, with this error.
     Failed(Errno),
 }
 
@@ -124,6 +126,7 @@ pub fn tcp_connect(addr: SocketAddr) -> Result<(OwnedFd, Started), Errno> {
     Ok((fd, started))
 }
 
+/// Address of a local stream socket to connect to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnixAddr<'p> {
     /// Filesystem path, no terminator.

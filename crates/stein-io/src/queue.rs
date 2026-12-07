@@ -65,7 +65,9 @@ pub const POSITION: u64 = u64::MAX;
 /// Dir fd for paths relative to the working directory. `AT_FDCWD`, -100 on Linux and -2
 /// on Apple targets.
 pub const CWD: RawFd = libc::AT_FDCWD;
+/// Regions a queue holds at once, see [`Queue::register`].
 pub const REGIONS: usize = 16;
+/// Provided buffer groups a queue holds at once, see [`Queue::add_group`].
 pub const GROUPS: usize = 64;
 /// More completions follow for the same operation.
 pub const F_MORE: u32 = 1 << 1;
@@ -79,8 +81,10 @@ pub const MAX_RW_COUNT: u32 = 0x7fff_f000;
 /// Longest wait, about 136 years. Longer timeouts and ticks wait this long.
 const FOREVER: Duration = Duration::from_secs(u32::MAX as u64);
 
+/// The descriptor an operation works on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fd {
+    /// A descriptor number the caller keeps open until the operation's final completion.
     Raw(RawFd),
     /// Index into the [`Queue::register_files`] table.
     Fixed(u32),
@@ -104,6 +108,7 @@ pub struct Mem {
 static STAMPS: AtomicU64 = AtomicU64::new(1);
 
 impl Mem {
+    /// No memory. For an unused [`Op::SendMsg`] control or an empty path.
     pub const EMPTY: Mem = Mem {
         ptr: core::ptr::null_mut(),
         len: 0,
@@ -128,18 +133,23 @@ impl Mem {
         }
     }
 
+    /// Address of the first byte.
     pub fn ptr(&self) -> *mut u8 {
         self.ptr
     }
 
+    /// Length in bytes, at most `u32::MAX`.
     pub fn len(&self) -> usize {
         self.len as usize
     }
 
+    /// Zero bytes.
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
+    /// The registered buffer index of a fixed region's memory, which reads and writes on
+    /// the ring use.
     pub fn fixed(&self) -> Option<u16> {
         (self.fixed != u16::MAX).then_some(self.fixed)
     }
@@ -174,27 +184,33 @@ impl Key {
         Key(((generation as u64) << 32) | slot as u64)
     }
 
+    /// The slot, in the low 32 bits.
     pub fn slot(self) -> u32 {
         self.0 as u32
     }
 
+    /// The slot's generation when the push took it, in the high 32 bits.
     pub fn generation(self) -> u32 {
         (self.0 >> 32) as u32
     }
 }
 
+/// One completion, as [`Queue::pop`] and [`Queue::reap`] hand it out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Cqe {
+    /// The tag the push gave, or a posted value, see [`Cqe::is_posted`].
     pub user: u64,
     /// Bytes moved, a descriptor, or negated errno.
     pub res: i32,
+    /// [`F_MORE`], [`F_BUFFER`] with the buffer index, and [`F_POSTED`].
     pub flags: u32,
     /// Peer of [`Op::RecvFrom`] or one-shot [`Op::Accept`], if an internet address.
     pub addr: Option<SocketAddr>,
 }
 
 impl Cqe {
+    /// All zeros, to fill an array [`Queue::reap`] writes into.
     pub const EMPTY: Cqe = Cqe {
         user: 0,
         res: 0,
@@ -204,6 +220,7 @@ impl Cqe {
 }
 
 impl Cqe {
+    /// More completions follow for the same operation, which still holds its slot.
     pub fn more(&self) -> bool {
         self.flags & F_MORE != 0
     }
@@ -218,6 +235,7 @@ impl Cqe {
         self.flags & F_POSTED != 0
     }
 
+    /// `res` as a count or descriptor, or its error.
     pub fn result(&self) -> Result<u32, Errno> {
         match self.res {
             r if r < 0 => Err(Errno::from_raw_os_error(-r)),
@@ -231,6 +249,7 @@ impl Cqe {
 pub struct Closing(RawFd);
 
 impl Closing {
+    /// The number being closed, for logs and bookkeeping. The queue still owns it.
     pub fn raw(&self) -> RawFd {
         self.0
     }
@@ -247,43 +266,66 @@ pub enum Op {
     Nop,
     /// Read at `at`, or the position for [`POSITION`].
     Read {
+        /// The file.
         fd: Fd,
+        /// Where the bytes land. The result counts the bytes read, zero at the end.
         mem: Mem,
+        /// File offset, or [`POSITION`].
         at: u64,
     },
+    /// Write `mem` at `at`, or the position for [`POSITION`]. Completes with the bytes
+    /// written, which may be fewer.
     Write {
+        /// The file.
         fd: Fd,
+        /// The bytes to write.
         mem: Mem,
+        /// File offset, or [`POSITION`].
         at: u64,
     },
+    /// Receive what is there into `mem`, up to its length. Zero is the end of the stream.
     Recv {
+        /// The socket.
         fd: Fd,
+        /// Where the bytes land.
         mem: Mem,
     },
     /// Multishot into buffers of `group`.
     RecvMulti {
+        /// The socket.
         fd: Fd,
+        /// The provided ring each receive takes a buffer from, see [`Cqe::buffer`].
         group: Group,
     },
     /// Send what fits, completing with the count sent. Linked to the next by
     /// [`Queue::link`], all of it. No `SIGPIPE`.
     Send {
+        /// The socket.
         fd: Fd,
+        /// The bytes to send.
         mem: Mem,
     },
+    /// Send one datagram to `to`. No `SIGPIPE`.
     SendTo {
+        /// The socket.
         fd: Fd,
+        /// The datagram.
         mem: Mem,
+        /// Where it goes.
         to: SocketAddr,
     },
     /// Source comes back in [`Cqe::addr`].
     RecvFrom {
+        /// The socket.
         fd: Fd,
+        /// Where the datagram lands, cut to its length.
         mem: Mem,
     },
     /// Fill all of `mem` from a stream, or up to its end. One completion.
     RecvAll {
+        /// The socket.
         fd: Fd,
+        /// Where the bytes land.
         mem: Mem,
     },
     /// Multishot into buffers of `group`, laid out as `io_uring_recvmsg_out`.
@@ -291,132 +333,208 @@ pub enum Op {
     /// A push whose header, name room and `control` pass an `i32` count is refused with
     /// [`IoError::ControlTooLong`].
     RecvMsgMulti {
+        /// The socket.
         fd: Fd,
+        /// The provided ring each receive takes a buffer from, see [`Cqe::buffer`].
         group: Group,
+        /// Leave [`ADDR_LEN`] bytes of room for the sender's address after the header.
         name: bool,
+        /// Bytes of room for control messages, [`crate::msg::CONTROL_ROOM`] in the
+        /// driver's layout.
         control: u32,
     },
     /// Send with encoded control messages, to `to` or the connected peer. No `SIGPIPE`.
     SendMsg {
+        /// The socket.
         fd: Fd,
+        /// The bytes to send.
         mem: Mem,
+        /// Control messages as [`crate::msg::encode`] writes them, or [`Mem::EMPTY`].
+        /// [`Queue::push_control`] fills it from a copy in the slot.
         control: Mem,
+        /// The destination, `None` for a connected socket.
         to: Option<SocketAddr>,
     },
     /// Non-blocking, close-on-exec. Result is the caller's new descriptor. One-shot
     /// fills [`Cqe::addr`].
     Accept {
+        /// The listening socket.
         fd: Fd,
+        /// One completion per connection until cancelled or failed.
         multi: bool,
     },
+    /// Connect a socket to `to`. Completes with zero once connected.
     Connect {
+        /// The socket.
         fd: Fd,
+        /// The peer.
         to: SocketAddr,
     },
     /// Wait for `POLL*` `events`. Result is what fired.
     Poll {
+        /// The descriptor to watch.
         fd: Fd,
+        /// `POLLIN`, `POLLOUT` and the like, as `poll(2)` takes them.
         events: u32,
+        /// One completion per readiness until cancelled.
         multi: bool,
     },
     /// `path` is NUL terminated.
     Open {
+        /// Directory a relative `path` resolves against, or [`CWD`].
         dir: RawFd,
+        /// The path, NUL terminated.
         path: Mem,
+        /// `O_*` flags.
         flags: OFlags,
+        /// Permission bits for a file `flags` create.
         mode: Mode,
     },
     /// `openat2(2)`, `path` NUL terminated. `mode` stays empty unless `flags` create.
     Open2 {
+        /// Directory a relative `path` resolves against, or [`CWD`].
         dir: RawFd,
+        /// The path, NUL terminated.
         path: Mem,
+        /// `O_*` flags.
         flags: OFlags,
+        /// Permission bits for a file `flags` create.
         mode: Mode,
+        /// How the path may resolve, `RESOLVE_*`.
         resolve: ResolveFlags,
     },
     /// Writes a `struct statx` to `out`, see [`statx_of`]. Empty path means `dir` itself.
     /// A symlink at the end of `path` is stated itself unless `follow`. Asks [`STATX_MASK`].
     Statx {
+        /// Directory a relative `path` resolves against, or the descriptor stated for an
+        /// empty one.
         dir: RawFd,
+        /// The path, NUL terminated, or empty.
         path: Mem,
+        /// At least [`STATX_LEN`] bytes the result lands in.
         out: Mem,
+        /// Follow a symlink at the end of `path`.
         follow: bool,
     },
+    /// `renameat(2)` of `from` to `to`, both NUL terminated.
     Rename {
+        /// Directory a relative `from` resolves against, or [`CWD`].
         from_dir: RawFd,
+        /// The old path.
         from: Mem,
+        /// Directory a relative `to` resolves against, or [`CWD`].
         to_dir: RawFd,
+        /// The new path.
         to: Mem,
     },
+    /// `unlinkat(2)` of a NUL terminated path.
     Unlink {
+        /// Directory a relative `path` resolves against, or [`CWD`].
         dir: RawFd,
+        /// The path, NUL terminated.
         path: Mem,
+        /// Remove an empty directory rather than a file.
         rmdir: bool,
     },
     /// `mkdirat(2)`, `path` NUL terminated. Needs kernel 5.15 on the ring.
     Mkdir {
+        /// Directory a relative `path` resolves against, or [`CWD`].
         dir: RawFd,
+        /// The path, NUL terminated.
         path: Mem,
+        /// Permission bits of the new directory.
         mode: Mode,
     },
     /// Pushed by [`Queue::close`] only.
     Close {
+        /// The descriptor the queue owns and closes.
         fd: Closing,
     },
+    /// `fsync(2)`, or `fdatasync(2)` with `data_only`.
     Fsync {
+        /// The file.
         fd: Fd,
+        /// Sync the data and only the metadata needed to read it back.
         data_only: bool,
     },
     /// `sync_file_range(2)` of `len` bytes at `at`, `SYNC_FILE_RANGE_*` `flags`.
     SyncFileRange {
+        /// The file.
         fd: Fd,
+        /// Start of the range.
         at: u64,
+        /// Length of the range, zero meaning to the end.
         len: u32,
+        /// `SYNC_FILE_RANGE_*` bits.
         flags: u32,
     },
     /// `posix_fadvise(2)` of `len` bytes at `at`, zero meaning to the end.
     Fadvise {
+        /// The file.
         fd: Fd,
+        /// Start of the range.
         at: u64,
+        /// Length of the range, zero meaning to the end.
         len: u32,
+        /// `POSIX_FADV_*` advice.
         advice: i32,
     },
+    /// `fallocate(2)` of `len` bytes at `at`, growing the file if it ends before.
     Fallocate {
+        /// The file.
         fd: Fd,
+        /// Start of the range.
         at: u64,
+        /// Length of the range.
         len: u64,
     },
     /// Needs kernel 6.9 on the ring.
     Truncate {
+        /// The file.
         fd: Fd,
+        /// Its new length.
         len: u64,
     },
     /// Up to `len` bytes, one side a pipe. Short moves are not resubmitted. On
     /// `epoll` an empty `from` gives `EAGAIN` and a full `to` is waited on.
     Splice {
+        /// Where the bytes come from.
         from: Fd,
+        /// Offset in `from`, or [`POSITION`]. Must be [`POSITION`] for a pipe.
         at: u64,
+        /// Where the bytes go.
         to: Fd,
+        /// Most bytes to move.
         len: u32,
     },
+    /// `setsockopt(2)` with the bytes of `value`.
     SetSockOpt {
+        /// The socket.
         fd: Fd,
+        /// `SOL_*` level.
         level: u32,
+        /// Option name at that level.
         name: u32,
+        /// The option's value, as the kernel reads it.
         value: Mem,
     },
     /// Completes with `ETIME`.
     Timeout {
+        /// How long to wait. Anything past about 136 years waits that long.
         after: Duration,
     },
     /// Private futex wait on the `u32` at `word`. Ring only.
     FutexWait {
+        /// Four aligned bytes holding the futex word.
         word: Mem,
+        /// Wait only while the word holds this value.
         value: u32,
     },
     /// Post `value` to another ring's completion queue with [`F_POSTED`]. Ring only.
     Post {
+        /// The other ring's descriptor.
         ring: RawFd,
+        /// What its [`Cqe::user`] carries.
         value: u64,
     },
 }
@@ -455,12 +573,16 @@ pub enum RingFlags {
     Plain,
 }
 
+/// The backend [`Queue::new`] asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Want {
     /// The ring, else `epoll`. `kqueue` on Apple targets.
     Any,
+    /// `io_uring` only, Linux.
     Uring,
+    /// `epoll` only, Linux and Android.
     Epoll,
+    /// `kqueue` only, Apple targets.
     Kqueue,
 }
 
@@ -474,8 +596,10 @@ impl Want {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// How [`Queue::new`] starts a queue. Made by [`Setup::new`] or [`Setup::default`].
 #[non_exhaustive]
 pub struct Setup {
+    /// The backend to start.
     pub want: Want,
     /// Only the creating thread submits and waits. Falls back on older kernels,
     /// see [`Queue::ring_flags`].
@@ -512,7 +636,9 @@ impl Default for Setup {
 /// A failed start, returning the store.
 #[non_exhaustive]
 pub struct Refused {
+    /// The store the queue was to run on, to try again with.
     pub store: Owned,
+    /// Why it did not start.
     pub error: IoError,
 }
 
@@ -525,7 +651,9 @@ impl core::fmt::Debug for Refused {
 /// A close that never reached the queue, returning the descriptor.
 #[derive(Debug)]
 pub struct CloseRefused {
+    /// The descriptor, still open and the caller's again.
     pub fd: OwnedFd,
+    /// Why the close was not queued.
     pub error: IoError,
 }
 
@@ -583,6 +711,7 @@ enum Engine {
     Ready(poller::Poll),
 }
 
+/// A completion queue over owned slots, see the module docs.
 pub struct Queue {
     /// Dropped first. A dup of the ring fd, from `Io::mailbox` or a clone of
     /// [`Queue::as_fd`], keeps the kernel context alive past it, so the order alone proves
@@ -680,6 +809,7 @@ impl Queue {
         })
     }
 
+    /// The backend this queue started on.
     pub fn backend(&self) -> Backend {
         match self.engine {
             #[cfg(target_os = "linux")]
@@ -712,10 +842,12 @@ impl Queue {
         }
     }
 
+    /// Operations pushed whose final completion was not taken yet.
     pub fn in_flight(&self) -> usize {
         self.live as usize
     }
 
+    /// Slots free for a push, retired ones not counted.
     pub fn room(&mut self) -> usize {
         self.slots.len() - self.live as usize - self.retired as usize
     }
@@ -1219,6 +1351,7 @@ impl Queue {
         }
     }
 
+    /// The next available completion, see [`Queue::reap`].
     pub fn pop(&mut self) -> Option<Cqe> {
         let mut one = [Cqe::EMPTY];
         (self.reap(&mut one) == 1).then_some(one[0])
@@ -1357,6 +1490,7 @@ impl Queue {
         }
     }
 
+    /// Whether `region` is registered with the ring as a fixed buffer.
     pub fn is_fixed(&self, region: Region) -> bool {
         self.regions
             .get(region.0 as usize)
@@ -1365,6 +1499,9 @@ impl Queue {
             .is_some_and(|r| r.fixed != u16::MAX)
     }
 
+    /// `len` bytes at `at` of a registered region, stamped with it so a push refuses the
+    /// result once the region is unregistered. [`IoError::OutOfRegion`] for a range past
+    /// its end, longer than `u32::MAX` or of an unknown region.
     pub fn mem(&self, region: Region, at: usize, len: usize) -> Result<Mem, IoError> {
         let Some(r) = self.regions.get(region.0 as usize).copied().flatten() else {
             return Err(IoError::OutOfRegion { at, len, size: 0 });
@@ -1885,6 +2022,7 @@ fn orphan(op: &Op, res: i32) {
 pub struct RingPage(pub [u8; PAGE]);
 
 impl RingPage {
+    /// A zeroed page, as [`Queue::add_group`] wants a ring.
     pub const ZERO: RingPage = RingPage([0; PAGE]);
 }
 
@@ -1892,6 +2030,7 @@ const PAGE: usize = 4096;
 /// `struct io_uring_buf` size.
 const RING_ENTRY: usize = 16;
 
+/// Pages a provided ring of `entries` buffers takes, see [`Owned::with_rings`].
 pub const fn ring_pages(entries: usize) -> usize {
     (entries * RING_ENTRY).div_ceil(PAGE)
 }
@@ -1956,6 +2095,7 @@ pub fn addr_of(bytes: &[u8]) -> Option<SocketAddr> {
 /// Inline control room for [`Queue::push_control`].
 pub const CONTROL_ROOM: usize = 64;
 
+/// Bytes of room for a socket address, a `sockaddr_storage`. See [`addr_of`].
 pub const ADDR_LEN: usize = size_of::<rustix::net::addr::SocketAddrStorage>();
 
 #[cfg(test)]

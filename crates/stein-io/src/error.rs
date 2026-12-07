@@ -13,14 +13,26 @@ pub enum IoError {
     /// A buffer the caller does not hold, one free or with the kernel.
     NotHeld(u16),
     /// The arena cannot be divided into buffers of the requested size.
-    BadArena { bytes: usize, buffer: usize },
+    BadArena {
+        /// Bytes on offer. For a provided ring of a bad shape, the entries asked for.
+        bytes: usize,
+        /// Bytes asked for each buffer, or for the ring. Zero for a ring of a bad shape.
+        buffer: usize,
+    },
     /// More slots than a handle can address, or more buffers than an id can.
     TooManySlots(usize),
     /// A path does not fit in one buffer. Usually the buffer size is too small.
-    PathTooLong { len: usize, max: usize },
+    PathTooLong {
+        /// Path length in bytes.
+        len: usize,
+        /// Longest path that fits.
+        max: usize,
+    },
     /// Neither backend could be started.
     NoBackend {
+        /// Why `io_uring` failed to start.
         uring: rustix::io::Errno,
+        /// Why the readiness backend failed to start.
         epoll: rustix::io::Errno,
     },
     /// The kernel refused a call the driver made on its own behalf.
@@ -28,9 +40,21 @@ pub enum IoError {
     /// Every region slot is taken. Regions are never freed.
     RegionsFull,
     /// A range outside its region, or an unknown region.
-    OutOfRegion { at: usize, len: usize, size: usize },
+    OutOfRegion {
+        /// Start of the range in the region.
+        at: usize,
+        /// Length of the range.
+        len: usize,
+        /// Size of the region, zero for an unknown one.
+        size: usize,
+    },
     /// A control message larger than the header's control room.
-    ControlTooLong { len: usize, max: usize },
+    ControlTooLong {
+        /// Bytes asked for.
+        len: usize,
+        /// Most that fit.
+        max: usize,
+    },
     /// The operation needs a provided buffer ring and there is none.
     NoBufRing,
     /// Not an open, or one that already has a stat waiting.
@@ -40,13 +64,23 @@ pub enum IoError {
     /// A [`crate::queue::Mem`] of a region its queue no longer has.
     StaleMem,
     /// A region range an operation in flight names.
-    RegionBusy { at: usize, len: usize },
+    RegionBusy {
+        /// Start of the busy range in the region.
+        at: usize,
+        /// Length of the busy range.
+        len: usize,
+    },
     /// A buffer on loan, so the arena cannot be laid out again, or a provided buffer id a
     /// group still holds.
     Loaned(u16),
     /// A read or write longer than one call moves, see [`crate::queue::MAX_RW_COUNT`], or
     /// a range past the driver's buffer size, its end as `len`.
-    TooLong { len: usize, max: usize },
+    TooLong {
+        /// Length, or the range's end, asked for.
+        len: usize,
+        /// Most allowed.
+        max: usize,
+    },
 }
 
 impl fmt::Display for IoError {
