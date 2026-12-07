@@ -889,17 +889,17 @@ pub(super) mod sys {
 
     use super::super::Mem;
 
-    // The 64-bit offset calls, so a 32-bit `off_t` never cuts an offset or length and a
-    // file past 2 GiB opens.
+    // The 64-bit offset calls, so a 32-bit `off_t` never cuts an offset or length, a file
+    // past 2 GiB opens and its stat does not fail with `EOVERFLOW`.
     #[cfg(target_vendor = "apple")]
     use libc::{
-        ftruncate as ftruncate_wide, openat as openat_wide, pread as pread_wide,
-        pwrite as pwrite_wide,
+        fstat as fstat_wide, ftruncate as ftruncate_wide, openat as openat_wide,
+        pread as pread_wide, pwrite as pwrite_wide, stat as stat_wide,
     };
     #[cfg(any(target_os = "linux", target_os = "android"))]
     use libc::{
-        ftruncate64 as ftruncate_wide, openat64 as openat_wide, pread64 as pread_wide,
-        pwrite64 as pwrite_wide,
+        fstat64 as fstat_wide, ftruncate64 as ftruncate_wide, openat64 as openat_wide,
+        pread64 as pread_wide, pwrite64 as pwrite_wide, stat64 as stat_wide,
     };
 
     pub(in crate::queue) fn ret(r: isize) -> i32 {
@@ -1137,8 +1137,8 @@ pub(super) mod sys {
     /// The `S_IFMT` bits of `fd`'s mode, `None` when `fstat` fails.
     #[allow(clippy::unnecessary_cast)]
     fn type_of(fd: RawFd) -> Option<u32> {
-        let mut st = core::mem::MaybeUninit::<libc::stat>::uninit();
-        if unsafe { libc::fstat(fd, st.as_mut_ptr()) } != 0 {
+        let mut st = core::mem::MaybeUninit::<stat_wide>::uninit();
+        if unsafe { fstat_wide(fd, st.as_mut_ptr()) } != 0 {
             return None;
         }
         // SAFETY: `fstat` succeeded and filled it.
@@ -1228,5 +1228,25 @@ pub(super) mod sys {
     pub(super) fn close(fd: RawFd) -> i32 {
         // Not retried, the fd is closed even after EINTR.
         ret(unsafe { libc::close(fd) } as isize)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used)]
+
+    use std::os::fd::AsRawFd;
+
+    /// A file past 2 GiB is told regular. The 32-bit `fstat` of 32-bit glibc fails on it
+    /// with `EOVERFLOW`, which made it look pollable and its positioned read fail on epoll.
+    #[test]
+    fn a_file_past_two_gib_is_regular() {
+        let name = format!("stein-io-regular-{}", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let file = std::fs::File::create(&path).expect("create");
+        file.set_len(3 << 30).expect("sparse");
+        let regular = super::sys::regular(file.as_raw_fd());
+        let _ = std::fs::remove_file(&path);
+        assert!(regular, "a sparse 3 GiB file is not regular");
     }
 }
