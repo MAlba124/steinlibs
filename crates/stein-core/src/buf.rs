@@ -36,23 +36,83 @@ impl BlockMeta {
     };
 }
 
+/// Why [`BlockPool::new`] refused its storage. Construction only, a built pool returns
+/// [`BlockError`] instead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum BufError {
-    /// No free block.
-    Exhausted,
-    /// Write does not fit, even after compaction.
-    BlockFull,
-    /// `storage` does not split evenly into a positive number of blocks.
-    BadStorage { bytes: usize, blocks: usize },
+    /// `storage` does not split evenly into a positive number of non-empty blocks.
+    BadStorage {
+        /// Length of the byte storage.
+        bytes: usize,
+        /// Block count, the length of `meta`.
+        blocks: usize,
+    },
     /// `meta` and `free` differ in length.
-    LengthMismatch { meta: usize, free: usize },
-    /// More blocks than a `u32` index addresses.
+    LengthMismatch {
+        /// Length of the meta column.
+        meta: usize,
+        /// Length of the free stack column.
+        free: usize,
+    },
+    /// More blocks than a `u32` index addresses. Carries the block count.
     TooManyBlocks(usize),
-    /// Block size past the `u32` cursors. The pool as a whole may be larger.
+    /// Block size past the `u32` cursors. The pool as a whole may be larger. Carries the
+    /// block size.
     BlockTooLarge(usize),
-    /// Release of a block this id does not hold, already released or reacquired. Refused.
+}
+
+impl core::fmt::Display for BufError {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            BufError::BadStorage { bytes, blocks } => write!(
+                formatter,
+                "{bytes} bytes do not split into {blocks} equal non-empty blocks"
+            ),
+            BufError::LengthMismatch { meta, free } => write!(
+                formatter,
+                "block columns differ in length, {meta} meta, {free} free"
+            ),
+            BufError::TooManyBlocks(count) => {
+                write!(formatter, "{count} blocks exceed the u32 block index")
+            }
+            BufError::BlockTooLarge(size) => {
+                write!(formatter, "block size {size} exceeds the u32 cursors")
+            }
+        }
+    }
+}
+
+impl core::error::Error for BufError {}
+
+/// Why an operation on a built [`BlockPool`] was refused. The pool is unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BlockError {
+    /// No free block to acquire.
+    Exhausted,
+    /// The write does not fit, even after compaction.
+    BlockFull,
+    /// The id does not hold its block, because it was released, reacquired by another id
+    /// or comes from another pool.
     NotHeld(BlockId),
 }
+
+impl core::fmt::Display for BlockError {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            BlockError::Exhausted => formatter.write_str("no free block"),
+            BlockError::BlockFull => formatter.write_str("write does not fit in the block"),
+            BlockError::NotHeld(id) => write!(
+                formatter,
+                "block {} is not held at generation {}",
+                id.index, id.generation
+            ),
+        }
+    }
+}
+
+impl core::error::Error for BlockError {}
 
 /// Size of each of `blocks` equal blocks carved from `bytes`.
 fn block_size(bytes: usize, blocks: usize) -> Result<usize, BufError> {
@@ -143,9 +203,9 @@ impl<'a> BlockPool<'a> {
         self.storage.len()
     }
 
-    pub fn acquire(&mut self) -> Result<BlockId, BufError> {
+    pub fn acquire(&mut self) -> Result<BlockId, BlockError> {
         if self.free_len == 0 {
-            return Err(BufError::Exhausted);
+            return Err(BlockError::Exhausted);
         }
         self.free_len -= 1;
         let index = self.free[self.free_len as usize];
@@ -162,12 +222,12 @@ impl<'a> BlockPool<'a> {
 
     /// Return a held block. Refuses an id that does not hold it, so a double release or a
     /// stale copy cannot hand one block to two owners.
-    pub fn release(&mut self, id: BlockId) -> Result<(), BufError> {
+    pub fn release(&mut self, id: BlockId) -> Result<(), BlockError> {
         let Some(m) = self.meta.get_mut(id.index as usize) else {
-            return Err(BufError::NotHeld(id));
+            return Err(BlockError::NotHeld(id));
         };
         if m.generation != id.generation {
-            return Err(BufError::NotHeld(id));
+            return Err(BlockError::NotHeld(id));
         }
         // Held is odd and at most RETIRED - 1, so no overflow.
         let generation = id.generation + 1;
@@ -222,9 +282,9 @@ impl<'a> BlockPool<'a> {
     }
 
     /// Append bytes, compacting first if needed.
-    pub fn append(&mut self, id: BlockId, bytes: &[u8]) -> Result<(), BufError> {
+    pub fn append(&mut self, id: BlockId, bytes: &[u8]) -> Result<(), BlockError> {
         if bytes.len() > self.writable(id) {
-            return Err(BufError::BlockFull);
+            return Err(BlockError::BlockFull);
         }
         let i = self.at(id);
         if (self.block_size - self.meta[i].filled as usize) < bytes.len() {
@@ -307,7 +367,7 @@ mod tests {
         let (mut s, mut m, mut f) = blocks!(16, 1);
         let mut p = BlockPool::new(&mut s, &mut m, &mut f).expect("valid storage");
         let _a = p.acquire().expect("free");
-        assert_eq!(p.acquire(), Err(BufError::Exhausted));
+        assert_eq!(p.acquire(), Err(BlockError::Exhausted));
         assert_eq!(p.total_blocks(), 1, "must not grow");
     }
 
@@ -351,7 +411,7 @@ mod tests {
         let (mut s, mut m, mut f) = blocks!(4, 1);
         let mut p = BlockPool::new(&mut s, &mut m, &mut f).expect("valid storage");
         let b = p.acquire().expect("free");
-        assert_eq!(p.append(b, b"toolong"), Err(BufError::BlockFull));
+        assert_eq!(p.append(b, b"toolong"), Err(BlockError::BlockFull));
         assert!(p.is_empty(b), "failed append must not partially write");
     }
 
@@ -441,12 +501,12 @@ mod tests {
         let a = p.acquire().expect("free");
         let _b = p.acquire().expect("free");
         assert_eq!(p.release(a), Ok(()));
-        assert_eq!(p.release(a), Err(BufError::NotHeld(a)));
+        assert_eq!(p.release(a), Err(BlockError::NotHeld(a)));
         assert_eq!(p.free_blocks(), 2, "the refused release pushed nothing");
         let x = p.acquire().expect("free");
         let y = p.acquire().expect("free");
         assert_ne!(x.index(), y.index(), "two owners of one block");
-        assert_eq!(p.acquire(), Err(BufError::Exhausted));
+        assert_eq!(p.acquire(), Err(BlockError::Exhausted));
     }
 
     #[test]
@@ -459,7 +519,7 @@ mod tests {
         let b = p.acquire().expect("free");
         assert_eq!(a.index(), b.index(), "setup: the block is reused");
         p.append(b, b"live").expect("fits");
-        assert_eq!(p.release(stale), Err(BufError::NotHeld(stale)));
+        assert_eq!(p.release(stale), Err(BlockError::NotHeld(stale)));
         assert_eq!(p.data(b), b"live", "the owner lost its bytes");
         let c = p.acquire().expect("one block is free");
         assert_ne!(c.index(), b.index(), "two owners of one block");
@@ -496,7 +556,7 @@ mod tests {
         assert_eq!(p.free_blocks(), 2, "every block is free again");
         let b = p.acquire().expect("free");
         assert_eq!(old.index(), b.index(), "setup: the block is reused");
-        assert_eq!(p.release(old), Err(BufError::NotHeld(old)));
+        assert_eq!(p.release(old), Err(BlockError::NotHeld(old)));
         assert_eq!(p.release(b), Ok(()));
     }
 
@@ -513,11 +573,36 @@ mod tests {
         assert_eq!(p.free_blocks(), 1, "a retired block left the free stack");
         let b = p.acquire().expect("block 1 is free");
         assert_eq!(b.index(), 1, "a retired block was reissued");
-        assert_eq!(p.acquire(), Err(BufError::Exhausted));
-        assert_eq!(p.release(a), Err(BufError::NotHeld(a)));
+        assert_eq!(p.acquire(), Err(BlockError::Exhausted));
+        assert_eq!(p.release(a), Err(BlockError::NotHeld(a)));
         assert_eq!(p.release(b), Ok(()));
         let p = BlockPool::new(&mut s, &mut m, &mut f).expect("valid storage");
         assert_eq!((p.retired_blocks(), p.free_blocks()), (1, 1), "retirement survives");
+    }
+
+    #[test]
+    fn storage_and_block_errors_are_core_errors_with_messages() {
+        use std::string::ToString;
+        let storage: &dyn core::error::Error = &BufError::BadStorage {
+            bytes: 10,
+            blocks: 4,
+        };
+        assert_eq!(
+            storage.to_string(),
+            "10 bytes do not split into 4 equal non-empty blocks"
+        );
+        let (mut s, mut m, mut f) = blocks!(8, 1);
+        let mut p = BlockPool::new(&mut s, &mut m, &mut f).expect("valid storage");
+        let held = p.acquire().expect("free");
+        let exhausted: BlockError = p.acquire().expect_err("one block, held");
+        assert_eq!(exhausted, BlockError::Exhausted);
+        let runtime: &dyn core::error::Error = &exhausted;
+        assert_eq!(runtime.to_string(), "no free block");
+        assert_eq!(p.release(held), Ok(()));
+        assert_eq!(
+            p.release(held).err().map(|error| error.to_string()),
+            Some("block 0 is not held at generation 1".to_string())
+        );
     }
 
     #[test]

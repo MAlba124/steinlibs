@@ -21,21 +21,55 @@
 /// Smallest capacity with a usable slot under the load ceiling.
 pub const MIN_CAPACITY: usize = 4;
 
+/// Why [`KeyedStore::new`] refused its storage. Construction only, a built store never
+/// returns it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum KeyedError {
     /// The three backing slices differ in length.
     LengthMismatch {
+        /// Length of the key column.
         keys: usize,
+        /// Length of the value column.
         values: usize,
+        /// Length of the last touched frame column.
         last_touched: usize,
     },
-    /// Capacity must be a power of two so probing can mask.
+    /// Capacity must be a power of two so probing can mask. Carries the capacity.
     NotPowerOfTwo(usize),
-    /// Below [`MIN_CAPACITY`], where the load ceiling leaves no usable slot.
+    /// Below [`MIN_CAPACITY`], where the load ceiling leaves no usable slot. Carries the
+    /// capacity.
     TooSmall(usize),
-    /// The live count is a `u32`.
+    /// More slots than the `u32` live count covers. Carries the capacity.
     TooManySlots(usize),
 }
+
+impl core::fmt::Display for KeyedError {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            KeyedError::LengthMismatch {
+                keys,
+                values,
+                last_touched,
+            } => write!(
+                formatter,
+                "keyed store columns differ in length, {keys} keys, {values} values, {last_touched} stamps"
+            ),
+            KeyedError::NotPowerOfTwo(capacity) => {
+                write!(formatter, "capacity {capacity} is not a power of two")
+            }
+            KeyedError::TooSmall(capacity) => write!(
+                formatter,
+                "capacity {capacity} is below the minimum of {MIN_CAPACITY}"
+            ),
+            KeyedError::TooManySlots(capacity) => {
+                write!(formatter, "{capacity} slots exceed the u32 live count")
+            }
+        }
+    }
+}
+
+impl core::error::Error for KeyedError {}
 
 /// Frame-pruned state keyed by a caller-supplied hash, over parallel borrowed columns.
 ///
@@ -675,6 +709,26 @@ mod tests {
         assert_eq!(
             KeyedStore::new(&mut k, &mut v, &mut t).err(),
             Some(KeyedError::NotPowerOfTwo(0))
+        );
+    }
+
+    #[test]
+    fn keyed_error_is_a_core_error_with_a_message() {
+        use std::string::ToString;
+        let error: &dyn core::error::Error = &KeyedError::NotPowerOfTwo(6);
+        assert_eq!(error.to_string(), "capacity 6 is not a power of two");
+        assert_eq!(
+            KeyedError::TooSmall(2).to_string(),
+            "capacity 2 is below the minimum of 4"
+        );
+        assert_eq!(
+            KeyedError::LengthMismatch {
+                keys: 8,
+                values: 7,
+                last_touched: 8
+            }
+            .to_string(),
+            "keyed store columns differ in length, 8 keys, 7 values, 8 stamps"
         );
     }
 

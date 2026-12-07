@@ -69,17 +69,42 @@ impl<T> Handle<T> {
 const _: () = assert!(core::mem::size_of::<Handle<u8>>() == 8);
 const _: () = assert!(!core::mem::needs_drop::<Handle<u8>>());
 
+/// Why [`Pool::new`] refused its storage. Construction only, a built pool never returns it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PoolError {
     /// The three backing slices differ in length.
     LengthMismatch {
+        /// Length of the value column.
         slots: usize,
+        /// Length of the generation column.
         generations: usize,
+        /// Length of the free stack column.
         free: usize,
     },
-    /// More slots than a `u32` index addresses.
+    /// More slots than a `u32` index addresses. Carries the slot count.
     TooManySlots(usize),
 }
+
+impl core::fmt::Display for PoolError {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            PoolError::LengthMismatch {
+                slots,
+                generations,
+                free,
+            } => write!(
+                formatter,
+                "pool columns differ in length, {slots} slots, {generations} generations, {free} free"
+            ),
+            PoolError::TooManySlots(count) => {
+                write!(formatter, "{count} slots exceed the u32 slot index")
+            }
+        }
+    }
+}
+
+impl core::error::Error for PoolError {}
 
 /// Fixed-capacity pool over caller-supplied parallel slices. Never grows.
 pub struct Pool<'a, T> {
@@ -483,6 +508,22 @@ mod tests {
         // Late completion naming a reused slot.
         let stale: Handle<u32> = Handle::from_user_data(bits);
         assert!(p.get(stale).is_none());
+    }
+
+    #[test]
+    fn pool_error_is_a_core_error_with_a_message() {
+        use std::string::ToString;
+        let error: &dyn core::error::Error = &PoolError::TooManySlots(5);
+        assert_eq!(error.to_string(), "5 slots exceed the u32 slot index");
+        let mismatch = PoolError::LengthMismatch {
+            slots: 4,
+            generations: 3,
+            free: 4,
+        };
+        assert_eq!(
+            mismatch.to_string(),
+            "pool columns differ in length, 4 slots, 3 generations, 4 free"
+        );
     }
 
     #[test]

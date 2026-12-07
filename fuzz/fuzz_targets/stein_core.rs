@@ -6,7 +6,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use libfuzzer_sys::fuzz_target;
-use stein_core::buf::{BlockId, BlockMeta, BlockPool, BufError};
+use stein_core::buf::{BlockError, BlockId, BlockMeta, BlockPool};
 use stein_core::handle::{Handle, Pool};
 use stein_core::keyed::KeyedStore;
 
@@ -256,7 +256,7 @@ fn blocks(ops: &mut Ops<'_>) {
                     assert!(p.is_empty(id));
                     held.push((id, VecDeque::new()));
                 }
-                Err(e) => assert!(e == BufError::Exhausted && held.len() == count),
+                Err(e) => assert!(e == BlockError::Exhausted && held.len() == count),
             },
             1 if !held.is_empty() => {
                 let (id, _) = held.swap_remove(usize::from(ops.u8()) % held.len());
@@ -265,7 +265,7 @@ fn blocks(ops: &mut Ops<'_>) {
             }
             5 if !dead.is_empty() => {
                 let id = dead[usize::from(ops.u8()) % dead.len()];
-                assert_eq!(p.release(id), Err(BufError::NotHeld(id)), "a stale release taken");
+                assert_eq!(p.release(id), Err(BlockError::NotHeld(id)), "a stale release taken");
             }
             2 | 3 if !held.is_empty() => {
                 let i = usize::from(ops.u8()) % held.len();
@@ -278,7 +278,7 @@ fn blocks(ops: &mut Ops<'_>) {
                         assert!(fits);
                         model.extend(&bytes);
                     }
-                    Err(e) => assert!(e == BufError::BlockFull && !fits),
+                    Err(e) => assert!(e == BlockError::BlockFull && !fits),
                 }
             }
             4 if !held.is_empty() => {
@@ -309,6 +309,6 @@ fn blocks(ops: &mut Ops<'_>) {
     };
     assert_eq!(p.free_blocks(), count);
     for id in held.iter().map(|(id, _)| *id).chain(dead) {
-        assert_eq!(p.release(id), Err(BufError::NotHeld(id)));
+        assert_eq!(p.release(id), Err(BlockError::NotHeld(id)));
     }
 }
