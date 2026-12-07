@@ -282,7 +282,7 @@ fn a_forgotten_driver_keeps_its_arena() {
 #[test]
 fn a_waker_on_a_high_fd_wakes_the_readiness_backend() {
     const HOLD: usize = FD_ROOM + 100;
-    if !raise_nofile(HOLD as u64 + 256) {
+    if !raise_nofile(HOLD as libc::rlim_t + 256) {
         return;
     }
     // Tests on other threads close descriptors too, so a waker that took a freed low
@@ -318,7 +318,7 @@ fn a_waker_on_a_high_fd_wakes_the_readiness_backend() {
 }
 
 /// Soft `RLIMIT_NOFILE` to at least `n`, false if the hard limit is lower.
-fn raise_nofile(n: u64) -> bool {
+fn raise_nofile(n: libc::rlim_t) -> bool {
     let mut r = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
