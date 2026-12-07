@@ -249,7 +249,7 @@ fn sockets(b: &mut Bench, round: usize) {
         io.chain();
         let into = io.splice(file, 0, b.pipe.1, 4).expect("splice in");
         let out = io
-            .splice(b.pipe.0, stein_io::APPEND, b.sock, 4)
+            .splice(b.pipe.0, stein_io::POSITION, b.sock, 4)
             .expect("splice out");
         assert_eq!(ok(io, into), 4);
         assert_eq!(ok(io, out), 4);

@@ -870,7 +870,7 @@ fn check_a_file_appends_and_writes_at_offsets(back: Backend) {
     for word in [&b"hello "[..], &b"world\n"[..]] {
         let b = io.alloc().expect("buffer");
         io.buf_mut(&b)[..word.len()].copy_from_slice(word);
-        io.write(fd, b, word.len() as u32, APPEND).expect("write");
+        io.write(fd, b, word.len() as u32, POSITION).expect("write");
         let c = pump(&mut io).expect("write completion");
         assert_eq!(c.kind, Kind::Write);
         assert_eq!(c.result, Ok(word.len() as u32));
@@ -903,7 +903,7 @@ fn check_a_write_to_a_pipe_reaches_the_reader(back: Backend) {
     let fd = io.own(w);
     let b = io.alloc().expect("buffer");
     io.buf_mut(&b)[..4].copy_from_slice(b"ping");
-    io.write(fd, b, 4, APPEND).expect("write");
+    io.write(fd, b, 4, POSITION).expect("write");
     let c = pump(&mut io).expect("write completion");
     assert_eq!(c.result, Ok(4));
     assert!(io.close(fd));

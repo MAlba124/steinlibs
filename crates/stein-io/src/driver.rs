@@ -1146,8 +1146,8 @@ const HARVEST: usize = 64;
 /// Queue slots beyond two per op, for the driver's own entries.
 const SPARE_SLOTS: usize = 16;
 
-/// Write offset meaning the descriptor's own position.
-pub const APPEND: u64 = u64::MAX;
+/// Offset meaning the descriptor's own position.
+pub const POSITION: u64 = queue::POSITION;
 
 /// Initial per-descriptor table size.
 const FD_ROOM: usize = 8192;

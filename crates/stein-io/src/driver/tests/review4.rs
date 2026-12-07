@@ -140,7 +140,7 @@ fn a_close_waits_for_a_chained_op_on_its_fd() {
         let head = io.ready(gate_r, false).expect("ready");
         let b = io.alloc().expect("buffer");
         io.buf_mut(&b)[..4].copy_from_slice(b"late");
-        io.write(w, b, 4, APPEND).expect("write");
+        io.write(w, b, 4, POSITION).expect("write");
         assert!(io.close(w));
         for _ in 0..5 {
             io.tick(Some(Duration::from_millis(10))).expect("tick");
@@ -179,7 +179,7 @@ fn a_close_never_frees_a_number_an_unsubmitted_entry_names() {
     let (_r, w) = io.pipe().expect("pipe");
     let b = io.alloc().expect("buffer");
     io.buf_mut(&b)[..5].copy_from_slice(b"stray");
-    io.write(w, b, 5, APPEND).expect("write");
+    io.write(w, b, 5, POSITION).expect("write");
     assert!(io.close(w));
     let p = std::env::temp_dir().join(format!("stein-io-reuse-{}", std::process::id()));
     let f = std::fs::File::create(&p).expect("file");

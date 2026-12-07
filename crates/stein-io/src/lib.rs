@@ -24,7 +24,7 @@ pub mod whole;
 #[cfg(feature = "driver")]
 pub use buf::{Buf, BufId, Bufs};
 #[cfg(feature = "driver")]
-pub use driver::{APPEND, Io, Mailbox, Peer, Region, Shared, Storage, Waker};
+pub use driver::{Io, Mailbox, POSITION, Peer, Region, Shared, Storage, Waker};
 pub use error::{IoError, PoolFull};
 #[cfg(feature = "driver")]
 pub use file::{FileMeta, encode as encode_meta, meta};

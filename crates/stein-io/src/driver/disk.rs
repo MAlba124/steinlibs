@@ -27,7 +27,7 @@ impl Io {
         self.open_with(CWD, path, OFlags::RDONLY, Mode::empty())
     }
 
-    /// Open for append, create if missing. Writes at [`APPEND`] always land at the end.
+    /// Open for append, create if missing. Writes at [`POSITION`] always land at the end.
     pub fn open_append(&mut self, path: &[u8]) -> Result<OpId, IoError> {
         let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::APPEND;
         self.open_with(CWD, path, flags, Mode::from_raw_mode(APPEND_MODE))
@@ -200,7 +200,7 @@ impl Io {
         Ok(id)
     }
 
-    /// Write at `offset`, or the fd position for [`APPEND`]. Driver owns `buf` as for
+    /// Write at `offset`, or the fd position for [`POSITION`]. Driver owns `buf` as for
     /// [`Io::send`]. Short writes are continued, so completion means all of `len` went out.
     pub fn write(&mut self, fd: RawFd, buf: BufId, len: u32, offset: u64) -> Result<OpId, IoError> {
         self.call(|io| io.write_in(fd, buf, len, offset))
@@ -419,7 +419,7 @@ impl Io {
         self.submit_span(op, r, at, read)
     }
 
-    /// Single write from a region, [`APPEND`] for fd position. Short writes are reported, not continued.
+    /// Single write from a region, [`POSITION`] for fd position. Short writes are reported, not continued.
     pub fn write_mem(
         &mut self,
         fd: RawFd,

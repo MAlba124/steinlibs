@@ -262,7 +262,7 @@ fn check_closing_a_splice_source_cancels_it(back: Backend) {
     let a = io.own(a);
     let (pr, pw) = io.pipe().expect("pipe");
     rustix::io::write(io.fd(pw).expect("write end"), b"OLD-SOURCE").expect("fill pipe");
-    let sp = io.splice(pr, APPEND, a, 64).expect("splice");
+    let sp = io.splice(pr, POSITION, a, 64).expect("splice");
     if back == Backend::READINESS {
         io.tick(Some(Duration::from_millis(10))).expect("tick");
         assert!(io.is_live(sp), "the splice should wait on the full socket");

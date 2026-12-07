@@ -275,8 +275,8 @@ impl Io {
         let mem = self.buffer(bid, sent, op.len - sent);
         let fd = raw(op.fd);
         let rest = match op.kind {
-            // Explicit offsets advance, APPEND stays.
-            Kind::Write if op.offset != APPEND => queue::Op::Write {
+            // Explicit offsets advance, POSITION stays.
+            Kind::Write if op.offset != POSITION => queue::Op::Write {
                 fd,
                 mem,
                 at: op.offset + sent as u64,
@@ -284,7 +284,7 @@ impl Io {
             Kind::Write => queue::Op::Write {
                 fd,
                 mem,
-                at: APPEND,
+                at: POSITION,
             },
             _ => queue::Op::Send { fd, mem },
         };
@@ -763,7 +763,7 @@ impl Io {
         Ok((self.own(r), self.own(w)))
     }
 
-    /// Splice up to `len` bytes, one end must be a pipe. `offset` in `from`, or [`APPEND`].
+    /// Splice up to `len` bytes, one end must be a pipe. `offset` in `from`, or [`POSITION`].
     /// Short counts are not continued, zero is EOF. Owned by `to`, closing either end cancels it.
     /// Full socket `to` returns short or `EAGAIN`. On epoll an empty `from` gives `EAGAIN`.
     /// `EOPNOTSUPP` on kqueue, Darwin has no splice.

@@ -65,7 +65,7 @@ fn a_wake_poll_does_not_wait_behind_a_chain() {
     let waker = io.waker().expect("waker");
     let b = io.alloc().expect("buffer");
     io.buf_mut(&b)[..4].copy_from_slice(b"late");
-    let write = io.write(w, b, 4, APPEND).expect("write");
+    let write = io.write(w, b, 4, POSITION).expect("write");
     waker.wake();
     let mut seen = Vec::new();
     let c = until(&mut io, &mut seen, |c| c.kind == Kind::Wake);

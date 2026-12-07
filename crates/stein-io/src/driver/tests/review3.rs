@@ -105,7 +105,7 @@ fn check_a_read_on_a_blocking_pipe_waits(back: Backend) {
     assert!(io.is_live(read), "{back:?} the read ended on an empty pipe");
     let b = io.alloc().expect("buf");
     io.buf_mut(&b)[..3].copy_from_slice(b"abc");
-    io.write(w, b, 3, APPEND).expect("write");
+    io.write(w, b, 3, POSITION).expect("write");
     let mut got = None;
     while got.is_none() {
         let c = pump(&mut io).expect("a completion");

@@ -5,7 +5,7 @@
 
 use std::time::{Duration, Instant};
 
-use stein_io::driver::{APPEND, Backend, Io, Storage};
+use stein_io::driver::{Backend, Io, POSITION, Storage};
 
 const TURNS: usize = 200_000;
 const RUNS: usize = 7;
@@ -52,7 +52,7 @@ fn run(back: Backend) -> Option<f64> {
     for turn in 0..TURNS {
         let b = io.alloc().ok()?;
         io.buf_mut(&b)[..8].copy_from_slice(&(turn as u64).to_ne_bytes());
-        io.write(w, b, 8, APPEND).ok()?;
+        io.write(w, b, 8, POSITION).ok()?;
         io.read_stream(r).ok()?;
         let mut left = 2;
         while left > 0 {

@@ -564,7 +564,7 @@ fn splice_all(io: &mut Io, from: RawFd, mut offset: u64, to: RawFd, len: usize) 
         assert!(n <= left, "a splice moved more than it was asked");
         short += u32::from(n < left);
         left -= n;
-        if offset != APPEND {
+        if offset != POSITION {
             offset += n as u64;
         }
     }
@@ -591,7 +591,7 @@ fn check_a_file_goes_through_a_pipe_to_a_socket(back: Backend) {
         let id = io.splice(file, at as u64, pw, n as u32).expect("splice in");
         let c = pump(&mut io).expect("splice in completion");
         assert_eq!((c.op, c.result), (id, Ok(n as u32)));
-        splice_all(&mut io, pr, APPEND, sock, n);
+        splice_all(&mut io, pr, POSITION, sock, n);
         at += n;
     }
     // Zero past EOF.
@@ -629,7 +629,7 @@ fn linked_splices_carry_a_file() {
         let n = PIECE.min(body.len() - at);
         io.chain();
         let a = io.splice(file, at as u64, pw, n as u32).expect("splice in");
-        let b = io.splice(pr, APPEND, sock, n as u32).expect("splice out");
+        let b = io.splice(pr, POSITION, sock, n as u32).expect("splice out");
         let first = pump(&mut io).expect("first completion");
         let second = pump(&mut io).expect("second completion");
         assert_eq!(
@@ -643,7 +643,7 @@ fn linked_splices_carry_a_file() {
         let out = second.result.expect("the second splice") as usize;
         if out < n {
             cut += 1;
-            splice_all(&mut io, pr, APPEND, sock, n - out);
+            splice_all(&mut io, pr, POSITION, sock, n - out);
         }
         at += n;
     }
@@ -654,12 +654,12 @@ fn linked_splices_carry_a_file() {
     let a = io
         .splice(file, body.len() as u64 - 100, pw, 4096)
         .expect("splice in");
-    let b = io.splice(pr, APPEND, sock, 4096).expect("splice out");
+    let b = io.splice(pr, POSITION, sock, 4096).expect("splice out");
     let first = pump(&mut io).expect("first completion");
     let second = pump(&mut io).expect("second completion");
     assert_eq!((first.op, first.result), (a, Ok(100)));
     assert_eq!((second.op, second.result), (b, Err(Errno::CANCELED)));
-    splice_all(&mut io, pr, APPEND, sock, 100);
+    splice_all(&mut io, pr, POSITION, sock, 100);
 
     for fd in [sock, file, pr, pw] {
         assert!(io.close(fd));
@@ -711,7 +711,7 @@ fn check_a_splice_into_a_full_socket_is_cut_short(back: Backend) {
             .expect("splice in");
         let c = pump(&mut io).expect("splice in completion");
         assert_eq!((c.op, c.result), (id, Ok(PIECE as u32)));
-        let (o, s) = splice_all(&mut io, pr, APPEND, sock, PIECE);
+        let (o, s) = splice_all(&mut io, pr, POSITION, sock, PIECE);
         ops += o;
         short += s;
         at += PIECE;
@@ -739,7 +739,7 @@ fn check_a_pipe_carries_bytes(back: Backend) {
     assert!(io.fd(r).is_some() && io.fd(w).is_some());
     let b = io.alloc().expect("buffer");
     io.buf_mut(&b)[..5].copy_from_slice(b"piped");
-    io.write(w, b, 5, APPEND).expect("write");
+    io.write(w, b, 5, POSITION).expect("write");
     assert_eq!(pump(&mut io).expect("write").result, Ok(5));
     io.read_stream(r).expect("read");
     let c = pump(&mut io).expect("read");
@@ -791,7 +791,7 @@ fn check_a_length_past_the_buffer_is_refused(back: Backend) {
         "{back:?} send_msg"
     );
     let b = io.alloc().expect("buffer");
-    assert!(refused(io.write(w, b, 65, APPEND)), "{back:?} write");
+    assert!(refused(io.write(w, b, 65, POSITION)), "{back:?} write");
     let b = io.alloc().expect("buffer");
     let opt = io.set_sockopt(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE, b, 65);
     assert!(refused(opt), "{back:?} set_sockopt");

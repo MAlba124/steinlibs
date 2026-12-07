@@ -42,7 +42,7 @@ fn check_a_region_range_in_flight_is_out_of_reach(back: Backend) {
     // Non-blocking, as the readiness backend reads at submission.
     let (rx, w) = crate::queue::fds::pipe(true).expect("pipe");
     let rx = io.own(rx);
-    let read = io.read_mem(rx, APPEND, r, 100, 50).expect("read_mem");
+    let read = io.read_mem(rx, POSITION, r, 100, 50).expect("read_mem");
     io.flush().expect("flush");
     assert!(io.is_live(read), "{back:?} an empty pipe read finished");
     assert!(
