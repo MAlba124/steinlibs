@@ -169,8 +169,7 @@ fn read_fd(io: &mut Io, fd: i32, chunk: u32) -> Result<Vec<u8>, WholeError> {
 /// The `size` bytes a stat gave, into one region. A read that moves nothing before them
 /// ends the file there, and the bool says so.
 fn read_sized(io: &mut Io, fd: i32, size: u64, chunk: u32) -> Result<(Vec<u8>, bool), WholeError> {
-    let room = usize::try_from(size).map_err(|_| WholeError::TooLarge { size })?;
-    let region = io.add_region(vec![0u8; room].into_boxed_slice())?;
+    let region = io.add_region(zeroed(size)?)?;
     let mut at = 0u64;
     while at < size {
         let len = (size - at).min(u64::from(chunk)) as u32;
@@ -183,6 +182,25 @@ fn read_sized(io: &mut Io, fd: i32, size: u64, chunk: u32) -> Result<(Vec<u8>, b
         at += u64::from(moved);
     }
     Ok((io.region(region).to_vec(), false))
+}
+
+/// `size` zero bytes, or [`WholeError::TooLarge`] when the length passes `usize` or the
+/// allocator refuses it. Zeroed by the allocator, so a large region costs no pass over it.
+fn zeroed(size: u64) -> Result<Box<[u8]>, WholeError> {
+    let too_large = || WholeError::TooLarge { size };
+    let room = usize::try_from(size).map_err(|_| too_large())?;
+    if room == 0 {
+        return Ok(Box::default());
+    }
+    let layout = std::alloc::Layout::array::<u8>(room).map_err(|_| too_large())?;
+    // SAFETY: a layout of nonzero size.
+    let base = unsafe { std::alloc::alloc_zeroed(layout) };
+    if base.is_null() {
+        return Err(too_large());
+    }
+    // SAFETY: `room` zeroed bytes from the global allocator in the layout of a `[u8]` of that
+    // length, which the box owns and frees from here.
+    Ok(unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(base, room)) })
 }
 
 /// Bytes past what the stat said, read a driver buffer at a time until a read moves none.

@@ -209,3 +209,46 @@ fn a_sysfs_file_that_states_more_than_it_holds_reads_whole() {
         assert_eq!(io.in_flight(), 0, "{back:?}");
     }
 }
+
+/// A file whose stat size memory cannot hold is refused with `TooLarge`, not an abort. A
+/// sparse file of a size past any address space where the filesystem takes one, else of
+/// 15 TiB, past any test machine's memory unless the kernel overcommits always.
+#[test]
+fn a_file_memory_cannot_hold_is_too_large() {
+    let always = std::fs::read("/proc/sys/vm/overcommit_memory").is_ok_and(|m| m.starts_with(b"1"));
+    for (back, mut io) in drivers() {
+        let d = scratch("huge", back);
+        let path = d.join("sparse");
+        let file = std::fs::File::create(&path).expect("create");
+        let past_any = 1u64 << 60;
+        let sizes = [past_any, 15 << 40];
+        let size = sizes
+            .into_iter()
+            .filter(|size| *size == past_any || !always)
+            .find(|size| file.set_len(*size).is_ok());
+        drop(file);
+        if let Some(size) = size {
+            match read_in(&mut io, bytes(&path), CHUNK) {
+                Err(WholeError::TooLarge { size: refused }) => {
+                    assert_eq!(refused, size, "{back:?}");
+                }
+                other => panic!("{back:?} read of a sparse file of {size} bytes gave {other:?}"),
+            }
+            assert_eq!(io.in_flight(), 0, "{back:?}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// The region of a read comes zeroed from the allocator, or `TooLarge` when it refuses.
+#[test]
+fn a_region_past_memory_is_refused() {
+    assert_eq!(&*zeroed(3).expect("three bytes"), &[0, 0, 0]);
+    assert!(zeroed(0).expect("empty").is_empty());
+    for size in [1u64 << 60, u64::MAX] {
+        assert!(
+            matches!(zeroed(size), Err(WholeError::TooLarge { size: refused }) if refused == size),
+            "{size} bytes"
+        );
+    }
+}
