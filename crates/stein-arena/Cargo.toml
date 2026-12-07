@@ -10,6 +10,8 @@ documentation = "https://docs.rs/stein-arena"
 readme = "README.md"
 keywords = ["arena", "bump", "allocator", "mmap", "memory"]
 categories = ["memory-management", "os::unix-apis"]
+# Only what builds, tests and documents the crate ships, never an untracked note.
+include = ["/src/**/*.rs", "/tests/**/*.rs", "/README.md", "/LICENSE"]
 
 [dependencies]
 rustix = { version = "1.1.5", features = ["mm", "param"] }
