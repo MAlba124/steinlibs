@@ -368,7 +368,14 @@ impl Io {
         Ok(id)
     }
 
-    /// Adopt an externally opened descriptor. Returns its number.
+    /// Adopt an externally opened descriptor. Returns its number, which names it in every
+    /// later call.
+    ///
+    /// The driver names descriptors by raw number by design, with no generation. Once
+    /// [`Io::close`] returns, the kernel may hand the same number to the next open or
+    /// accept, so a caller that keeps a number past its close acts on whatever holds it
+    /// then. Forget a number when closing it. The close cancels the ops on the number, and
+    /// their late completions are dropped rather than delivered.
     pub fn own(&mut self, fd: OwnedFd) -> RawFd {
         let raw = fd.as_raw_fd();
         self.keep(raw, fd);
@@ -440,7 +447,7 @@ impl Io {
         }
     }
 
-    /// Cancels all ops on `fd` first since the number gets reused.
+    /// Cancels all ops on `fd` first since the number gets reused, see [`Io::own`].
     /// On a ring the close goes in the next batch, silently, and is never cancelled, always
     /// on a [`Io::single_issuer`] one and else while pushed entries wait to be submitted, so
     /// those find the file and not the number reused. One behind an [`Io::chain`] runs once

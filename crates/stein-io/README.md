@@ -73,6 +73,11 @@ These are deliberate, and each has a cost the user should know about.
   of this crate. Name these types through this crate, as `stein_io::Errno` or
   `stein_io::queue::Statx`, since on Apple targets `ResolveFlags`, `Statx` and
   `StatxTimestamp` are this crate's own types of the same shape, not `rustix`'s.
+- The driver names descriptors by raw number. `Io::own` and an accept hand one out, and
+  every later call takes it, with no generation to tell a closed descriptor's number from
+  the one the kernel reuses it for. A number kept past `Io::close` names whatever holds it
+  next. This is not memory unsafety, but the caller has to forget a number when closing
+  it.
 
 The minimum supported Rust version is 1.100.
 
