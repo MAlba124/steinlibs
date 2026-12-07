@@ -472,7 +472,7 @@ pub(super) fn encode(
             } else {
                 0
             };
-            side.hdr.msg_controllen = control as usize;
+            side.hdr.msg_controllen = control as _;
             let hdr: *const libc::msghdr = &side.hdr;
             on!(fd, f => opcode::RecvMsgMulti::new(f, hdr, group.0).build())
         }
@@ -490,7 +490,7 @@ pub(super) fn encode(
                 side.hdr.msg_namelen = side.namelen;
             }
             side.hdr.msg_control = control.ptr.cast();
-            side.hdr.msg_controllen = control.len as usize;
+            side.hdr.msg_controllen = control.len as _;
             let hdr: *const libc::msghdr = &side.hdr;
             on!(fd, f => opcode::SendMsg::new(f, hdr).flags(NOSIGNAL).build())
         }
