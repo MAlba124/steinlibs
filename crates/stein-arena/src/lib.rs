@@ -4,7 +4,16 @@ use core::fmt;
 use rustix::io::Errno;
 use rustix::mm::{Advice, MapFlags, ProtFlags};
 
+/// Address space [`Arena::new`] reserves. 8 GiB on 64-bit, 256 MiB on 32-bit where the
+/// whole process has 2 to 4 GiB. Reserved, not committed.
+#[cfg(target_pointer_width = "64")]
 pub const DEFAULT_CAP: usize = 8 << 30;
+/// Address space [`Arena::new`] reserves. 8 GiB on 64-bit, 256 MiB on 32-bit where the
+/// whole process has 2 to 4 GiB. Reserved, not committed.
+#[cfg(not(target_pointer_width = "64"))]
+pub const DEFAULT_CAP: usize = 256 << 20;
+
+const _: () = assert!(DEFAULT_CAP > 0 && DEFAULT_CAP <= MAX_RESERVATION);
 
 /// Byte range of an arena. A stale span reads wrong bytes, never dangles.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
