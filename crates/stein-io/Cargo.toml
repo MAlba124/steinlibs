@@ -1,8 +1,15 @@
 [package]
 name = "stein-io"
+description = "Completion-based I/O over io_uring with epoll and kqueue fallbacks, a slot queue over caller memory and a driver that owns its buffers"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+documentation = "https://docs.rs/stein-io"
+readme = "README.md"
+keywords = ["io-uring", "epoll", "kqueue", "async-io", "completion"]
+categories = ["asynchronous", "network-programming", "filesystem", "os::linux-apis", "os::unix-apis"]
 
 [features]
 default = ["driver"]

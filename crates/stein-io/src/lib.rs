@@ -1,17 +1,4 @@
-//! Completion-based io over `io_uring` or epoll on Linux, epoll on Android, kqueue on Apple.
-//!
-//! The driver owns all buffers. Operations name regions by id, so callers never hold `&mut`
-//! to memory the kernel may write.
-//!
-//! # Features
-//!
-//! The [`queue`] is always built. It is the owner-agnostic slot queue over `io_uring` with its
-//! epoll backend, or over kqueue, together with [`msg`] and [`error`].
-//!
-//! `driver` is on by default. It adds the driver over the queue with buffers, an op table and
-//! owned descriptors, and the `buf`, `op`, `file`, `dir`, `net` and `whole` modules. A consumer of the
-//! queue alone sets `default-features = false` and skips that code and `stein-core`.
-
+#![doc = include_str!("../README.md")]
 #![forbid(clippy::disallowed_methods)]
 
 #[cfg(feature = "driver")]

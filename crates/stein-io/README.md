@@ -1,0 +1,61 @@
+# stein-io
+
+Completion-based I/O for Linux, Android and Apple targets. On Linux it runs on `io_uring`
+when the kernel allows it, picked at runtime since seccomp and containers often turn it off.
+Elsewhere, or when asked, a readiness backend emulates the ring over `epoll` (Linux,
+Android) or `kqueue` (Apple). Tables are sized at start, and pushing and reaping an
+operation allocates nothing.
+
+Two layers:
+
+- `queue::Queue`, always built: a slot queue that owns no buffers. The caller pushes a
+  `queue::Op` naming memory through `queue::Mem` and gets back one `queue::Cqe` per
+  operation, more for a multishot one. A consumer of the queue alone sets
+  `default-features = false` and skips the driver and its `stein-core` dependency.
+- `Io`, the driver, behind the default `driver` feature: owns an arena of equal buffers, an
+  operation table and the descriptors it is given. Operations name buffers by id, so the
+  caller never holds `&mut` to memory the kernel may write. Completions come back as
+  `Completion`, named by `OpId` and `Kind`. The feature adds the `buf`, `op`, `file`, `dir`,
+  `net` and `whole` modules.
+
+```rust
+use std::time::Duration;
+use stein_io::queue::{Op, Owned, Queue, Setup, Want};
+
+let mut queue = Queue::new(Owned::new(8, 0), Setup::new(Want::Any)).expect("a backend");
+queue.push(Op::Nop, 7).expect("a free slot");
+let done = loop {
+    if let Some(done) = queue.pop() {
+        break done;
+    }
+    queue.tick(Some(Duration::from_millis(10))).expect("tick");
+};
+assert_eq!((done.user, done.result()), (7, Ok(0)));
+```
+
+## Safety
+
+The queue is sound as long as the callers of its three `unsafe` functions keep their
+contracts. Each one lends memory to the kernel by address:
+
+- `queue::Mem::raw`: the bytes stay valid, and nobody else touches them, until every
+  operation naming them has had its final completion taken. Forever, if the queue drops
+  first.
+- `Queue::register`: the region stays valid until it is unregistered or the queue drops,
+  and past the drop while an operation on it is in flight.
+- `Queue::add_group`: the provided buffer ring stays valid until the queue drops.
+
+The driver keeps these contracts for its own memory, so its safe API needs none of them.
+
+On the ring, `Queue::as_fd`, `Io::as_fd` and `Io::mailbox` expose the ring descriptor.
+Whoever holds a duplicate of it can post a forged completion from raw `io_uring` code and
+make the queue free memory the kernel still uses. Hand those descriptors only to code you
+trust as much as this crate.
+
+Dropping a `Queue` or an `Io` with operations in flight cancels them and waits up to two
+seconds for the kernel to let go. If it does not, the memory it may still touch is leaked
+on purpose rather than freed.
+
+The minimum supported Rust version is 1.100.
+
+Licensed under the MIT license, see `LICENSE`.
