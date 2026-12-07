@@ -251,6 +251,22 @@ fn token_arrays_decode_to_u32s() {
     assert!(out.is_empty());
 }
 
+#[test]
+fn a_failed_u32s_keeps_only_what_it_decoded() {
+    let mut nodes = Vec::new();
+    let mut out = vec![9, 9, 9];
+    for (src, decoded) in [
+        (&b"[7,null]"[..], &[7u32][..]),
+        (b"[7,8,[1,2,3],4]", &[7, 8]),
+        (b"[-1,2]", &[]),
+        (b"[1,2,3,4.5]", &[1, 2, 3]),
+    ] {
+        let d = parse_vec(src, &mut nodes).unwrap();
+        assert_eq!(d.u32s(ROOT, &mut out), None, "{src:?}");
+        assert_eq!(out, decoded, "{src:?}");
+    }
+}
+
 /// xorshift64, reproducible without a crate.
 struct Rng(u64);
 
