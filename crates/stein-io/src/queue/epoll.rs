@@ -278,7 +278,7 @@ pub(super) mod sys {
         resolve: ResolveFlags,
     ) -> i32 {
         let how = OpenHow {
-            flags: flags.bits() as u64,
+            flags: crate::queue::wide_open(flags).bits() as u64,
             mode: mode.bits() as u64,
             resolve: resolve.bits(),
         };

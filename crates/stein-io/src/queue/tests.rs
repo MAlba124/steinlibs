@@ -1536,6 +1536,8 @@ fn a_burst_on_a_repeating_receive_comes_in_one_reap(want: Want) {
     drop(page);
 }
 
+#[cfg(target_os = "linux")]
+mod large_open;
 mod open2;
 mod review;
 mod review2;

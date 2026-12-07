@@ -631,7 +631,7 @@ fn encode_path(
             flags: open,
             mode,
         } => opcode::OpenAt::new(types::Fd(dir), cstr(path))
-            .flags(open.bits() as i32)
+            .flags(super::wide_open(open).bits() as i32)
             .mode(mode.bits())
             .build(),
         Op::Open2 {
@@ -642,7 +642,7 @@ fn encode_path(
             resolve,
         } => {
             // The kernel copies it at submission, the side outlives that.
-            side.how = open_how(open, mode, resolve);
+            side.how = open_how(super::wide_open(open), mode, resolve);
             let how: *const types::OpenHow = &side.how;
             opcode::OpenAt2::new(types::Fd(dir), cstr(path), how).build()
         }

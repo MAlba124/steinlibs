@@ -1809,6 +1809,18 @@ fn start(setup: &Setup, _slots: u32) -> Result<Engine, IoError> {
     }
 }
 
+/// `flags` with `O_LARGEFILE` on 32-bit Linux, which a 64-bit kernel adds itself and a
+/// 32-bit one needs to open a file past 2 GiB. Never beside `O_PATH`, which `openat2`
+/// refuses with anything but `O_DIRECTORY`, `O_NOFOLLOW` and `O_CLOEXEC`.
+#[cfg(target_os = "linux")]
+fn wide_open(flags: OFlags) -> OFlags {
+    if cfg!(target_pointer_width = "32") && !flags.contains(OFlags::PATH) {
+        flags | OFlags::LARGEFILE
+    } else {
+        flags
+    }
+}
+
 /// `AT_*` flags of a statx, empty path meaning the dir fd itself.
 #[cfg(target_os = "linux")]
 fn statx_flags(empty: bool, follow: bool) -> i32 {
