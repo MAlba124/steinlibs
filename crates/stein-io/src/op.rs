@@ -135,6 +135,9 @@ pub struct Op {
     /// for [`Kind::RecvMsg`].
     pub(crate) aux: u32,
     pub(crate) multishot: bool,
+    /// [`crate::Io::stop`] asked to end it, so it is not armed again whatever its entry
+    /// delivered.
+    pub(crate) stopping: bool,
     /// Completion queued but not taken. The slot stays held until
     /// [`crate::Io::next_completion`] so it is not reused before the caller sees it.
     pub(crate) done: bool,
@@ -151,6 +154,7 @@ impl Op {
             offset: 0,
             aux: 0,
             multishot: false,
+            stopping: false,
             done: false,
         }
     }

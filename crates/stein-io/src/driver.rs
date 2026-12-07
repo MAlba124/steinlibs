@@ -902,6 +902,16 @@ impl Io {
         }
     }
 
+    /// A stopped op whose entry ended before the stop's cancel found it, so it is not armed
+    /// again and ends with `ECANCELED`, see [`Io::stop`]. False for one not stopped.
+    pub(super) fn stopped(&mut self, id: OpId, op: &Op) -> bool {
+        if !op.stopping {
+            return false;
+        }
+        self.retire(id, Err(Errno::CANCELED), None);
+        true
+    }
+
     /// A re-submit of a live op failed, which dropped it. Its caller still gets a final.
     pub(super) fn resubmit_failed(&mut self, id: OpId, op: Op, r: Result<(), IoError>) {
         let Err(e) = r else {

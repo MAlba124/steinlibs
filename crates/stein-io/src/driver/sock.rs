@@ -106,6 +106,9 @@ impl Io {
             return self.retire_with(id, Ok(fd as u32), None, addr);
         }
         self.deliver_more(id, op, Ok(fd as u32), None, addr);
+        if self.stopped(id, &op) {
+            return;
+        }
         // Single-shot accept, rearmed.
         let r = self.resubmit(
             id,
@@ -168,6 +171,9 @@ impl Io {
         if let Some(slot) = self.ops.get_mut(id) {
             slot.buf = None;
         }
+        if self.stopped(id, &op) {
+            return;
+        }
         let r = self.arm_recv(id, op.fd, true);
         self.resubmit_failed(id, op, r);
     }
@@ -175,7 +181,7 @@ impl Io {
     /// Receive on a kernel-picked ring buffer.
     fn done_selected(&mut self, id: OpId, op: Op, c: &Cqe) {
         if c.res < 0 {
-            return self.selected_failed(id, c);
+            return self.selected_failed(id, op, c);
         }
         let n = c.res as u32;
         let buf = self.hold(c.buffer(), n);
@@ -184,16 +190,19 @@ impl Io {
             return self.retire(id, Ok(0), buf);
         }
         self.deliver_more(id, op, Ok(n), buf, None);
-        if !c.more() {
+        if !c.more() && !self.stopped(id, &op) {
             // Kernel ended the multishot, usually ring dry. Rearm.
             let r = self.arm_recv(id, op.fd, true);
             self.resubmit_failed(id, op, r);
         }
     }
 
-    fn selected_failed(&mut self, id: OpId, c: &Cqe) {
+    fn selected_failed(&mut self, id: OpId, op: Op, c: &Cqe) {
         // ENOBUFS ends the submission, not the connection. Rearm later.
         if -c.res == Errno::NOBUFS.raw_os_error() {
+            if self.stopped(id, &op) {
+                return;
+            }
             return self.rearm.push(id);
         }
         if !c.more() {
@@ -394,6 +403,9 @@ impl Io {
         self.deliver_more(id, op, Ok(c.res as u32), buf, c.addr);
         if let Some(slot) = self.ops.get_mut(id) {
             slot.buf = None;
+        }
+        if self.stopped(id, &op) {
+            return;
         }
         let r = self.arm_recvfrom(id, op.fd, true);
         self.resubmit_failed(id, op, r);
@@ -677,7 +689,7 @@ impl Io {
 
     pub(super) fn done_recvmsg(&mut self, id: OpId, op: Op, c: &Cqe) {
         if c.res < 0 {
-            return self.selected_failed(id, c);
+            return self.selected_failed(id, op, c);
         }
         let Some(buf) = self.hold(c.buffer(), c.res as u32) else {
             return;
@@ -693,18 +705,20 @@ impl Io {
             return self.retire(id, Ok(0), Some(buf));
         }
         self.deliver_more(id, op, Ok(n), Some(buf), None);
-        if !c.more() {
+        if !c.more() && !self.stopped(id, &op) {
             let r = self.arm_recvmsg(id, op.fd, true);
             self.resubmit_failed(id, op, r);
         }
     }
 
     /// End an armed op without dropping in-flight completions, unlike [`Io::cancel`].
-    /// The last one is final, `ECANCELED` unless it ended on its own.
+    /// True means exactly one final completion follows the deliveries already made,
+    /// `ECANCELED` unless it ended on its own. A repeating op whose entry completed before
+    /// the stop reached it delivers that and is not armed again.
     pub fn stop(&mut self, id: OpId) -> bool {
-        let Some(op) = self.ops.get(id).copied().filter(|o| !o.done) else {
+        if !self.is_live(id) {
             return false;
-        };
+        }
         if let Some(i) = self.rearm.iter().position(|r| *r == id) {
             // Waiting for a buffer, nothing in flight.
             self.rearm.swap_remove(i);
@@ -714,7 +728,9 @@ impl Io {
         let Some(key) = self.key_of(id) else {
             return false;
         };
-        let _ = op;
+        if let Some(slot) = self.ops.get_mut(id) {
+            slot.stopping = true;
+        }
         self.q.cancel(key);
         self.settle_now();
         true

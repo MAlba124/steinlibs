@@ -1496,6 +1496,7 @@ mod review6;
 mod review7;
 mod sock;
 mod stat_id;
+mod stop_race;
 mod turn;
 
 fn check_a_shared_send_goes_past_a_buffer_from_where_it_lies(back: Backend) {
