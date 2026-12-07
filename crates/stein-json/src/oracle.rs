@@ -304,8 +304,8 @@ impl<'a, 'n> Parser<'a, 'n> {
                 Some(_) => return Err(err(ErrorKind::Control, i)),
             }
         }
-        if core::str::from_utf8(&self.src[start..i]).is_err() {
-            return Err(err(ErrorKind::Utf8, start));
+        if let Err(bad) = core::str::from_utf8(&self.src[start..i]) {
+            return Err(err(ErrorKind::Utf8, start + bad.valid_up_to()));
         }
         self.pos = i + 1;
         self.leaf(Kind::String, escaped, start, i - start)

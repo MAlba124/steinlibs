@@ -582,8 +582,8 @@ impl<'a, S: Simd, K: Sink> Parser<'a, S, K> {
                 Some(_) => return Err(err(ErrorKind::Control, i)),
             }
         };
-        if high && core::str::from_utf8(&self.src[start..end]).is_err() {
-            return Err(err(ErrorKind::Utf8, start));
+        if high && let Err(bad) = core::str::from_utf8(&self.src[start..end]) {
+            return Err(err(ErrorKind::Utf8, start + bad.valid_up_to()));
         }
         self.leaf(Kind::String, escaped, start, end - start)?;
         Ok(end + 1)

@@ -1,5 +1,5 @@
 use super::*;
-use crate::{ROOT, Span};
+use crate::{ROOT, Span, oracle};
 use std::vec;
 use std::vec::Vec;
 
@@ -204,6 +204,22 @@ fn strings_must_be_utf8() {
     let mut nodes = [Node::EMPTY; 1];
     let e = parse(b"\"\xff\"", &mut nodes).unwrap_err();
     assert_eq!(e.kind, ErrorKind::Utf8);
+}
+
+#[test]
+fn a_utf8_error_points_at_the_bad_byte() {
+    for (src, at) in [
+        (&b"[\"\xc3\xa9\xc3\xa9\xc3\xa9\xff\"]"[..], 8),
+        (b"\"\xff\"", 1),
+        (b"\"ab\\n\xe6\x97\"", 5),
+        (b"{\"k\":\"xyz\xc0\x80\"}", 9),
+    ] {
+        let mut nodes = [Node::EMPTY; 4];
+        let e = parse(src, &mut nodes).unwrap_err();
+        assert_eq!((e.kind(), e.at()), (ErrorKind::Utf8, at), "{src:?}");
+        let mut oracle_nodes = [Node::EMPTY; 4];
+        assert_eq!(oracle::parse(src, &mut oracle_nodes), Err(e), "{src:?}");
+    }
 }
 
 #[test]
