@@ -67,9 +67,11 @@ impl BitOrAssign for ResolveFlags {
     }
 }
 
-/// `struct statx_timestamp`.
+/// `struct statx_timestamp`. Non-exhaustive with the derives of `rustix`'s, so code that
+/// builds on Apple targets builds on Linux too.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct StatxTimestamp {
     /// Seconds since the epoch.
     pub tv_sec: i64,
@@ -80,8 +82,10 @@ pub struct StatxTimestamp {
 }
 
 /// Linux's `struct statx`, which the `kqueue` backend fills from `fstatat(2)`.
+/// Non-exhaustive with the derives of `rustix`'s, as [`StatxTimestamp`].
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct Statx {
     /// `STATX_*` bits of the fields filled, the basic stats and the birth time here,
     /// never `STATX_MNT_ID`.
@@ -156,6 +160,8 @@ fn split(dev: i32) -> (u32, u32) {
 pub(super) fn from_stat(st: &libc::stat) -> Statx {
     let (dev_major, dev_minor) = split(st.st_dev);
     let (rdev_major, rdev_minor) = split(st.st_rdev);
+    // SAFETY: integers and arrays of integers, all zeros is a value.
+    let zero: Statx = unsafe { core::mem::zeroed() };
     Statx {
         stx_mask: super::STATX_BASIC_STATS | STATX_BTIME,
         stx_blksize: st.st_blksize as u32,
@@ -174,6 +180,6 @@ pub(super) fn from_stat(st: &libc::stat) -> Statx {
         stx_rdev_minor: rdev_minor,
         stx_dev_major: dev_major,
         stx_dev_minor: dev_minor,
-        ..Statx::default()
+        ..zero
     }
 }

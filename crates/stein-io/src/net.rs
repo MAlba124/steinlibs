@@ -103,8 +103,10 @@ pub fn to_socket_addr(any: Option<SocketAddrAny>) -> Option<SocketAddr> {
     SocketAddr::try_from(any?).ok()
 }
 
-/// How far a connect got before returning.
+/// How far a connect got before returning. More outcomes may come, so a match needs a
+/// wildcard arm.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Started {
     /// Connected inside the syscall, as loopback often does.
     Done,
@@ -126,8 +128,10 @@ pub fn tcp_connect(addr: SocketAddr) -> Result<(OwnedFd, Started), Errno> {
     Ok((fd, started))
 }
 
-/// Address of a local stream socket to connect to.
+/// Address of a local stream socket to connect to. More kinds may come, so a match needs a
+/// wildcard arm.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum UnixAddr<'p> {
     /// Filesystem path, no terminator.
     Path(&'p [u8]),

@@ -12,7 +12,10 @@ use rustix::fs::RawDir;
 use rustix::io::Errno;
 use std::os::fd::BorrowedFd;
 
-/// One directory entry, as [`entries`] reads it.
+/// One directory entry, as [`entries`] reads it. More fields may come, so it is read, not
+/// built or destructured whole outside this crate.
+#[derive(Debug)]
+#[non_exhaustive]
 pub struct DirEntry<'a> {
     /// Bare name. Never `.` or `..`.
     pub name: &'a [u8],

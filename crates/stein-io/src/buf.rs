@@ -79,8 +79,9 @@ impl From<Buf> for BufId {
 /// Arena stamps, so no id of one arena matches another. Wraps after 2^32 arenas.
 static STAMPS: AtomicU32 = AtomicU32::new(1);
 
-/// Who holds a buffer.
+/// Who holds a buffer. More states may come, so a match needs a wildcard arm.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Own {
     /// On the free list, or in the provided ring where the kernel may take it any time.
     Free,
