@@ -859,6 +859,19 @@ pub(super) mod sys {
 
     use super::super::Mem;
 
+    // The 64-bit offset calls, so a 32-bit `off_t` never cuts an offset or length and a
+    // file past 2 GiB opens.
+    #[cfg(target_vendor = "apple")]
+    use libc::{
+        ftruncate as ftruncate_wide, openat as openat_wide, pread as pread_wide,
+        pwrite as pwrite_wide,
+    };
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    use libc::{
+        ftruncate64 as ftruncate_wide, openat64 as openat_wide, pread64 as pread_wide,
+        pwrite64 as pwrite_wide,
+    };
+
     pub(in crate::queue) fn ret(r: isize) -> i32 {
         if r < 0 {
             -std::io::Error::last_os_error()
@@ -1057,7 +1070,7 @@ pub(super) mod sys {
     }
 
     pub(super) fn truncate(fd: RawFd, len: u64) -> i32 {
-        retry(|| unsafe { libc::ftruncate(fd, len as libc::off_t) } as isize)
+        retry(|| unsafe { ftruncate_wide(fd, len.cast_signed()) } as isize)
     }
 
     pub(super) fn set_sockopt(fd: RawFd, level: u32, name: u32, v: Mem) -> i32 {
@@ -1105,11 +1118,11 @@ pub(super) mod sys {
     }
 
     pub(super) fn pread(fd: RawFd, m: Mem, at: u64) -> i32 {
-        retry(|| unsafe { libc::pread(fd, m.ptr().cast(), m.len(), at as libc::off_t) })
+        retry(|| unsafe { pread_wide(fd, m.ptr().cast(), m.len(), at.cast_signed()) })
     }
 
     pub(super) fn pwrite(fd: RawFd, m: Mem, at: u64) -> i32 {
-        retry(|| unsafe { libc::pwrite(fd, m.ptr().cast(), m.len(), at as libc::off_t) })
+        retry(|| unsafe { pwrite_wide(fd, m.ptr().cast(), m.len(), at.cast_signed()) })
     }
 
     /// `SO_ERROR` of a pending connect.
@@ -1151,7 +1164,7 @@ pub(super) mod sys {
 
     pub(super) fn open(dir: RawFd, p: Mem, flags: i32, mode: Mode) -> i32 {
         let mode = mode_arg(mode);
-        retry(|| unsafe { libc::openat(dir, path(p), flags, mode) } as isize)
+        retry(|| unsafe { openat_wide(dir, path(p), flags, mode) } as isize)
     }
 
     /// A mode as variadic `openat(2)` takes it. `mode_t` is `u16` on Apple targets.

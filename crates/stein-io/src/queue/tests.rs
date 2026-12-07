@@ -123,6 +123,8 @@ both!(
     #[cfg(target_os = "linux")]
     a_splice_moves_bytes_through_a_pipe,
     a_file_is_reserved_and_cut,
+    #[cfg(target_os = "linux")]
+    a_file_past_four_gib_keeps_its_offsets,
     a_socket_option_is_set,
     a_ring_from_the_store_takes_receives,
     the_descriptor_signals_a_due_timeout,
@@ -1159,6 +1161,81 @@ fn a_file_is_reserved_and_cut(want: Want) {
         Ok(0)
     );
     assert_eq!(file.metadata().expect("meta").len(), 100);
+    let _ = std::fs::remove_file(&p);
+}
+
+/// Four GiB and one byte, past a 32-bit `off_t`.
+const PAST_FOUR_GIB: u64 = (1 << 32) + 1;
+
+fn a_file_past_four_gib_keeps_its_offsets(want: Want) {
+    use std::os::unix::fs::FileExt;
+    let p = tmp("large", want);
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&p)
+        .expect("open");
+    let mut q = queue(want);
+    let fd = Fd::Raw(file.as_raw_fd());
+    let cut = Op::Truncate {
+        fd,
+        len: PAST_FOUR_GIB,
+    };
+    assert_eq!(one(&mut q, cut, 1).result(), Ok(0));
+    assert_eq!(file.metadata().expect("meta").len(), PAST_FOUR_GIB);
+
+    let mut far = *b"far";
+    let write = Op::Write {
+        fd,
+        mem: mem(&mut far),
+        at: PAST_FOUR_GIB,
+    };
+    assert_eq!(one(&mut q, write, 2).result(), Ok(3));
+    let mut landed = [0u8; 3];
+    file.read_exact_at(&mut landed, PAST_FOUR_GIB)
+        .expect("read");
+    assert_eq!(&landed, b"far");
+
+    file.write_all_at(b"std", PAST_FOUR_GIB + 8).expect("write");
+    let mut back = [0u8; 3];
+    let read = Op::Read {
+        fd,
+        mem: mem(&mut back),
+        at: PAST_FOUR_GIB + 8,
+    };
+    assert_eq!(one(&mut q, read, 3).result(), Ok(3));
+    assert_eq!(&back, b"std");
+
+    let reserve = Op::Fallocate {
+        fd,
+        at: 1 << 33,
+        len: 4096,
+    };
+    assert_eq!(one(&mut q, reserve, 4).result(), Ok(0));
+    assert_eq!(file.metadata().expect("meta").len(), (1 << 33) + 4096);
+
+    let advise = Op::Fadvise {
+        fd,
+        at: PAST_FOUR_GIB,
+        len: u32::MAX,
+        advice: FADV_DONTNEED,
+    };
+    assert_eq!(one(&mut q, advise, 5).result(), Ok(0));
+
+    let mut name = path(&p);
+    let open = Op::Open {
+        dir: crate::CWD,
+        path: mem(&mut name),
+        flags: OFlags::RDONLY | OFlags::CLOEXEC,
+        mode: Mode::empty(),
+    };
+    let opened = one(&mut q, open, 6)
+        .result()
+        .expect("a file past 2 GiB opens") as RawFd;
+    assert_eq!(close(&mut q, opened, 7).result(), Ok(0));
+    drop(file);
     let _ = std::fs::remove_file(&p);
 }
 

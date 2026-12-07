@@ -204,8 +204,8 @@ fn blocking(ctx: &mut Ctx, w: &str, s: Shape, path: &Path) -> Result<(), BenchEr
             // SAFETY: `p` is `size` bytes inside `buf`, which outlives the call.
             let r = unsafe {
                 match s.write {
-                    true => libc::pwrite(fd, p.cast(), s.size, at),
-                    false => libc::pread(fd, p.cast(), s.size, at),
+                    true => libc::pwrite64(fd, p.cast(), s.size, at),
+                    false => libc::pread64(fd, p.cast(), s.size, at),
                 }
             };
             exact("pread or pwrite", r as i64, s.size)?;

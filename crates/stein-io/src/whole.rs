@@ -52,6 +52,11 @@ pub enum WholeError {
     },
     /// The stat came back without metadata.
     NoStat,
+    /// The file is longer than this target's address space can hold.
+    TooLarge {
+        /// The length its stat gave.
+        size: u64,
+    },
 }
 
 impl fmt::Display for WholeError {
@@ -61,6 +66,7 @@ impl fmt::Display for WholeError {
             WholeError::Os { op, errno } => write!(f, "{op} failed: {errno}"),
             WholeError::Short { at, size } => write!(f, "stopped at {at} of {size} bytes"),
             WholeError::NoStat => write!(f, "stat gave no metadata"),
+            WholeError::TooLarge { size } => write!(f, "{size} bytes do not fit in memory"),
         }
     }
 }
@@ -78,7 +84,8 @@ fn own() -> Result<Io, WholeError> {
     Ok(Io::new(Storage::new(4, 4), PATH_BYTES)?)
 }
 
-/// Every byte of the file at `path`, as long as its stat says.
+/// Every byte of the file at `path`, as long as its stat says. [`WholeError::TooLarge`]
+/// when that length passes `usize`.
 pub fn read(path: &[u8]) -> Result<Vec<u8>, WholeError> {
     read_in(&mut own()?, path, CHUNK)
 }
@@ -146,7 +153,8 @@ fn read_fd(io: &mut Io, fd: i32, chunk: u32) -> Result<Vec<u8>, WholeError> {
     if size == 0 {
         return Ok(Vec::new());
     }
-    let region = io.add_region(vec![0u8; size as usize].into_boxed_slice())?;
+    let room = usize::try_from(size).map_err(|_| WholeError::TooLarge { size })?;
+    let region = io.add_region(vec![0u8; room].into_boxed_slice())?;
     let mut at = 0u64;
     while at < size {
         let len = (size - at).min(u64::from(chunk)) as u32;

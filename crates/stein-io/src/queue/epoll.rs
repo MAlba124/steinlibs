@@ -221,7 +221,8 @@ pub(super) mod sys {
     }
 
     pub(in crate::queue) fn fallocate(fd: RawFd, at: u64, len: u64) -> i32 {
-        retry(|| unsafe { libc::fallocate(fd, 0, at as libc::off_t, len as libc::off_t) } as isize)
+        let (at, len) = (at.cast_signed(), len.cast_signed());
+        retry(|| unsafe { libc::fallocate64(fd, 0, at, len) } as isize)
     }
 
     /// `preadv2` or `pwritev2` at the position with `RWF_NOWAIT`, so a blocking pipe or
@@ -407,8 +408,8 @@ pub(super) mod sys {
 
     /// Returns the error itself, as `posix_fadvise` does not set `errno`.
     pub(in crate::queue) fn fadvise(fd: RawFd, at: u64, len: u32, advice: i32) -> i32 {
-        let (at, len) = (at as libc::off_t, len as libc::off_t);
-        -unsafe { libc::posix_fadvise(fd, at, len, advice) }
+        let (at, len) = (at.cast_signed(), i64::from(len));
+        -unsafe { libc::posix_fadvise64(fd, at, len, advice) }
     }
 
     pub(in crate::queue) fn fsync(fd: RawFd, data_only: bool) -> i32 {

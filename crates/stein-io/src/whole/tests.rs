@@ -142,3 +142,23 @@ fn the_public_helpers_round_trip() {
     mkdir(bytes(&d.join("m")), Mode::from_raw_mode(0o700)).expect("mkdir");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A file longer than the address space is refused, not read into a wrapped length.
+#[cfg(target_pointer_width = "32")]
+#[test]
+fn a_file_past_the_address_space_is_too_large() {
+    let size = (1u64 << 32) + 70;
+    for (back, mut io) in drivers() {
+        let d = scratch("large", back);
+        let path = d.join("sparse");
+        std::fs::File::create(&path)
+            .and_then(|file| file.set_len(size))
+            .expect("sparse file");
+        match read_in(&mut io, bytes(&path), 64) {
+            Err(WholeError::TooLarge { size: refused }) => assert_eq!(refused, size, "{back:?}"),
+            other => panic!("{back:?} read of a sparse file past usize gave {other:?}"),
+        }
+        assert_eq!(io.in_flight(), 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
