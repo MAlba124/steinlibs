@@ -115,6 +115,26 @@ fn shrink_keeps_the_kept_prefix_readable() {
     a.push_bytes(b"after").expect("still allocates");
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn room_handed_out_past_a_shrink_reads_zero_before_any_write() {
+    let mut arena = Arena::reserve(1 << 20).expect("reserve");
+    let page = page();
+    let head = arena.push_bytes(&[7u8; 64]).expect("head");
+    arena.push_bytes(&vec![9u8; 1 << 19]).expect("bulk");
+    arena.shrink(1);
+    assert_eq!(arena.len(), page, "the cursor stops at the kept page");
+    let reused = arena.alloc(1 << 19, 1).expect("room past the kept page");
+    assert!(
+        arena.bytes(reused).iter().all(|byte| *byte == 0),
+        "released pages still hold their old bytes"
+    );
+    assert!(
+        arena.bytes(head).iter().all(|byte| *byte == 7),
+        "kept bytes changed"
+    );
+}
+
 #[test]
 fn zero_capacity_is_refused() {
     assert!(matches!(Arena::reserve(0), Err(ArenaError::BadCap(0))));

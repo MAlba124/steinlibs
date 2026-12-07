@@ -83,7 +83,9 @@ impl Arena {
         self.cap
     }
 
-    /// Uninitialised room, `align` a power of two. Zero on first use, stale after [`Arena::reset`].
+    /// Room the caller fills, `align` a power of two. Not written by the arena. Fresh pages
+    /// read zero, room reused after [`Arena::reset`] holds its old bytes, and room past the
+    /// kept part of a [`Arena::shrink`] reads as the shrink left it.
     pub fn alloc(&mut self, len: usize, align: usize) -> Result<Span, ArenaError> {
         let at = round_up(self.len, align.max(1)).ok_or(ArenaError::Full {
             asked: len,
@@ -137,7 +139,12 @@ impl Arena {
         self.len = 0;
     }
 
-    /// Let the kernel reclaim pages past `keep`. The reservation stays.
+    /// Give the pages past `keep`, rounded up to a page, back to the kernel now. The
+    /// reservation stays and the cursor drops to at most the kept part.
+    ///
+    /// On Linux and Android the released pages read zero from here on, and touching them
+    /// again costs a page fault each. Elsewhere the advice is a hint that keeps their bytes.
+    /// Either way they read the same until the program writes them.
     pub fn shrink(&mut self, keep: usize) {
         let keep = round_up(keep.min(self.cap), page()).unwrap_or(self.cap);
         if keep >= self.cap {
@@ -157,9 +164,11 @@ impl Drop for Arena {
     }
 }
 
-/// Reclaimable while mapped. Linux refills with zeroes, Apple keeps the bytes.
+/// Released at once while mapped. Linux refills with zeroes on the next touch, the POSIX
+/// hint elsewhere keeps the bytes. Never a lazy free, which lets bytes behind a live
+/// `&[u8]` turn to zero without a write.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-const DISPOSABLE: Advice = Advice::LinuxFree;
+const DISPOSABLE: Advice = Advice::LinuxDontNeed;
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 const DISPOSABLE: Advice = Advice::DontNeed;
 
