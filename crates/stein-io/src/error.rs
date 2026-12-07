@@ -4,6 +4,7 @@ use core::fmt;
 
 /// A failure of the driver itself, not of an operation.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum IoError {
     /// The operation table is full.
     OpsFull,

@@ -37,12 +37,8 @@ pub fn raw_ring(coop: bool) -> Result<IoUring, BenchError> {
 }
 
 pub fn queue(want: Want, coop: bool) -> Result<Queue, BenchError> {
-    let setup = Setup {
-        want,
-        single_issuer: !coop,
-        fixed_buffers: 0,
-        punt_reads: false,
-    };
+    let mut setup = Setup::new(want);
+    setup.single_issuer = !coop;
     Queue::new(Owned::new(SLOTS, FDS), setup).map_err(|r| BenchError::Stein(r.error))
 }
 

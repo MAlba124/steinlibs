@@ -12,6 +12,7 @@ use crate::buf::Buf;
 pub type OpId = Handle<Op>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Kind {
     Connect,
     /// Into a buffer the driver supplies.
@@ -147,6 +148,7 @@ impl Op {
 
 /// One finished operation.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct Completion {
     pub op: OpId,
     pub kind: Kind,

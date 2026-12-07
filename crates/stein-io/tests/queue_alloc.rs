@@ -51,12 +51,8 @@ fn wait(q: &mut Queue, user: u64) -> Cqe {
 }
 
 fn rig(want: Want) -> Rig {
-    let setup = Setup {
-        want,
-        single_issuer: true,
-        fixed_buffers: 0,
-        punt_reads: false,
-    };
+    let mut setup = Setup::new(want);
+    setup.single_issuer = true;
     let mut q = Queue::new(Owned::new(16, 1024), setup).expect("queue");
     let path =
         std::env::temp_dir().join(format!("stein-queue-alloc-{want:?}-{}", std::process::id()));

@@ -23,7 +23,9 @@ use table::Table;
 pub type Shared = Arc<dyn AsRef<[u8]> + Send + Sync>;
 
 /// What the driver allocates once at start. It owns all of it, the arena included, so
-/// leaking a driver leaks memory the kernel may still use rather than freeing it.
+/// leaking a driver leaks memory the kernel may still use rather than freeing it. Made by
+/// [`Storage::new`], its fields public to adjust after.
+#[non_exhaustive]
 pub struct Storage {
     /// Operations in flight at once.
     pub ops: usize,

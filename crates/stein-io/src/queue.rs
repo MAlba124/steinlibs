@@ -180,6 +180,7 @@ impl Key {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Cqe {
     pub user: u64,
     /// Bytes moved, a descriptor, or negated errno.
@@ -236,6 +237,7 @@ impl Closing {
 /// No ordering between operations on one descriptor on the ring. Keep one
 /// receive and one send in flight per stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Op {
     /// Completes with zero.
     Nop,
@@ -468,6 +470,7 @@ impl Want {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Setup {
     pub want: Want,
     /// Only the creating thread submits and waits. Falls back on older kernels,
@@ -483,10 +486,11 @@ pub struct Setup {
     pub punt_reads: bool,
 }
 
-impl Default for Setup {
-    fn default() -> Setup {
+impl Setup {
+    /// `want` with every other knob off. Set the others on the result, its fields are public.
+    pub const fn new(want: Want) -> Setup {
         Setup {
-            want: Want::Any,
+            want,
             single_issuer: false,
             fixed_buffers: 0,
             punt_reads: false,
@@ -494,7 +498,15 @@ impl Default for Setup {
     }
 }
 
+impl Default for Setup {
+    /// [`Setup::new`] of [`Want::Any`].
+    fn default() -> Setup {
+        Setup::new(Want::Any)
+    }
+}
+
 /// A failed start, returning the store.
+#[non_exhaustive]
 pub struct Refused {
     pub store: Owned,
     pub error: IoError,
