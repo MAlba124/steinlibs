@@ -117,6 +117,16 @@ fn an_unknown_index_reads_empty() {
 }
 
 #[test]
+fn a_span_past_the_source_reads_empty() {
+    let src = b"abc";
+    for (at, len) in [(u32::MAX, 2), (2, u32::MAX), (u32::MAX, u32::MAX), (4, 0)] {
+        assert_eq!(Span { at, len }.of(src), b"", "{at} {len}");
+    }
+    assert_eq!(Span { at: 1, len: 2 }.of(src), b"bc");
+    assert_eq!(Span { at: 3, len: 0 }.of(src), b"");
+}
+
+#[test]
 fn empty_containers() {
     let src = b"{\"a\":[],\"b\":{},\"c\":[ ]}";
     let mut nodes = nodes_for(src);

@@ -86,11 +86,13 @@ impl Span {
         self.len == 0
     }
 
-    /// The bytes. Out of range reads empty rather than panicking.
+    /// The bytes. Out of range reads empty rather than panicking, on
+    /// 32-bit targets too.
     #[inline]
     pub fn of<'a>(&self, src: &'a [u8]) -> &'a [u8] {
         let at = self.at as usize;
-        src.get(at..at + self.len as usize).unwrap_or(&[])
+        let end = at.checked_add(self.len as usize);
+        end.and_then(|end| src.get(at..end)).unwrap_or(&[])
     }
 }
 
