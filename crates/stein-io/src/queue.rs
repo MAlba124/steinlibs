@@ -16,6 +16,8 @@ use std::os::fd::{BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+/// `RESOLVE_*` flags for [`Op::Open2`]. `rustix`'s on Linux and Android, this crate's own
+/// with the same values on Apple targets, so name it by this path.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use rustix::fs::ResolveFlags;
 use rustix::fs::{Mode, OFlags};
@@ -47,6 +49,8 @@ use epoll as poller;
 use kqueue as poller;
 #[cfg(any(feature = "driver", test))]
 pub(crate) use poller::fds;
+/// `struct statx` as [`statx_of`] reads it. `rustix`'s on Linux and Android, this crate's
+/// own with the same layout on Apple targets, so name them by this path.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use rustix::fs::{Statx, StatxTimestamp};
 pub use slot::Owned;

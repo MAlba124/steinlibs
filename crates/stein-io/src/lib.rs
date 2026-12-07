@@ -36,3 +36,6 @@ pub use queue::ResolveFlags;
 pub use queue::{Backend, CWD, RingFlags};
 /// Flags and mode for [`queue::Op::Open`].
 pub use rustix::fs::{Mode, OFlags};
+/// The error of every operation result, `rustix`'s, re-exported so callers match the
+/// version this crate builds with.
+pub use rustix::io::Errno;

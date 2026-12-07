@@ -67,6 +67,12 @@ These are deliberate, and each has a cost the user should know about.
 - `OpId` is `stein_core::handle::Handle`, so `stein-core` is a public dependency of the
   driver. A breaking release of it is a breaking release of this crate. The queue alone
   does not depend on it.
+- `rustix` is a public dependency. `Errno` is the error of every operation result and of
+  `IoError::Kernel`, and `Mode`, `OFlags`, `ResolveFlags`, `Statx` and `StatxTimestamp`
+  appear in the queue's operations. A breaking release of `rustix` is a breaking release
+  of this crate. Name these types through this crate, as `stein_io::Errno` or
+  `stein_io::queue::Statx`, since on Apple targets `ResolveFlags`, `Statx` and
+  `StatxTimestamp` are this crate's own types of the same shape, not `rustix`'s.
 
 The minimum supported Rust version is 1.100.
 
