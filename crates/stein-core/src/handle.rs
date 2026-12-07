@@ -14,7 +14,11 @@ pub(crate) const fn settle(generation: u32) -> u32 {
     if g > RETIRED { RETIRED } else { g }
 }
 
-/// Index plus generation, type-tagged by `T`.
+/// Index plus generation, type-tagged by `T`. Eight bytes, `Copy`, no bound on `T`.
+///
+/// A handle carries no pool identity. It resolves in any [`Pool`] of the same `T` whose
+/// slot is live at that generation, and two pools on zeroed columns issue the same first
+/// handles. Keep each handle with the pool that issued it.
 pub struct Handle<T> {
     index: u32,
     generation: u32,
@@ -203,9 +207,11 @@ impl<'a, T> Pool<'a, T> {
         })
     }
 
+    /// Live values.
     pub fn len(&self) -> usize {
         self.live as usize
     }
+    /// Whether no value is live.
     pub fn is_empty(&self) -> bool {
         self.live == 0
     }
@@ -240,12 +246,16 @@ impl<'a, T> Pool<'a, T> {
         })
     }
 
+    /// Whether `h` names a live value here. False for a removed value, a slot reused
+    /// since, an out of range slot or an even generation. A handle from another pool of
+    /// the same `T` passes when its slot and generation match, see [`Handle`].
     pub fn contains(&self, h: Handle<T>) -> bool {
         (h.index as usize) < self.slots.len()
             && h.generation & 1 == 1
             && self.generations[h.index as usize] == h.generation
     }
 
+    /// The value `h` names, `None` unless [`Pool::contains`] holds.
     pub fn get(&self, h: Handle<T>) -> Option<&T> {
         if !self.contains(h) {
             return None;
@@ -253,6 +263,7 @@ impl<'a, T> Pool<'a, T> {
         self.slots[h.index as usize].as_ref()
     }
 
+    /// The value `h` names, mutably, `None` unless [`Pool::contains`] holds.
     pub fn get_mut(&mut self, h: Handle<T>) -> Option<&mut T> {
         if !self.contains(h) {
             return None;
@@ -260,6 +271,8 @@ impl<'a, T> Pool<'a, T> {
         self.slots[h.index as usize].as_mut()
     }
 
+    /// Take the value `h` names and free its slot, `None` unless [`Pool::contains`]
+    /// holds. Every copy of `h` stays dead from then on.
     pub fn remove(&mut self, h: Handle<T>) -> Option<T> {
         if !self.contains(h) {
             return None;

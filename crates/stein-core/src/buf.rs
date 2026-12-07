@@ -7,6 +7,9 @@
 use crate::handle::{RETIRED, settle};
 
 /// Block index plus the generation it was acquired at. Plain data, fine to store in tables.
+///
+/// Like a [`crate::handle::Handle`] it carries no pool identity, so keep it with the pool
+/// that issued it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct BlockId {
     index: u32,
@@ -14,6 +17,7 @@ pub struct BlockId {
 }
 
 impl BlockId {
+    /// Block index in the pool's storage. Stable while the id holds the block.
     pub fn index(&self) -> u32 {
         self.index
     }
@@ -191,9 +195,11 @@ impl<'a> BlockPool<'a> {
         })
     }
 
+    /// Bytes in each block, the most one block holds.
     pub fn block_size(&self) -> usize {
         self.block_size
     }
+    /// Blocks [`BlockPool::acquire`] can still hand out, retired ones excluded.
     pub fn free_blocks(&self) -> usize {
         self.free_len as usize
     }
@@ -211,6 +217,7 @@ impl<'a> BlockPool<'a> {
         self.storage.len()
     }
 
+    /// Take a free block with empty cursors. [`BlockError::Exhausted`] when none is free.
     pub fn acquire(&mut self) -> Result<BlockId, BlockError> {
         if self.free_len == 0 {
             return Err(BlockError::Exhausted);

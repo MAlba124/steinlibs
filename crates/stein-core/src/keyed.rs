@@ -139,12 +139,15 @@ impl<'a, T> KeyedStore<'a, T> {
         })
     }
 
+    /// Live entries.
     pub fn len(&self) -> usize {
         self.live as usize
     }
+    /// Whether no entry is live.
     pub fn is_empty(&self) -> bool {
         self.live == 0
     }
+    /// Slots in the storage. At most [`KeyedStore::load_limit`] of them hold entries.
     pub fn capacity(&self) -> usize {
         self.keys.len()
     }
@@ -170,6 +173,8 @@ impl<'a, T> KeyedStore<'a, T> {
         Probe::Wrapped
     }
 
+    /// The value under `key`. Does not stamp the frame, so peeking does not keep an
+    /// entry alive.
     pub fn get(&self, key: u64) -> Option<&T> {
         match self.probe(key) {
             Probe::Hit(i) => self.values[i].as_ref(),
@@ -210,6 +215,8 @@ impl<'a, T> KeyedStore<'a, T> {
         self.values[slot].as_mut()
     }
 
+    /// Take the value under `key`. Its chain shifts back over the hole, no tombstone
+    /// is left.
     pub fn remove(&mut self, key: u64) -> Option<T> {
         match self.probe(key) {
             Probe::Hit(i) => self.remove_at(i).0,
