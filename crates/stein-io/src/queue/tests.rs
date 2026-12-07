@@ -1555,6 +1555,7 @@ fn a_burst_on_a_repeating_receive_comes_in_one_reap(want: Want) {
     drop(page);
 }
 
+mod chain_room;
 #[cfg(target_os = "linux")]
 mod large_open;
 mod open2;

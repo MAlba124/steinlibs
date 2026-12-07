@@ -1117,6 +1117,9 @@ impl Queue {
                 let pushed = r.push(sent, unsafe { &mut *side }, key, link, mode);
                 if pushed.is_ok() && !apart {
                     closed = linked && !link;
+                    if closed {
+                        r.chain_closed();
+                    }
                     self.chain = if link { Chain::Open } else { Chain::Closed };
                 }
                 pushed
@@ -1248,6 +1251,14 @@ impl Queue {
     /// its bytes, so on a stream the next send cannot start before its rest, and a short
     /// one fails the link. `epoll` runs in push order and chains nothing, there a linked
     /// send only goes whole.
+    ///
+    /// On the ring a chain reaches the kernel in one submit, as the kernel ends a chain at
+    /// the end of each. A push that finds the submission queue full submits only the
+    /// entries before the chain. The submission queue holds the slot count rounded up to a
+    /// power of two, at most 4096 entries, so only a queue of more slots can build a chain
+    /// longer than it. The member past it is refused with [`IoError::OpsFull`], which ends
+    /// the chain before it as any refused push does. With 4096 slots or fewer both backends
+    /// refuse the same members, those that find no free slot.
     pub fn link(&mut self) {
         self.link = true;
     }

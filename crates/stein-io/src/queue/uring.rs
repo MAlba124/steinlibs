@@ -46,6 +46,9 @@ pub(super) struct Ring {
     fixed_used: u64,
     /// See [`Setup::punt_reads`].
     punt_reads: bool,
+    /// Entries of the open chain still in the SQ, its tail. A full SQ submits only what
+    /// lies before them, so a chain reaches the kernel in one submit.
+    chained: u32,
 }
 
 impl Ring {
@@ -62,6 +65,7 @@ impl Ring {
             fixed: 0,
             fixed_used: 0,
             punt_reads: setup.punt_reads,
+            chained: 0,
         };
         let want = setup.fixed_buffers.min(64);
         if want > 0
@@ -129,7 +133,14 @@ impl Ring {
             0
         };
         let entry = encode_linked(op, side, key, flags, rw_flags)?;
-        self.queue(&entry)
+        self.queue(&entry)?;
+        self.chained += 1;
+        Ok(())
+    }
+
+    /// The last member of the open chain went in without `IO_LINK`.
+    pub(super) fn chain_closed(&mut self) {
+        self.chained = 0;
     }
 
     pub(super) fn cancel(&mut self, key: Key) -> Result<(), IoError> {
@@ -140,7 +151,9 @@ impl Ring {
     /// A nop of the queue's own without `IO_LINK`, which ends an open chain.
     pub(super) fn end_chain(&mut self) -> Result<(), IoError> {
         let e = opcode::Nop::new().build().user_data(OWN);
-        self.queue(&e)
+        self.queue(&e)?;
+        self.chained = 0;
+        Ok(())
     }
 
     #[inline]
@@ -153,12 +166,36 @@ impl Ring {
         self.queue_full(e)
     }
 
-    /// SQ full, submit to make room and push again.
+    /// SQ full, submit to make room and push again. With a chain open only the entries
+    /// before it go, since the kernel ends a chain at the end of a submit.
     #[inline(never)]
     fn queue_full(&mut self, e: &squeue::Entry) -> Result<(), IoError> {
-        self.ring.submit().map_err(errno_of)?;
+        if self.chained == 0 {
+            self.ring.submit().map_err(errno_of)?;
+        } else {
+            self.submit_before_chain()?;
+        }
         // SAFETY: as in `queue`.
         unsafe { self.ring.submission().push(e) }.map_err(|_| IoError::OpsFull)
+    }
+
+    /// Submit the entries ahead of the open chain. [`IoError::OpsFull`] when the chain alone
+    /// fills the SQ, so its next member is refused rather than cut off.
+    fn submit_before_chain(&mut self) -> Result<(), IoError> {
+        let queued = self.ring.submission().len();
+        // The kernel takes from the head and the chain is the tail.
+        let ahead = queued.saturating_sub(self.chained as usize);
+        if ahead == 0 {
+            return Err(IoError::OpsFull);
+        }
+        // SAFETY: a submit of `ahead` queued entries, no wait, no flags and no argument.
+        unsafe {
+            self.ring
+                .submitter()
+                .enter::<libc::sigset_t>(ahead as u32, 0, 0, None)
+        }
+        .map_err(errno_of)?;
+        Ok(())
     }
 
     /// Submit, and again if deferred task work is pending.
