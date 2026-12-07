@@ -260,6 +260,15 @@ pub(super) mod sys {
         retry(|| unsafe { libc::accept4(fd, name, len, flags) } as isize)
     }
 
+    /// `struct open_how` as `openat2(2)` reads it.
+    #[cfg(target_os = "linux")]
+    #[repr(C)]
+    struct OpenHow {
+        flags: u64,
+        mode: u64,
+        resolve: u64,
+    }
+
     #[cfg(target_os = "linux")]
     pub(in crate::queue) fn open2(
         dir: RawFd,
@@ -268,15 +277,19 @@ pub(super) mod sys {
         mode: Mode,
         resolve: ResolveFlags,
     ) -> i32 {
-        let how = crate::queue::uring::open_how(flags, mode, resolve);
+        let how = OpenHow {
+            flags: flags.bits() as u64,
+            mode: mode.bits() as u64,
+            resolve: resolve.bits(),
+        };
         let size = size_of_val(&how);
-        let how: *const io_uring::types::OpenHow = &how;
+        let how: *const OpenHow = &how;
         retry(|| unsafe { libc::syscall(libc::SYS_openat2, dir, path(p), how, size) } as isize)
     }
 
     #[cfg(target_os = "linux")]
     pub(in crate::queue) fn statx(dir: RawFd, p: Mem, out: Mem, follow: bool) -> i32 {
-        let flags = crate::queue::uring::statx_flags(p.is_empty(), follow);
+        let flags = crate::queue::statx_flags(p.is_empty(), follow);
         let buf = out.ptr().cast::<libc::statx>();
         let mask = crate::queue::STATX_MASK;
         retry(|| unsafe { libc::statx(dir, path(p), flags, mask, buf) } as isize)

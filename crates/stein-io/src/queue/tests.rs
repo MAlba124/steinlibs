@@ -10,9 +10,9 @@ use super::*;
 const LIMIT: Duration = Duration::from_secs(5);
 
 /// Backends every test here runs on.
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 const WANTS: &[Want] = &[Want::Uring, Want::READINESS];
-#[cfg(target_vendor = "apple")]
+#[cfg(not(uring))]
 const WANTS: &[Want] = &[Want::READINESS];
 
 fn queue(want: Want) -> Queue {
@@ -100,11 +100,11 @@ fn nonblocking_tcp() -> RawFd {
     fd.into_raw_fd()
 }
 
-/// Each test on the ring, Linux only, and on this target's readiness backend. An entry
+/// Each test on the ring where it is built, and on this target's readiness backend. An entry
 /// may carry attributes, a `cfg` for a Linux-only op say.
 macro_rules! both {
     ($($(#[$m:meta])* $name:ident),* $(,)?) => {
-        #[cfg(target_os = "linux")]
+        #[cfg(uring)]
         mod uring {
             $($(#[$m])* #[test] fn $name() { super::$name(super::Want::Uring) })*
         }
@@ -824,7 +824,24 @@ fn ring_only_ops_are_refused_on_readiness() {
     assert_eq!(q.in_flight(), 0);
 }
 
-#[cfg(target_os = "linux")]
+/// A Linux build without the ring refuses it as a kernel without `io_uring` does, and
+/// `Want::Any` starts `epoll` instead.
+#[cfg(all(target_os = "linux", not(uring)))]
+#[test]
+fn a_build_without_the_ring_refuses_it_and_falls_back() {
+    let refused = Queue::new(Owned::new(4, 0), Setup::new(Want::Uring)).map(|q| q.backend());
+    let Err(refused) = refused else {
+        panic!("a ring started in a build without one: {refused:?}");
+    };
+    assert!(
+        matches!(refused.error, IoError::Kernel(Errno::NOSYS)),
+        "{refused:?}"
+    );
+    let any = Queue::new(Owned::new(4, 0), Setup::new(Want::Any)).expect("any");
+    assert_eq!(any.backend(), Backend::Epoll);
+}
+
+#[cfg(uring)]
 #[test]
 fn a_futex_wait_ends_on_a_wake_from_another_thread() {
     let word = Box::new(core::sync::atomic::AtomicU32::new(0));
@@ -861,7 +878,7 @@ fn a_futex_wait_ends_on_a_wake_from_another_thread() {
     drop(word);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 #[test]
 fn a_ring_posts_a_value_into_another() {
     let mut a = queue(Want::Uring);
@@ -890,7 +907,7 @@ fn a_ring_posts_a_value_into_another() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 #[test]
 fn a_registered_file_is_read_by_index() {
     let p = tmp("fixed", Want::Uring);

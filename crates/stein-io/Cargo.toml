@@ -11,7 +11,7 @@ readme = "README.md"
 keywords = ["io-uring", "epoll", "kqueue", "async-io", "completion"]
 categories = ["asynchronous", "network-programming", "filesystem", "os::linux-apis", "os::unix-apis"]
 # Only what builds, tests and documents the crate ships, never an untracked note.
-include = ["/src/**/*.rs", "/tests/**/*.rs", "/examples/**/*.rs", "/benches/**/*.rs", "/README.md", "/LICENSE"]
+include = ["/src/**/*.rs", "/tests/**/*.rs", "/examples/**/*.rs", "/benches/**/*.rs", "/build.rs", "/README.md", "/LICENSE"]
 
 [package.metadata.docs.rs]
 # Its default extra targets include Windows, where the crate refuses to build. These two
@@ -31,8 +31,9 @@ rustix = { version = "1.1.5", features = ["event", "net", "time", "fs", "std"] }
 # `msghdr` and `iovec` for sendmsg and recvmsg.
 libc = "0.2"
 
-[target.'cfg(target_os = "linux")'.dependencies]
-# Completion backend.
+# Completion backend, on the arches its bindings cover or with its own opt-in cfg. build.rs
+# sets `cfg(uring)` on the same targets.
+[target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "powerpc64", io_uring_skip_arch_check)))'.dependencies]
 io-uring = "0.7"
 
 [dev-dependencies]

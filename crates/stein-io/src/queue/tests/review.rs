@@ -189,7 +189,7 @@ fn a_drained_accept_closes_its_descriptor(want: Want) {
 
 /// A ring refuses to close a ring's own fd with `EBADF`, which a flush error after a real
 /// close also gives. The queue leaks it rather than close a number that may be reused.
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 #[test]
 fn a_ring_fd_the_ring_refuses_to_close_is_left_open() {
     let mut q = queue(Want::Uring);
@@ -208,7 +208,7 @@ fn a_ring_fd_the_ring_refuses_to_close_is_left_open() {
 }
 
 /// Finding 7, a cancel whose push failed must not block the next one.
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 #[test]
 fn a_failed_cancel_leaves_the_key_cancellable() {
     struct Moved(Queue);
@@ -255,7 +255,7 @@ fn a_failed_cancel_leaves_the_key_cancellable() {
 
 /// Finding 1, a forgotten queue keeps its slot memory, so the kernel's later write lands
 /// in leaked memory and never in a fresh allocation.
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 #[test]
 fn a_forgotten_queue_keeps_what_the_kernel_writes() {
     let l = TcpListener::bind("127.0.0.1:0").expect("bind");

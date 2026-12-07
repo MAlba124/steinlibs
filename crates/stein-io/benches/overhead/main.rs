@@ -11,12 +11,13 @@
 //! `--coop` builds every ring with `COOP_TASKRUN` in place of `SINGLE_ISSUER` and
 //! `DEFER_TASKRUN`, and the driver with `Io::with_backend` in place of `Io::single_issuer`.
 //!
-//! Linux only, it measures `io_uring` and `epoll`. Elsewhere it prints that and exits.
+//! It measures `io_uring` and `epoll`, built only where the crate has the ring. Elsewhere it
+//! prints that and exits.
 
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 include!("linux.rs");
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(uring))]
 fn main() {
-    eprintln!("the overhead bench measures io_uring and epoll, Linux only");
+    eprintln!("the overhead bench measures io_uring and epoll, on a target with the ring only");
 }

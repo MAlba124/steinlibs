@@ -652,7 +652,7 @@ fn encode_path(
             out,
             follow,
         } => {
-            let at = statx_flags(path.len == 0, follow);
+            let at = super::statx_flags(path.len == 0, follow);
             opcode::Statx::new(types::Fd(dir), cstr(path), out.ptr.cast())
                 .flags(at)
                 .mask(super::STATX_MASK)
@@ -679,17 +679,11 @@ fn encode_path(
     Ok(e.user_data(key.0).flags(flags))
 }
 
-pub(super) fn open_how(flags: OFlags, mode: Mode, resolve: ResolveFlags) -> types::OpenHow {
+fn open_how(flags: OFlags, mode: Mode, resolve: ResolveFlags) -> types::OpenHow {
     types::OpenHow::new()
         .flags(flags.bits() as u64)
         .mode(mode.bits() as u64)
         .resolve(resolve.bits())
-}
-
-pub(super) fn statx_flags(empty: bool, follow: bool) -> i32 {
-    let empty = if empty { libc::AT_EMPTY_PATH } else { 0 };
-    let nofollow = if follow { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
-    empty | nofollow
 }
 
 fn read(fd: Fd, mem: Mem, at: u64, rw_flags: i32) -> squeue::Entry {

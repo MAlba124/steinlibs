@@ -187,8 +187,8 @@ fn wait_any(q: &mut Queue) -> Cqe {
 #[test]
 fn the_queue_does_not_allocate() {
     let mut rigs = vec![rig(Want::READINESS)];
-    // The ring is Linux only.
-    if cfg!(target_os = "linux") {
+    // The ring exists only where `cfg(uring)` is set, see build.rs.
+    if cfg!(uring) {
         rigs.push(rig(Want::Uring));
     }
     for r in &mut rigs {

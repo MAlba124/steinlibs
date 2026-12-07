@@ -5,7 +5,7 @@
 
 use std::time::Instant;
 
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 use io_uring::types::{OpenHow, Timespec};
 use rustix::net::addr::SocketAddrStorage;
 
@@ -38,16 +38,16 @@ pub(super) enum Behind {
     /// The op itself has not gone out.
     Op,
     /// The op went out, its cancel has not.
-    #[cfg(target_os = "linux")]
+    #[cfg(uring)]
     Cancel,
 }
 
 /// Structures the kernel reads by address.
 #[repr(C)]
 pub(super) struct Side {
-    #[cfg(target_os = "linux")]
+    #[cfg(uring)]
     pub(super) ts: Timespec,
-    #[cfg(target_os = "linux")]
+    #[cfg(uring)]
     pub(super) how: OpenHow,
     pub(super) hdr: libc::msghdr,
     pub(super) iov: libc::iovec,
@@ -59,9 +59,9 @@ pub(super) struct Side {
 impl Side {
     fn new() -> Side {
         Side {
-            #[cfg(target_os = "linux")]
+            #[cfg(uring)]
             ts: Timespec::new(),
-            #[cfg(target_os = "linux")]
+            #[cfg(uring)]
             how: OpenHow::new(),
             // SAFETY: integers and pointers, all zeros is valid.
             hdr: unsafe { core::mem::zeroed() },
@@ -111,7 +111,7 @@ pub(super) struct Slot {
     /// Cancelled before it went out, so a nop goes in its place and it ends with `ECANCELED`.
     pub(super) void: bool,
     /// Submission mode requested by the caller, ring only.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(uring), allow(dead_code))]
     pub(super) mode: PushMode,
 }
 

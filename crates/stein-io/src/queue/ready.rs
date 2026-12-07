@@ -69,7 +69,7 @@ impl Queue {
     fn poller(&self) -> Option<&super::poller::Poll> {
         match &self.engine {
             super::Engine::Ready(p) => Some(p),
-            #[cfg(target_os = "linux")]
+            #[cfg(uring)]
             super::Engine::Uring(_) => None,
         }
     }

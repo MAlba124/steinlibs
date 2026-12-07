@@ -3,7 +3,10 @@
 Completion-based I/O for Linux, Android and Apple targets. On Linux it runs on `io_uring`
 when the kernel allows it, picked at runtime since seccomp and containers often turn it off.
 Elsewhere, or when asked, a readiness backend emulates the ring over `epoll` (Linux,
-Android) or `kqueue` (Apple). Tables are sized at start, and pushing and reaping an
+Android) or `kqueue` (Apple). The ring is built on the Linux arches the `io-uring` crate has
+bindings for, x86_64, aarch64, riscv64, loongarch64 and powerpc64. Other Linux arches, 32-bit
+x86 and ARM among them, build on `epoll` alone, unless built with
+`RUSTFLAGS=--cfg=io_uring_skip_arch_check` to take that crate's bindings as they are. Tables are sized at start, and pushing and reaping an
 operation allocates nothing.
 
 Two layers:

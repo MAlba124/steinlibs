@@ -1,5 +1,6 @@
 //! Completion queue over owned slots and caller-vouched memory. `io_uring` or `epoll` on
-//! Linux, `epoll` on Android, `kqueue` on Apple targets.
+//! Linux, `epoll` on Android and on Linux arches without the ring (see [`Want::Uring`]),
+//! `kqueue` on Apple targets.
 //!
 //! Every operation ends with exactly one completion without [`F_MORE`]. Its slot and
 //! the memory it names belong to the kernel until that completion is taken.
@@ -38,7 +39,7 @@ mod hold;
 mod kqueue;
 mod ready;
 mod slot;
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 mod uring;
 
 #[cfg(target_vendor = "apple")]
@@ -546,7 +547,7 @@ pub enum Op {
 pub enum Backend {
     /// Readiness, emulating completion. Linux.
     Epoll,
-    /// Linux.
+    /// Linux on an arch the ring is built for, see [`Want::Uring`].
     Uring,
     /// Readiness, emulating completion. Apple targets.
     Kqueue,
@@ -583,7 +584,10 @@ pub enum RingFlags {
 pub enum Want {
     /// The ring, else `epoll`. `kqueue` on Apple targets.
     Any,
-    /// `io_uring` only, Linux.
+    /// `io_uring` only, Linux on x86_64, aarch64, riscv64, loongarch64 and powerpc64, the
+    /// arches the `io-uring` crate has bindings for, or any arch built with
+    /// `--cfg=io_uring_skip_arch_check`. Other Linux builds have no ring and refuse it with
+    /// `ENOSYS`, as a kernel without `io_uring` does, so [`Want::Any`] starts `epoll` there.
     Uring,
     /// `epoll` only, Linux and Android.
     Epoll,
@@ -712,7 +716,7 @@ enum Chain {
 // One per queue.
 #[allow(clippy::large_enum_variant)]
 enum Engine {
-    #[cfg(target_os = "linux")]
+    #[cfg(uring)]
     Uring(uring::Ring),
     Ready(poller::Poll),
 }
@@ -818,7 +822,7 @@ impl Queue {
     /// The backend this queue started on.
     pub fn backend(&self) -> Backend {
         match self.engine {
-            #[cfg(target_os = "linux")]
+            #[cfg(uring)]
             Engine::Uring(_) => Backend::Uring,
             Engine::Ready(_) => Backend::READINESS,
         }
@@ -827,7 +831,7 @@ impl Queue {
     /// [`RingFlags::None`] on the readiness backends.
     pub fn ring_flags(&self) -> RingFlags {
         match &self.engine {
-            #[cfg(target_os = "linux")]
+            #[cfg(uring)]
             Engine::Uring(r) => r.flags,
             Engine::Ready(_) => RingFlags::None,
         }
@@ -842,7 +846,7 @@ impl Queue {
     /// [`F_POSTED`], so hand a dup only to code you trust as much as this queue.
     pub fn as_fd(&self) -> BorrowedFd<'_> {
         match &self.engine {
-            #[cfg(target_os = "linux")]
+            #[cfg(uring)]
             Engine::Uring(r) => r.as_fd(),
             Engine::Ready(p) => p.as_fd(),
         }
@@ -960,7 +964,7 @@ impl Queue {
         let key = self.arm(i, op, user, mode);
         let pushed = match &mut self.engine {
             // SAFETY: slot `i` was free, so the kernel holds no pointer into its side.
-            #[cfg(target_os = "linux")]
+            #[cfg(uring)]
             Engine::Uring(r) => r.push(
                 &self.slots[i as usize].op,
                 unsafe { &mut *self.sides.at(i as usize) },
@@ -1062,7 +1066,7 @@ impl Queue {
         if let Some(bytes) = control {
             self.copy_control(i, &mut op, bytes);
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(uring)]
         let side = self.sides.at(i as usize);
         let linked = self.chain != Chain::Closed;
         // A close in a chain is cancelled with it and never runs, so a nop takes its place
@@ -1070,7 +1074,7 @@ impl Queue {
         let after = linked && matches!(op, Op::Close { .. });
         // Apart from an open chain it waits, so what the ring would refuse is refused now.
         let wait = apart && linked;
-        #[cfg(target_os = "linux")]
+        #[cfg(uring)]
         if wait {
             // Only the error matters, the entry goes out later with its own key.
             // SAFETY: as above, slot `i` is free.
@@ -1083,15 +1087,15 @@ impl Queue {
         s.after_chain = after;
         s.behind = if wait { Behind::Op } else { Behind::None };
         // Only the ring closes a chain.
-        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        #[cfg_attr(not(uring), allow(unused_mut))]
         let mut closed = false;
         let pushed = match &mut self.engine {
-            #[cfg(target_os = "linux")]
+            #[cfg(uring)]
             Engine::Uring(_) if wait => {
                 self.behind += 1;
                 Ok(())
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(uring)]
             Engine::Uring(r) => {
                 let sent = if after { &Op::Nop } else { &op };
                 // SAFETY: as above, slot `i` was free.
@@ -1136,7 +1140,7 @@ impl Queue {
         if self.chain != Chain::Broken {
             return Ok(());
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(uring)]
         if let Engine::Uring(r) = &mut self.engine {
             r.end_chain()?;
         }
@@ -1163,12 +1167,12 @@ impl Queue {
     }
 
     /// Nothing waits on the readiness backends, which chain nothing.
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(uring))]
     fn flush_behind(&mut self) {}
 
     /// Push what waited for a chain to close. What the ring refuses waits for the next
     /// submit or tick.
-    #[cfg(target_os = "linux")]
+    #[cfg(uring)]
     fn flush_behind(&mut self) {
         let Engine::Uring(r) = &mut self.engine else {
             return;
@@ -1214,7 +1218,7 @@ impl Queue {
     /// those waiting behind a chain too. Always false on the readiness backends.
     pub fn unsubmitted(&mut self) -> bool {
         match &mut self.engine {
-            #[cfg(target_os = "linux")]
+            #[cfg(uring)]
             Engine::Uring(r) => r.unsubmitted() || self.behind > 0,
             Engine::Ready(_) => false,
         }
@@ -1236,7 +1240,7 @@ impl Queue {
     /// Completions the kernel dropped. Always zero on the readiness backends.
     pub fn overflow(&mut self) -> u32 {
         match &mut self.engine {
-            #[cfg(target_os = "linux")]
+            #[cfg(uring)]
             Engine::Uring(r) => r.overflow(),
             Engine::Ready(_) => 0,
         }
@@ -1245,7 +1249,7 @@ impl Queue {
     /// Completions waiting in the kernel for CQ room.
     pub fn backlog(&mut self) -> bool {
         match &mut self.engine {
-            #[cfg(target_os = "linux")]
+            #[cfg(uring)]
             Engine::Uring(r) => r.backlog(),
             Engine::Ready(_) => false,
         }
@@ -1287,7 +1291,7 @@ impl Queue {
             return false;
         }
         let asked = match &mut self.engine {
-            #[cfg(target_os = "linux")]
+            #[cfg(uring)]
             Engine::Uring(r) => {
                 let s = &mut self.slots[key.slot() as usize];
                 match s.behind {
@@ -1324,7 +1328,7 @@ impl Queue {
     pub fn submit(&mut self) -> Result<(), IoError> {
         self.close_chain();
         match &mut self.engine {
-            #[cfg(target_os = "linux")]
+            #[cfg(uring)]
             Engine::Uring(r) => r.submit(),
             Engine::Ready(_) => self.tick_ready(Some(Duration::ZERO)),
         }
@@ -1335,7 +1339,7 @@ impl Queue {
     pub fn tick(&mut self, timeout: Option<Duration>) -> Result<(), IoError> {
         self.close_chain();
         match &mut self.engine {
-            #[cfg(target_os = "linux")]
+            #[cfg(uring)]
             Engine::Uring(r) => r.wait(timeout),
             Engine::Ready(_) => self.tick_ready(timeout),
         }
@@ -1344,7 +1348,7 @@ impl Queue {
     /// Whether a non-waiting tick could find a completion. Conservative on the readiness backends.
     pub fn pending(&mut self) -> bool {
         match &mut self.engine {
-            #[cfg(target_os = "linux")]
+            #[cfg(uring)]
             Engine::Uring(r) => self.behind > 0 || r.pending(),
             Engine::Ready(_) => self.live > 0,
         }
@@ -1353,7 +1357,7 @@ impl Queue {
     /// A completion can be taken without a tick.
     pub fn ready(&mut self) -> bool {
         match &mut self.engine {
-            #[cfg(target_os = "linux")]
+            #[cfg(uring)]
             Engine::Uring(r) => r.ready(),
             Engine::Ready(_) => !self.done.is_empty(),
         }
@@ -1368,7 +1372,7 @@ impl Queue {
     /// Fill `out` with available completions. Returns the count.
     pub fn reap(&mut self, out: &mut [Cqe]) -> usize {
         match &mut self.engine {
-            #[cfg(target_os = "linux")]
+            #[cfg(uring)]
             Engine::Uring(r) => {
                 let mut at = uring::Reap {
                     slots: &mut self.slots,
@@ -1403,12 +1407,12 @@ impl Queue {
         let Some(at) = self.regions.iter().position(Option::is_none) else {
             return Err(IoError::RegionsFull);
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(uring)]
         let fixed = match &mut self.engine {
             Engine::Uring(r) if fixed => r.fix(base, len),
             _ => u16::MAX,
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(uring))]
         let fixed = {
             let _ = fixed;
             u16::MAX
@@ -1442,7 +1446,7 @@ impl Queue {
             });
         }
         self.regions[region.0 as usize] = None;
-        #[cfg(target_os = "linux")]
+        #[cfg(uring)]
         if let Engine::Uring(r) = &mut self.engine {
             r.unfix(entry.fixed);
         }
@@ -1558,7 +1562,7 @@ impl Queue {
         let Some(at) = (0..GROUPS).find(free) else {
             return Err(IoError::RegionsFull);
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(uring)]
         if let Engine::Uring(r) = &mut self.engine {
             r.add_group(ring, entries, at as u16)?;
         }
@@ -1590,7 +1594,7 @@ impl Queue {
             self.groups.drop_index(g);
         }
         match &mut self.engine {
-            #[cfg(target_os = "linux")]
+            #[cfg(uring)]
             Engine::Uring(r) => r.remove_group(group.0),
             Engine::Ready(_) => Ok(()),
         }
@@ -1640,7 +1644,7 @@ impl Queue {
     /// Register an empty file table of `n` for [`Fd::Fixed`]. Ring only.
     pub fn register_files(&mut self, n: u32) -> Result<(), IoError> {
         match &mut self.engine {
-            #[cfg(target_os = "linux")]
+            #[cfg(uring)]
             Engine::Uring(r) => r.register_files(n),
             Engine::Ready(_) => {
                 let _ = n;
@@ -1652,7 +1656,7 @@ impl Queue {
     /// Set or clear (`-1`) a file table entry. The table holds its own reference.
     pub fn set_file(&mut self, index: u32, fd: RawFd) -> Result<(), IoError> {
         match &mut self.engine {
-            #[cfg(target_os = "linux")]
+            #[cfg(uring)]
             Engine::Uring(r) => r.set_file(index, fd),
             Engine::Ready(_) => {
                 let _ = (index, fd);
@@ -1664,7 +1668,7 @@ impl Queue {
     /// Earliest readiness timeout, for callers waiting on [`Queue::as_fd`]. `None` on the ring.
     pub fn next_deadline(&mut self) -> Option<std::time::Instant> {
         match self.engine {
-            #[cfg(target_os = "linux")]
+            #[cfg(uring)]
             Engine::Uring(_) => None,
             Engine::Ready(_) => self.earliest(),
         }
@@ -1778,7 +1782,7 @@ impl Drop for Queue {
 
 const DRAIN: Duration = Duration::from_secs(2);
 
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 fn start(setup: &Setup, slots: u32) -> Result<Engine, IoError> {
     match setup.want {
         Want::Epoll => Ok(Engine::Ready(poller::Poll::new()?)),
@@ -1789,6 +1793,25 @@ fn start(setup: &Setup, slots: u32) -> Result<Engine, IoError> {
         },
         Want::Kqueue => Err(IoError::Unsupported),
     }
+}
+
+/// A Linux arch the `io-uring` crate has no bindings for builds without the ring, which
+/// then fails as on a kernel without `io_uring`.
+#[cfg(all(target_os = "linux", not(uring)))]
+fn start(setup: &Setup, _slots: u32) -> Result<Engine, IoError> {
+    match setup.want {
+        Want::Epoll | Want::Any => Ok(Engine::Ready(poller::Poll::new()?)),
+        Want::Uring => Err(IoError::Kernel(Errno::NOSYS)),
+        Want::Kqueue => Err(IoError::Unsupported),
+    }
+}
+
+/// `AT_*` flags of a statx, empty path meaning the dir fd itself.
+#[cfg(target_os = "linux")]
+fn statx_flags(empty: bool, follow: bool) -> i32 {
+    let empty = if empty { libc::AT_EMPTY_PATH } else { 0 };
+    let nofollow = if follow { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
+    empty | nofollow
 }
 
 /// Apps run under a seccomp filter that kills on `io_uring_setup`, so no ring is tried.
@@ -1975,7 +1998,7 @@ impl Groups {
     }
 
     /// A completion of `op` handed buffer `bid` back.
-    #[cfg(target_os = "linux")]
+    #[cfg(uring)]
     fn handed_back(&mut self, op: &Op, bid: u16) {
         if let Some(h) = group_of(op).and_then(|g| self.holds.get_mut(g)) {
             h.remove(bid);
@@ -2008,7 +2031,7 @@ fn free_slot(slots: &mut [Slot], free: &mut u32, retired: &mut u32, i: u32) {
 
 /// Close the fd of a close that stood behind a chain as a nop, which ran or was cancelled
 /// with the chain, so no close of it ran.
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 fn close_after(op: &Op) {
     if let Op::Close { fd } = op {
         // SAFETY: the queue owns it since `Queue::close` and never closed it.
