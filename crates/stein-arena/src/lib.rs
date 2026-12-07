@@ -1,7 +1,6 @@
 #![doc = include_str!("../README.md")]
 
 use core::fmt;
-use rustix::io::Errno;
 use rustix::mm::{Advice, MapFlags, ProtFlags};
 
 /// Address space [`Arena::new`] reserves. 8 GiB on 64-bit, 256 MiB on 32-bit where the
@@ -22,10 +21,13 @@ pub struct Span {
     pub len: usize,
 }
 
+/// Why a reservation or an allocation was refused. Nothing was reserved or handed out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ArenaError {
-    /// The kernel refused the reservation.
-    Map(Errno),
+    /// The kernel refused the reservation. Carries the raw OS error code, which
+    /// `std::io::Error::from_raw_os_error` turns into an `io::Error`.
+    Map(i32),
     /// Capacity exhausted.
     Full { asked: usize, left: usize },
     /// Zero, or past `isize::MAX` bytes once rounded up to whole pages.
@@ -37,17 +39,24 @@ pub enum ArenaError {
 impl fmt::Display for ArenaError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Map(e) => write!(f, "reserving the mapping: {e}"),
+            Self::Map(code) => write!(
+                f,
+                "reserving the mapping failed, {}",
+                std::io::Error::from_raw_os_error(*code)
+            ),
             Self::Full { asked, left } => {
-                write!(f, "arena full: {asked} bytes asked, {left} left")
+                write!(f, "arena full, {asked} bytes asked, {left} left")
             }
-            Self::BadCap(c) => write!(f, "unusable capacity {c}"),
+            Self::BadCap(c) => write!(
+                f,
+                "unusable capacity {c}, zero or past isize::MAX once rounded to pages"
+            ),
             Self::ZeroSized => write!(f, "zero sized element type"),
         }
     }
 }
 
-impl std::error::Error for ArenaError {}
+impl core::error::Error for ArenaError {}
 
 /// One reserved mapping and a cursor.
 pub struct Arena {
@@ -195,7 +204,7 @@ pub(crate) fn map(bytes: usize) -> Result<*mut u8, ArenaError> {
             RESERVE,
         )
     }
-    .map_err(ArenaError::Map)?;
+    .map_err(|errno| ArenaError::Map(errno.raw_os_error()))?;
     Ok(base.cast())
 }
 

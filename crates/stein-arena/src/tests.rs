@@ -140,6 +140,32 @@ fn zero_capacity_is_refused() {
     assert!(matches!(Arena::reserve(0), Err(ArenaError::BadCap(0))));
 }
 
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn a_refused_mapping_carries_the_raw_os_error() {
+    let refused = Bump::reserve(1 << 62).err();
+    let Some(ArenaError::Map(code)) = refused else {
+        panic!("a mapping past the address space was not refused, {refused:?}");
+    };
+    let os_error = std::io::Error::from_raw_os_error(code);
+    assert_eq!(os_error.kind(), std::io::ErrorKind::OutOfMemory);
+    assert_eq!(
+        ArenaError::Map(code).to_string(),
+        format!("reserving the mapping failed, {os_error}")
+    );
+}
+
+#[test]
+fn arena_errors_are_core_errors_with_messages() {
+    let full: &dyn core::error::Error = &ArenaError::Full { asked: 64, left: 8 };
+    assert_eq!(full.to_string(), "arena full, 64 bytes asked, 8 left");
+    assert_eq!(
+        ArenaError::BadCap(0).to_string(),
+        "unusable capacity 0, zero or past isize::MAX once rounded to pages"
+    );
+    assert_eq!(ArenaError::ZeroSized.to_string(), "zero sized element type");
+}
+
 #[test]
 fn reservations_stop_at_a_32_bit_isize_max() {
     let limit = i32::MAX as usize;
