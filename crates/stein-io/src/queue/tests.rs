@@ -118,6 +118,7 @@ both!(
     a_one_shot_accept_names_its_peer,
     a_receive_of_the_whole_waits_for_all_of_it,
     a_message_receive_lays_out_name_control_and_payload,
+    a_message_receive_past_an_i32_count_is_refused,
     a_message_send_carries_its_bytes,
     #[cfg(target_os = "linux")]
     a_splice_moves_bytes_through_a_pipe,
@@ -1052,6 +1053,41 @@ fn a_message_receive_lays_out_name_control_and_payload(want: Want) {
     assert_eq!(c.res as usize, head + 5);
     assert_eq!(&b[head..head + 5], b"hello");
     assert_eq!(addr_of(&b[16..16 + word(0) as usize]), tx.local_addr().ok());
+    drop(q);
+    drop(page);
+}
+
+fn a_message_receive_past_an_i32_count_is_refused(want: Want) {
+    let a = UdpSocket::bind("127.0.0.1:0").expect("bind");
+    a.set_nonblocking(true).expect("nonblocking");
+    let mut page = Box::new(RingPage::ZERO);
+    let mut bufs = vec![[0u8; 512]; 2];
+    let mut q = queue(want);
+    // SAFETY: the page outlives the queue.
+    let group = unsafe { q.add_group(page.0.as_mut_ptr().cast(), 2) }.expect("group");
+    for (bid, buf) in bufs.iter_mut().enumerate() {
+        q.provide(group, bid as u16, mem(buf)).expect("provide");
+    }
+    let named_max = i32::MAX as usize - crate::msg::OUT_LEN - ADDR_LEN;
+    let refused = [
+        (false, u32::MAX),
+        (true, u32::MAX),
+        (true, named_max as u32 + 1),
+    ];
+    for (name, control) in refused {
+        let op = Op::RecvMsgMulti {
+            fd: Fd::Raw(a.as_raw_fd()),
+            group,
+            name,
+            control,
+        };
+        let pushed = q.push(op, 1);
+        assert!(
+            matches!(pushed, Err(IoError::ControlTooLong { len, .. }) if len == control as usize),
+            "control {control} with name {name}, got {pushed:?}"
+        );
+    }
+    assert_eq!(q.in_flight(), 0);
     drop(q);
     drop(page);
 }

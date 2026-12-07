@@ -282,6 +282,8 @@ pub enum Op {
     },
     /// Multishot into buffers of `group`, laid out as `io_uring_recvmsg_out`.
     /// Header, name room if `name`, `control` bytes, payload. Result covers all of it.
+    /// A push whose header, name room and `control` pass an `i32` count is refused with
+    /// [`IoError::ControlTooLong`].
     RecvMsgMulti {
         fd: Fd,
         group: Group,
@@ -1756,8 +1758,22 @@ fn check_shape(op: &Op) -> Result<(), IoError> {
                 max: MAX_RW_COUNT as usize,
             })
         }
+        Op::RecvMsgMulti { name, control, .. } if recv_msg_head(*name, *control).is_none() => {
+            Err(IoError::ControlTooLong {
+                len: *control as usize,
+                max: i32::MAX as usize - recv_msg_head(*name, 0).unwrap_or(0),
+            })
+        }
         _ => Ok(()),
     }
+}
+
+/// Bytes before the payload of an [`Op::RecvMsgMulti`] buffer, its header, name room and
+/// `control`. `None` past an `i32` count, as a result must fit one, on every `usize` width.
+fn recv_msg_head(name: bool, control: u32) -> Option<usize> {
+    let name_room = if name { ADDR_LEN } else { 0 };
+    let head = (crate::msg::OUT_LEN + name_room).checked_add(control as usize)?;
+    (head <= i32::MAX as usize).then_some(head)
 }
 
 /// Group index an op takes provided buffers from.

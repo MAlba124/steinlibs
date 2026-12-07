@@ -883,7 +883,7 @@ pub(super) mod sys {
     // A raw number names whatever the caller holds open. A stale one gets `EBADF` or acts
     // on another descriptor, never on memory. `close` takes a number the queue owns, see
     // `Queue::close`. In `recv_msg_out` the name room and control bytes lie inside `m`
-    // after its 16-byte header, as `head <= m.len()` is checked first.
+    // after its 16-byte header, as `head <= m.len()` is checked first, its sum checked.
 
     /// `f` with each blocking descriptor of `fds` non-blocking, put back after. Negative
     /// numbers are skipped. A flag that cannot be read or set fails the call, not risking
@@ -1007,10 +1007,10 @@ pub(super) mod sys {
         } else {
             0
         };
-        let head = 16 + name_room + control as usize;
-        if m.len() < head || head > i32::MAX as usize {
+        let Some(head) = super::super::recv_msg_head(name, control).filter(|&head| head <= m.len())
+        else {
             return -libc::ENOBUFS;
-        }
+        };
         // At most what keeps the total an `i32` count.
         let body = m.part(head, i32::MAX as usize - head);
         let mut iov = libc::iovec {
