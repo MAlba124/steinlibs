@@ -8,7 +8,11 @@ use stein_core::handle::Handle;
 
 use crate::buf::Buf;
 
-/// Names one submitted operation. Round-trips through `user_data`.
+/// Names one submitted operation. Round-trips through `user_data` as
+/// [`Handle::to_bits`] lays it out, slot in the high half and generation in the low half.
+///
+/// It is `stein_core`'s handle by design, so `stein-core` is a public dependency and a
+/// breaking release of it is a breaking release of this crate.
 pub type OpId = Handle<Op>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,39 +97,38 @@ impl Kind {
     }
 }
 
-/// A submitted operation, as the driver remembers it.
+/// A submitted operation, as the driver remembers it. Public only as the type tag of
+/// [`OpId`], no public API takes or returns one.
 #[derive(Clone, Copy, Debug)]
 pub struct Op {
-    pub kind: Kind,
+    pub(crate) kind: Kind,
     /// The descriptor, or `-1` for a [`Kind::Timeout`]. A path op names the directory its
     /// path resolves against while in flight, an open until it lands.
-    pub fd: RawFd,
+    pub(crate) fd: RawFd,
     /// Index of the send buffer, or receive buffer chosen up front, see
     /// [`crate::BufId::index`]. `None` with a provided buffer ring.
-    pub buf: Option<u16>,
+    pub(crate) buf: Option<u16>,
     /// Bytes of `buf` already sent.
-    pub sent: u32,
+    pub(crate) sent: u32,
     /// Total bytes to send.
-    pub len: u32,
+    pub(crate) len: u32,
     /// File offset for [`Kind::Read`] and [`Kind::Write`]. `u64::MAX` on a write
     /// means the descriptor's own position. Start in the held memory for
     /// [`Kind::SendShared`].
-    pub offset: u64,
+    pub(crate) offset: u64,
     /// Per-kind argument. Region for [`Kind::ReadMem`] and [`Kind::WriteMem`],
     /// source fd for [`Kind::Splice`], target directory for [`Kind::Rename`], bytes so
     /// far for [`Kind::RecvInto`] on readiness, write side for [`Kind::Ready`], name room
     /// for [`Kind::RecvMsg`].
-    pub aux: u32,
-    pub multishot: bool,
-    /// Cancel requested, not yet confirmed. The slot stays held until the completion arrives.
-    pub cancelling: bool,
+    pub(crate) aux: u32,
+    pub(crate) multishot: bool,
     /// Completion queued but not taken. The slot stays held until
     /// [`crate::Io::next_completion`] so it is not reused before the caller sees it.
-    pub done: bool,
+    pub(crate) done: bool,
 }
 
 impl Op {
-    pub fn new(kind: Kind, fd: RawFd) -> Op {
+    pub(crate) fn new(kind: Kind, fd: RawFd) -> Op {
         Op {
             kind,
             fd,
@@ -135,12 +138,11 @@ impl Op {
             offset: 0,
             aux: 0,
             multishot: false,
-            cancelling: false,
             done: false,
         }
     }
 
-    pub fn with_buf(mut self, buf: u16) -> Op {
+    pub(crate) fn with_buf(mut self, buf: u16) -> Op {
         self.buf = Some(buf);
         self
     }

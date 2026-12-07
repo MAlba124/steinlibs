@@ -64,6 +64,9 @@ These are deliberate, and each has a cost the user should know about.
   then each retires for good, so an id or key that old never names a new operation. A
   long running process loses capacity slowly. `Io::retired_ops` and
   `Queue::retired_slots` count what is lost, and only a new driver or queue gets it back.
+- `OpId` is `stein_core::handle::Handle`, so `stein-core` is a public dependency of the
+  driver. A breaking release of it is a breaking release of this crate. The queue alone
+  does not depend on it.
 
 The minimum supported Rust version is 1.100.
 
