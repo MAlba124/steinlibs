@@ -135,6 +135,13 @@ impl core::fmt::Display for PoolError {
 impl core::error::Error for PoolError {}
 
 /// Fixed-capacity pool over caller-supplied parallel slices. Never grows.
+///
+/// The pool borrows its three columns for `'a` by design. The caller decides where the
+/// memory lives, a static, the stack, an arena or a `Box`, and the crate never allocates.
+/// The cost is the lifetime. A struct that keeps a `Pool` carries `'a`, and one that owns
+/// the columns cannot also hold a `Pool` over them. Rebuilding with [`Pool::new`] empties
+/// the pool, so it is no way to borrow the columns per call. A type that cannot carry `'a`
+/// has to keep the storage higher up, for example in a `main` or an arena that outlives it.
 pub struct Pool<'a, T> {
     slots: &'a mut [Option<T>],
     generations: &'a mut [u32],
