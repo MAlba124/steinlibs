@@ -110,8 +110,12 @@ impl Bump {
         Ok(at)
     }
 
-    /// Raw `len` bytes at `align`, a power of two, contents unspecified. For allocator
-    /// shims.
+    /// Raw `len` bytes at `align`, a power of two, contents unspecified. The address is
+    /// aligned, so any power of two works, above the page size too.
+    ///
+    /// Low level interface, as are [`Bump::grow_last`] and [`Bump::free_last`]. The
+    /// `Allocator` impl for `&Bump` is built on them and is the safe way to put collections
+    /// on a bump.
     pub fn alloc_raw(&self, len: usize, align: usize) -> Result<NonNull<u8>, ArenaError> {
         let at = self.take(len, align)?;
         // SAFETY: inside the mapping, base is never null.
@@ -119,7 +123,7 @@ impl Bump {
     }
 
     /// Extend the region ending at `end` by `more` bytes in place. False when
-    /// `end` is not the cursor or capacity is spent.
+    /// `end` is not the cursor or capacity is spent. Low level, see [`Bump::alloc_raw`].
     pub fn grow_last(&self, end: *const u8, more: usize) -> bool {
         let at = self.len.get();
         if end.addr() != self.base.addr().wrapping_add(at) {
@@ -135,7 +139,8 @@ impl Bump {
         }
     }
 
-    /// Rewind the cursor to `start` if `start + len` is the cursor. False otherwise.
+    /// Rewind the cursor to `start` if `start + len` is the cursor. False otherwise. Low
+    /// level, see [`Bump::alloc_raw`].
     ///
     /// The cursor check cannot tell a region from a longer run of regions, so an
     /// oversized `len` from an older region would rewind over newer ones. Debug builds

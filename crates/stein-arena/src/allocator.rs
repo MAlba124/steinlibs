@@ -1,0 +1,66 @@
+//! `&Bump` as an [`Allocator`], so `Vec<T, &Bump>` and other collections allocate from it.
+//!
+//! Every block lives until [`Bump::reset`], which needs `&mut Bump` and so outlives every
+//! `&Bump` the collections hold. Only the newest block goes back on a free or grows in
+//! place, an older one stays until the reset.
+
+use core::alloc::{AllocError, Allocator, Layout};
+use core::ptr::NonNull;
+
+use crate::Bump;
+
+/// A non-null pointer aligned to `align`, for zero sized blocks that are never read.
+fn dangling(align: usize) -> Result<NonNull<u8>, AllocError> {
+    NonNull::new(core::ptr::without_provenance_mut::<u8>(align)).ok_or(AllocError)
+}
+
+// SAFETY: blocks come from `alloc_raw`, which never overlaps a live region, and stay valid
+// until a reset, which needs `&mut Bump` and so no `&Bump` copy can still be alive. Each
+// block is exactly `layout.size()` long and grows in place to exactly the new size, so the
+// size `deallocate` passes to `free_last` is the block's exact current length. Zero sized
+// blocks never reach the bump, so a block whose end is the cursor is always the newest.
+unsafe impl Allocator for &Bump {
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        if layout.size() == 0 {
+            return Ok(NonNull::slice_from_raw_parts(dangling(layout.align())?, 0));
+        }
+        let start = self
+            .alloc_raw(layout.size(), layout.align())
+            .map_err(|_| AllocError)?;
+        Ok(NonNull::slice_from_raw_parts(start, layout.size()))
+    }
+
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+        if layout.size() > 0 {
+            // SAFETY: `ptr` is a live block of `layout.size()` bytes from this bump, and the
+            // caller never touches it again.
+            unsafe { self.free_last(ptr.as_ptr(), layout.size()) };
+        }
+    }
+
+    unsafe fn grow(
+        &self,
+        ptr: NonNull<u8>,
+        old_layout: Layout,
+        new_layout: Layout,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        let end = ptr.as_ptr().wrapping_add(old_layout.size());
+        if old_layout.size() > 0
+            && new_layout.align() <= old_layout.align()
+            && self.grow_last(end, new_layout.size() - old_layout.size())
+        {
+            return Ok(NonNull::slice_from_raw_parts(ptr, new_layout.size()));
+        }
+        let fresh = self.allocate(new_layout)?;
+        // SAFETY: `fresh` holds at least `old_layout.size()` bytes and overlaps no live block,
+        // `ptr` holds `old_layout.size()` readable bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                ptr.as_ptr(),
+                fresh.cast::<u8>().as_ptr(),
+                old_layout.size(),
+            );
+        }
+        Ok(fresh)
+    }
+}

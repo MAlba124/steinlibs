@@ -230,6 +230,7 @@ pub(crate) fn reservation(bytes: usize, page: usize, limit: usize) -> Option<usi
     round_up(bytes, page).filter(|rounded| *rounded <= limit)
 }
 
+mod allocator;
 pub mod bump;
 pub mod counting;
 pub mod grow;

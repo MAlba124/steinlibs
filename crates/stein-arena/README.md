@@ -29,6 +29,22 @@ bump.reset();
 assert!(bump.is_empty());
 ```
 
+`&Bump` implements `Allocator`. A collection's growth stays in place while its block is
+the newest, and dropping the newest block gives its bytes back.
+
+```rust
+use stein_arena::Bump;
+
+let bump = Bump::reserve(1 << 20).expect("reserve 1 MiB of address space");
+{
+    let mut samples: Vec<f32, &Bump> = Vec::new_in(&bump);
+    samples.extend_from_slice(&[0.25, 0.5]);
+    samples.push(1.0);
+    assert_eq!(samples, [0.25, 0.5, 1.0]);
+}
+assert!(bump.is_empty());
+```
+
 Under `vm.overcommit_memory=2` reservations count against the commit limit.
 
 The minimum supported Rust version is 1.100.
