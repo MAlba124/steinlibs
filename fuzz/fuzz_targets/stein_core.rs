@@ -70,7 +70,7 @@ fn pool(ops: &mut Ops<'_>) {
             0 | 1 => {
                 let v = ops.u32();
                 match p.insert(v) {
-                    Some(h) => {
+                    Ok(h) => {
                         assert!(live.len() + retired < n, "an insert past capacity");
                         assert!(live.iter().all(|(l, _)| l.slot() != h.slot()));
                         let g = h.generation();
@@ -78,7 +78,10 @@ fn pool(ops: &mut Ops<'_>) {
                         assert!(dead.iter().all(|d| !p.contains(*d)), "a dead handle revived");
                         live.push((h, v));
                     }
-                    None => assert_eq!(live.len() + retired, n, "an insert refused with room"),
+                    Err(back) => {
+                        assert_eq!(back, v, "a refused insert lost its value");
+                        assert_eq!(live.len() + retired, n, "an insert refused with room");
+                    }
                 }
             }
             2 if !live.is_empty() => {
@@ -138,7 +141,7 @@ fn pool(ops: &mut Ops<'_>) {
     let old: Vec<Handle<u32>> = live.iter().map(|(h, _)| *h).chain(dead).collect();
     retired += live.iter().filter(|(h, _)| h.generation() == LAST_LIVE).count();
     assert_eq!(p.retired(), retired);
-    while p.insert(0).is_some() {}
+    while p.insert(0).is_ok() {}
     assert_eq!(p.len() + retired, n);
     for h in old {
         assert!(!p.contains(h), "{h:?} outlived its pool");

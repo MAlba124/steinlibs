@@ -210,10 +210,12 @@ impl<'a, T> Pool<'a, T> {
         self.slots.len() - self.live as usize - self.free_len as usize
     }
 
-    /// `None` when full, that is when `len() + retired() == capacity()`.
-    pub fn insert(&mut self, value: T) -> Option<Handle<T>> {
+    /// Store `value` in the most recently freed slot, slot 0 first in a fresh pool, and
+    /// return its handle. When full, that is when `len() + retired() == capacity()`, the
+    /// pool is unchanged and `value` comes back as the error.
+    pub fn insert(&mut self, value: T) -> Result<Handle<T>, T> {
         if self.free_len == 0 {
-            return None;
+            return Err(value);
         }
         self.free_len -= 1;
         let index = self.free[self.free_len as usize];
@@ -222,7 +224,7 @@ impl<'a, T> Pool<'a, T> {
         self.generations[i] += 1; // odd => live
         self.slots[i] = Some(value);
         self.live += 1;
-        Some(Handle {
+        Ok(Handle {
             index,
             generation: self.generations[i],
             _marker: PhantomData,
@@ -287,7 +289,7 @@ impl<'a, T> Pool<'a, T> {
     /// # let mut gens = [0u32; 4];
     /// # let mut free = [0u32; 4];
     /// # let mut pool = Pool::new(&mut slots, &mut gens, &mut free).ok().expect("lengths agree");
-    /// # pool.insert(1);
+    /// # pool.insert(1).ok();
     /// let mut slot = 0;
     /// while let Some(h) = pool.next_live(slot) {
     ///     slot = h.slot() + 1;
@@ -352,10 +354,24 @@ mod tests {
     fn capacity_is_a_hard_ceiling() {
         let (mut s, mut g, mut f) = pool!(u32, 2);
         let mut p = Pool::new(&mut s, &mut g, &mut f).expect("lengths agree");
-        assert!(p.insert(1).is_some());
-        assert!(p.insert(2).is_some());
-        assert!(p.insert(3).is_none(), "must refuse rather than grow");
+        assert!(p.insert(1).is_ok());
+        assert!(p.insert(2).is_ok());
+        assert_eq!(p.insert(3), Err(3), "must refuse rather than grow");
         assert_eq!(p.capacity(), 2, "must not grow");
+    }
+
+    #[test]
+    fn a_full_pool_hands_the_value_back() {
+        use std::string::String;
+        let (mut s, mut g, mut f) = pool!(String, 1);
+        let mut p = Pool::new(&mut s, &mut g, &mut f).expect("lengths agree");
+        let held = p.insert(String::from("first")).expect("capacity 1");
+        assert_eq!(
+            p.insert(String::from("second")),
+            Err(String::from("second"))
+        );
+        assert_eq!(p.len(), 1, "a refused insert must not take a slot");
+        assert_eq!(p.get(held).map(String::as_str), Some("first"));
     }
 
     #[test]
@@ -498,14 +514,14 @@ mod tests {
         }
         // Full counts the retired slot.
         let held = p.insert(7).expect("slot 1 is free");
-        assert_eq!(p.insert(8), None);
+        assert_eq!(p.insert(8), Err(8));
         assert_eq!((p.len(), p.retired(), p.capacity()), (1, 1, 2));
         assert_eq!(p.remove(held), Some(7));
         // Retirement survives a rebuild on the same columns.
         let mut p = Pool::new(&mut s, &mut g, &mut f).expect("lengths agree");
         assert_eq!(p.retired(), 1);
-        assert_eq!(p.insert(9).map(|h| h.slot()), Some(1));
-        assert_eq!(p.insert(10), None);
+        assert_eq!(p.insert(9).map(|h| h.slot()), Ok(1));
+        assert_eq!(p.insert(10), Err(10));
     }
 
     #[test]
@@ -519,7 +535,7 @@ mod tests {
         let b = p.insert(2).expect("cap");
         assert_eq!((a.slot(), a.generation), (0, 1));
         assert_eq!((b.slot(), b.generation), (1, 9));
-        assert_eq!(p.insert(3), None);
+        assert_eq!(p.insert(3), Err(3));
     }
 
     #[test]

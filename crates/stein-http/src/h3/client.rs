@@ -362,8 +362,8 @@ impl<'a> Client<'a> {
             drained: false,
         };
         match self.conns.insert(conn) {
-            Some(id) => Ok(id),
-            None => {
+            Ok(id) => Ok(id),
+            Err(_) => {
                 let _ = self.ep.handle_event(ch, q::EndpointEvent::drained());
                 Err(Error::TooManyConnections)
             }
@@ -557,8 +557,8 @@ impl<'a> Client<'a> {
             signalled: false,
         };
         match self.reqs.insert(row) {
-            Some(id) => Ok(id),
-            None => {
+            Ok(id) => Ok(id),
+            Err(_) => {
                 let _ = c
                     .quic
                     .send_stream(stream)

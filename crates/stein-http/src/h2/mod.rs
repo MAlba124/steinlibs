@@ -384,7 +384,10 @@ impl<'a> Connection<'a> {
             body_len: body_len.unwrap_or(0),
             body_sent: 0,
         };
-        let h = self.streams.insert(stream).ok_or(Error::TooManyStreams)?;
+        let h = self
+            .streams
+            .insert(stream)
+            .map_err(|_| Error::TooManyStreams)?;
         self.next_id = self.next_id.wrapping_add(2);
         self.by_id.push((id, h));
         let ends = body_len.is_none_or(|n| n == 0);

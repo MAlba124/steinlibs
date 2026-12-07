@@ -701,7 +701,10 @@ impl<'a> Swarm<'a> {
         if outgoing {
             peer.push(Msg::Handshake);
         }
-        let id = self.peers.insert(peer).ok_or(SwarmError::TooManyPeers)?;
+        let id = self
+            .peers
+            .insert(peer)
+            .map_err(|_| SwarmError::TooManyPeers)?;
         let at = id.slot() as usize * self.bits_len;
         self.peer_bits[at..at + self.bits_len].fill(0);
         Ok(id)

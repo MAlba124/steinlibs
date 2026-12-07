@@ -295,8 +295,8 @@ impl<'a> Client<'a> {
             done: None,
             body: 0,
         }) {
-            Some(c) => Ok(c),
-            None => {
+            Ok(c) => Ok(c),
+            Err(_) => {
                 let freed = (self.blocks.release(rx), self.blocks.release(tx));
                 debug_assert!(freed == (Ok(()), Ok(())), "fresh blocks refused");
                 Err(Error::TooManyConnections)
@@ -481,7 +481,7 @@ impl<'a> Client<'a> {
                 header_len: 0,
                 header_count: 0,
             })
-            .ok_or(Error::TooManyRequests)?;
+            .map_err(|_| Error::TooManyRequests)?;
         if self
             .blocks
             .append(tx, bytes)
