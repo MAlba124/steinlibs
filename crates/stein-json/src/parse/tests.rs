@@ -147,6 +147,20 @@ fn malformed_documents_fail_where_they_break() {
 }
 
 #[test]
+fn json_error_is_an_error_with_a_message() {
+    let mut nodes = [Node::EMPTY; 4];
+    let parsed = parse(b"[1,", &mut nodes);
+    let Err(json_error) = parsed else {
+        panic!("a cut array parsed");
+    };
+    let error: &dyn core::error::Error = &json_error;
+    assert_eq!(
+        std::format!("{error}"),
+        "json: input ends inside a value at byte 3"
+    );
+}
+
+#[test]
 fn strings_must_be_utf8() {
     let mut nodes = [Node::EMPTY; 1];
     let e = parse(b"\"\xff\"", &mut nodes).unwrap_err();

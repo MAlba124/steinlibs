@@ -1,5 +1,7 @@
 //! String contents: escapes checked at parse time, decoded on demand.
 
+use core::fmt;
+
 /// A string value as written between its quotes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Text<'a> {
@@ -10,6 +12,14 @@ pub struct Text<'a> {
 /// The unescaped text does not fit the buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TooLong;
+
+impl fmt::Display for TooLong {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("json: the decoded text does not fit the buffer")
+    }
+}
+
+impl core::error::Error for TooLong {}
 
 impl Text<'static> {
     pub const EMPTY: Text<'static> = Text {
@@ -194,6 +204,15 @@ mod tests {
     fn a_small_buffer_is_refused() {
         let mut buf = [0u8; 3];
         assert_eq!(t(r"a\/bcd").get(&mut buf), Err(TooLong));
+    }
+
+    #[test]
+    fn too_long_is_an_error_with_a_message() {
+        let error: &dyn core::error::Error = &TooLong;
+        assert_eq!(
+            std::format!("{error}"),
+            "json: the decoded text does not fit the buffer"
+        );
     }
 
     #[test]

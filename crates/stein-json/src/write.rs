@@ -6,11 +6,21 @@
 //! byte and the bytes after it are copied again, shifted, so every copy is
 //! a fixed 32 bytes rather than a run of some length.
 
+use core::fmt;
+
 use fearless_simd::{Simd, SimdBase, dispatch, u8x32};
 
 /// The output buffer is full.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Full;
+
+impl fmt::Display for Full {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("json: the output buffer is full")
+    }
+}
+
+impl core::error::Error for Full {}
 
 /// Write `s` as a quoted JSON string at `out[at..]`, returning the new end.
 /// Quotes, backslashes and control bytes are escaped, everything else
@@ -213,6 +223,12 @@ mod tests {
         }
         o.push('"');
         o
+    }
+
+    #[test]
+    fn full_is_an_error_with_a_message() {
+        let error: &dyn core::error::Error = &Full;
+        assert_eq!(std::format!("{error}"), "json: the output buffer is full");
     }
 
     #[test]

@@ -191,3 +191,5 @@ impl fmt::Display for JsonError {
         write!(f, "json: {what} at byte {}", self.at)
     }
 }
+
+impl core::error::Error for JsonError {}
