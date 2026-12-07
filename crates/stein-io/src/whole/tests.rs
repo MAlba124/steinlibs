@@ -188,3 +188,24 @@ fn a_proc_file_that_states_no_size_reads_whole() {
     let mounts = std::fs::read("/proc/self/mountinfo").expect("std read");
     assert!(mounts.len() > 512, "the mount table fits one buffer");
 }
+
+/// A sysfs attribute states a page as its size and holds a few bytes. The stat size is only
+/// a hint, so what the file holds comes back, as with `std::fs::read`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn a_sysfs_file_that_states_more_than_it_holds_reads_whole() {
+    let path = "/sys/class/net/lo/mtu";
+    let Ok(want) = std::fs::read(path) else {
+        return;
+    };
+    let stated = std::fs::metadata(path).expect("meta").len();
+    assert!(
+        stated > want.len() as u64,
+        "{path} states no more than it holds"
+    );
+    for (back, mut io) in drivers() {
+        let got = read_in(&mut io, path.as_bytes(), CHUNK).expect("read");
+        assert_eq!(got, want, "{back:?}");
+        assert_eq!(io.in_flight(), 0, "{back:?}");
+    }
+}

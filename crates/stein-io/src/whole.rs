@@ -44,8 +44,8 @@ pub enum WholeError {
         /// What the kernel said.
         errno: Errno,
     },
-    /// The file ended at `at` before the `size` its stat gave, or a write
-    /// moved nothing.
+    /// A write moved nothing at `at`, before the `size` it had to move. A read never
+    /// gives it, a file that ends before its stat size comes back as it is.
     Short {
         /// Bytes moved before it stopped.
         at: u64,
@@ -87,9 +87,10 @@ fn own() -> Result<Io, WholeError> {
 }
 
 /// Every byte of the file at `path`, to its end. The length its stat gives is read into one
-/// region, then reads go on a driver buffer at a time until one moves nothing, so a file
-/// that states size zero, as `/proc` and `/sys` ones do, or one that grew since, comes back
-/// whole, as with `std::fs::read`. A file that never ends, `/dev/zero` say, never returns.
+/// region, then reads go on a driver buffer at a time until one moves nothing. The stat size
+/// is only a hint, so a file that states size zero, as `/proc` ones do, one that states more
+/// than it holds, as `/sys` ones do, or one that grew or shrank since, comes back whole, as
+/// with `std::fs::read`. A file that never ends, `/dev/zero` say, never returns.
 /// [`WholeError::TooLarge`] when the length passes `usize` or memory.
 pub fn read(path: &[u8]) -> Result<Vec<u8>, WholeError> {
     read_in(&mut own()?, path, CHUNK)
@@ -155,16 +156,19 @@ pub(crate) fn read_in(io: &mut Io, path: &[u8], chunk: u32) -> Result<Vec<u8>, W
 
 fn read_fd(io: &mut Io, fd: i32, chunk: u32) -> Result<Vec<u8>, WholeError> {
     let size = size_of(io, fd)?;
-    let mut bytes = match size {
-        0 => Vec::new(),
+    let (mut bytes, ended) = match size {
+        0 => (Vec::new(), false),
         _ => read_sized(io, fd, size, chunk)?,
     };
-    read_rest(io, fd, &mut bytes)?;
+    if !ended {
+        read_rest(io, fd, &mut bytes)?;
+    }
     Ok(bytes)
 }
 
-/// The `size` bytes a stat gave, into one region.
-fn read_sized(io: &mut Io, fd: i32, size: u64, chunk: u32) -> Result<Vec<u8>, WholeError> {
+/// The `size` bytes a stat gave, into one region. A read that moves nothing before them
+/// ends the file there, and the bool says so.
+fn read_sized(io: &mut Io, fd: i32, size: u64, chunk: u32) -> Result<(Vec<u8>, bool), WholeError> {
     let room = usize::try_from(size).map_err(|_| WholeError::TooLarge { size })?;
     let region = io.add_region(vec![0u8; room].into_boxed_slice())?;
     let mut at = 0u64;
@@ -173,11 +177,12 @@ fn read_sized(io: &mut Io, fd: i32, size: u64, chunk: u32) -> Result<Vec<u8>, Wh
         let id = io.read_mem(fd, at, region, at as usize, len)?;
         let moved = wait(io, id)?.result.unwrap_or(0);
         if moved == 0 {
-            return Err(WholeError::Short { at, size });
+            // `at` is below `size`, which fit `usize`.
+            return Ok((io.region(region)[..at as usize].to_vec(), true));
         }
         at += u64::from(moved);
     }
-    Ok(io.region(region).to_vec())
+    Ok((io.region(region).to_vec(), false))
 }
 
 /// Bytes past what the stat said, read a driver buffer at a time until a read moves none.
