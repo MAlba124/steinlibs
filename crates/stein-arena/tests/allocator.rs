@@ -6,6 +6,9 @@ use std::alloc::{Allocator, Layout};
 
 use stein_arena::Bump;
 
+mod rng;
+use rng::Rng;
+
 #[test]
 fn a_vec_grows_the_newest_block_in_place_and_its_drop_rewinds() {
     let bump = Bump::reserve(1 << 20).unwrap();
@@ -142,21 +145,6 @@ fn a_spent_bump_is_an_alloc_error_not_an_abort() {
     );
 }
 
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-
-    fn below(&mut self, bound: u64) -> u64 {
-        if bound == 0 { 0 } else { self.next() % bound }
-    }
-}
-
 const VEC_COUNT: usize = 4;
 
 /// Interleaved vecs on one bump against plain vecs, so blocks grow in place, move and
@@ -165,7 +153,7 @@ const VEC_COUNT: usize = 4;
 fn interleaved_vecs_on_one_bump_match_plain_vecs() {
     for seed in 1..=64u64 {
         let mut bump = Bump::reserve(1 << 20).unwrap();
-        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let mut rng = Rng::seeded(seed);
         {
             let mut vecs: [Vec<u32, &Bump>; VEC_COUNT] =
                 core::array::from_fn(|_| Vec::new_in(&bump));
