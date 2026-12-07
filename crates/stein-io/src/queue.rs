@@ -265,7 +265,9 @@ impl Closing {
 pub enum Op {
     /// Completes with zero.
     Nop,
-    /// Read at `at`, or the position for [`POSITION`].
+    /// Read at `at`, or the position for [`POSITION`]. A descriptor that cannot seek, a
+    /// pipe say, ignores `at` and reads what the stream holds. A socket refuses any `at` but
+    /// zero and [`POSITION`] with `ESPIPE`. Every backend does the same.
     Read {
         /// The file.
         fd: Fd,
@@ -275,7 +277,8 @@ pub enum Op {
         at: u64,
     },
     /// Write `mem` at `at`, or the position for [`POSITION`]. Completes with the bytes
-    /// written, which may be fewer.
+    /// written, which may be fewer. A descriptor that cannot seek takes `at` as
+    /// [`Op::Read`] does.
     Write {
         /// The file.
         fd: Fd,

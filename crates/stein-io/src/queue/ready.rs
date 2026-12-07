@@ -89,8 +89,11 @@ impl Queue {
             Op::FutexWait { .. } | Op::Post { .. } => {
                 self.finish(i, -Errno::OPNOTSUPP.raw_os_error(), 0, true)
             }
-            Op::Read { at, .. } | Op::Write { at, .. } if at != POSITION => {
+            Op::Read { fd, at, .. } | Op::Write { fd, at, .. } if at != POSITION => {
                 let r = file(&self.slots[i as usize].op);
+                if r == -Errno::SPIPE.raw_os_error() {
+                    return self.unseekable(i, fd, at);
+                }
                 self.finish(i, r, 0, true)
             }
             Op::Close { fd } => {
@@ -116,6 +119,16 @@ impl Queue {
             Op::Connect { fd, to } => self.connect(i, fd, to),
             _ => self.stream(i),
         }
+    }
+
+    /// A read or write at `at` the descriptor cannot seek to, run as the ring runs it. A
+    /// socket refuses any offset but zero, anything else moves bytes at the stream.
+    #[cold]
+    fn unseekable(&mut self, i: u32, fd: Fd, at: u64) {
+        if at != 0 && sys::socket(raw(fd)) {
+            return self.finish(i, -Errno::SPIPE.raw_os_error(), 0, true);
+        }
+        self.stream(i)
     }
 
     /// Tried now unless an older op waits on the same side, to keep order.
@@ -1092,18 +1105,27 @@ pub(super) mod sys {
     }
 
     /// A regular file or block device, which epoll cannot wait on.
+    #[allow(clippy::unnecessary_cast)]
     pub(super) fn regular(fd: RawFd) -> bool {
+        let mode = type_of(fd);
+        mode == Some(libc::S_IFREG as u32) || mode == Some(libc::S_IFBLK as u32)
+    }
+
+    /// A socket.
+    #[allow(clippy::unnecessary_cast)]
+    pub(super) fn socket(fd: RawFd) -> bool {
+        type_of(fd) == Some(libc::S_IFSOCK as u32)
+    }
+
+    /// The `S_IFMT` bits of `fd`'s mode, `None` when `fstat` fails.
+    #[allow(clippy::unnecessary_cast)]
+    fn type_of(fd: RawFd) -> Option<u32> {
         let mut st = core::mem::MaybeUninit::<libc::stat>::uninit();
         if unsafe { libc::fstat(fd, st.as_mut_ptr()) } != 0 {
-            return false;
+            return None;
         }
         // SAFETY: `fstat` succeeded and filled it.
-        #[allow(clippy::unnecessary_cast)]
-        let mode = (unsafe { st.assume_init() }.st_mode as u32) & (libc::S_IFMT as u32);
-        #[allow(clippy::unnecessary_cast)]
-        {
-            mode == libc::S_IFREG as u32 || mode == libc::S_IFBLK as u32
-        }
+        Some((unsafe { st.assume_init() }.st_mode as u32) & (libc::S_IFMT as u32))
     }
 
     /// Lacks `O_NONBLOCK`. A failed ask counts as blocking, the cautious answer.

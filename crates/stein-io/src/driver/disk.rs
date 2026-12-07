@@ -116,7 +116,8 @@ impl Io {
         Ok(id)
     }
 
-    /// Positional read into a driver buffer. `Ok(0)` is EOF.
+    /// Positional read into a driver buffer. `Ok(0)` is EOF. A pipe ignores `offset`, a
+    /// socket refuses any but zero, see [`queue::Op::Read`].
     pub fn read_at(&mut self, fd: RawFd, offset: u64) -> Result<OpId, IoError> {
         self.call(|io| io.read_at_in(fd, offset))
     }
