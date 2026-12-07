@@ -19,7 +19,7 @@ pub enum ArenaError {
     Map(Errno),
     /// Capacity exhausted.
     Full { asked: usize, left: usize },
-    /// Zero, or overflows page rounding.
+    /// Zero, or past `isize::MAX` bytes once rounded up to whole pages.
     BadCap(usize),
     /// A [`Grow`] of a zero sized type, which has no bytes to reserve.
     ZeroSized,
@@ -55,10 +55,7 @@ unsafe impl Sync for Arena {}
 impl Arena {
     /// Reserve `cap` bytes of address space. Committed on first write.
     pub fn reserve(cap: usize) -> Result<Arena, ArenaError> {
-        if cap == 0 {
-            return Err(ArenaError::BadCap(cap));
-        }
-        let cap = round_up(cap, page()).ok_or(ArenaError::BadCap(cap))?;
+        let cap = reservation(cap, page(), MAX_RESERVATION).ok_or(ArenaError::BadCap(cap))?;
         Ok(Arena {
             base: map(cap)?,
             cap,
@@ -201,6 +198,18 @@ fn page() -> usize {
 fn round_up(v: usize, to: usize) -> Option<usize> {
     debug_assert!(to.is_power_of_two(), "round to {to}");
     Some(v.checked_add(to - 1)? & !(to - 1))
+}
+
+/// The most bytes one mapping may span. Slices and pointer offsets past it are invalid,
+/// and a 32-bit process can map more than that.
+pub(crate) const MAX_RESERVATION: usize = isize::MAX as usize;
+
+/// `bytes` rounded up to whole pages, `None` when zero or past `limit` once rounded.
+pub(crate) fn reservation(bytes: usize, page: usize, limit: usize) -> Option<usize> {
+    if bytes == 0 {
+        return None;
+    }
+    round_up(bytes, page).filter(|rounded| *rounded <= limit)
 }
 
 pub mod bump;

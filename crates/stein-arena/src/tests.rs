@@ -139,3 +139,40 @@ fn room_handed_out_past_a_shrink_reads_zero_before_any_write() {
 fn zero_capacity_is_refused() {
     assert!(matches!(Arena::reserve(0), Err(ArenaError::BadCap(0))));
 }
+
+#[test]
+fn reservations_stop_at_a_32_bit_isize_max() {
+    let limit = i32::MAX as usize;
+    for page in [4096usize, 16384, 65536] {
+        let last_page = limit + 1 - page;
+        assert_eq!(reservation(last_page, page, limit), Some(last_page));
+        assert_eq!(reservation(last_page - 1, page, limit), Some(last_page));
+        assert_eq!(reservation(last_page + 1, page, limit), None, "page {page}");
+        assert_eq!(reservation(limit, page, limit), None, "page {page}");
+        assert_eq!(reservation(3 << 30, page, limit), None, "page {page}");
+        assert_eq!(reservation(1, page, limit), Some(page));
+        assert_eq!(reservation(0, page, limit), None);
+        assert_eq!(reservation(usize::MAX, page, usize::MAX), None);
+    }
+}
+
+#[test]
+fn a_reservation_past_isize_max_is_a_bad_capacity() {
+    let past = isize::MAX as usize + 1;
+    let rounds_past = isize::MAX as usize;
+    assert_eq!(Arena::reserve(past).err(), Some(ArenaError::BadCap(past)));
+    assert_eq!(
+        Arena::reserve(rounds_past).err(),
+        Some(ArenaError::BadCap(rounds_past))
+    );
+    assert_eq!(Bump::reserve(past).err(), Some(ArenaError::BadCap(past)));
+    assert_eq!(
+        Bump::reserve(rounds_past).err(),
+        Some(ArenaError::BadCap(rounds_past))
+    );
+    let elements = past / 8;
+    assert_eq!(
+        Grow::<u64>::reserve(elements).err(),
+        Some(ArenaError::BadCap(elements))
+    );
+}

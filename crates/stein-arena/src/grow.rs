@@ -3,7 +3,7 @@
 use core::marker::PhantomData;
 use core::mem::{align_of, size_of};
 
-use crate::{ArenaError, map, page, round_up};
+use crate::{ArenaError, MAX_RESERVATION, map, page, reservation};
 
 pub struct Grow<T: Copy> {
     base: *mut T,
@@ -26,10 +26,10 @@ impl<T: Copy> Grow<T> {
             return Err(ArenaError::ZeroSized);
         }
         let want = cap.checked_mul(size).ok_or(ArenaError::BadCap(cap))?;
-        if want == 0 || align_of::<T>() > page() {
+        if align_of::<T>() > page() {
             return Err(ArenaError::BadCap(cap));
         }
-        let bytes = round_up(want, page()).ok_or(ArenaError::BadCap(cap))?;
+        let bytes = reservation(want, page(), MAX_RESERVATION).ok_or(ArenaError::BadCap(cap))?;
         let base = map(bytes)?;
         Ok(Grow {
             base: base.cast(),

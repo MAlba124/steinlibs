@@ -4,7 +4,7 @@ use core::cell::Cell;
 use core::mem::{align_of, size_of};
 use core::ptr::NonNull;
 
-use crate::{ArenaError, map};
+use crate::{ArenaError, MAX_RESERVATION, map, page, reservation};
 
 mod sealed {
     pub trait Sealed {}
@@ -42,14 +42,7 @@ unsafe impl Send for Bump {}
 impl Bump {
     /// Reserve `cap` bytes of address space. Committed on first write.
     pub fn reserve(cap: usize) -> Result<Bump, ArenaError> {
-        if cap == 0 {
-            return Err(ArenaError::BadCap(cap));
-        }
-        let page = rustix::param::page_size();
-        let cap = cap
-            .checked_add(page - 1)
-            .map(|c| c - c % page)
-            .ok_or(ArenaError::BadCap(cap))?;
+        let cap = reservation(cap, page(), MAX_RESERVATION).ok_or(ArenaError::BadCap(cap))?;
         Ok(Bump {
             base: map(cap)?,
             cap,
