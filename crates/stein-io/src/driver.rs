@@ -135,8 +135,9 @@ pub struct Io {
     /// Descriptors that ops which joined a chain name, by user data, until their final
     /// completion, cancelled or not. See [`Queue::in_chain`].
     chain_fds: Vec<(u64, RawFd)>,
-    /// Closes waiting until no op in `chain_fds` names their descriptor.
-    parked: Vec<(RawFd, OwnedFd)>,
+    /// Closes waiting until no op in `chain_fds` names their descriptor, and whether it is
+    /// a ring [`Peer`], which the ring refuses to close, so it drops here when let go.
+    parked: Vec<(RawFd, OwnedFd, bool)>,
 }
 
 impl Io {
@@ -461,8 +462,8 @@ impl Io {
     /// those find the file and not the number reused. One behind an [`Io::chain`] runs once
     /// the chain ends, failed or not. While an op that joined a chain names `fd`, cancelled
     /// or not, the close waits for its last completion, as it may look the number up only
-    /// when it starts. A ring [`Peer`] closes here at once, as the ring refuses to close an
-    /// `io_uring` descriptor. So would one handed to [`Io::own`], which then leaks, so close
+    /// when it starts. A ring [`Peer`] closes here, at once or once such an op ended, as the
+    /// ring refuses to close an `io_uring` descriptor. So would one handed to [`Io::own`], which then leaks, so close
     /// those yourself.
     pub fn close(&mut self, fd: RawFd) -> bool {
         let mut closed = false;
@@ -490,11 +491,13 @@ impl Io {
             if self.q.unsubmitted() {
                 let _ = self.q.submit();
             }
-            drop(file);
-            return true;
         }
         if self.chain_fds.iter().any(|(_, f)| *f == fd) {
-            self.parked.push((fd, file));
+            self.parked.push((fd, file, ring_peer));
+            return true;
+        }
+        if ring_peer {
+            drop(file);
             return true;
         }
         self.close_now(fd, file);
@@ -536,8 +539,10 @@ impl Io {
                 i += 1;
                 continue;
             }
-            let (fd, file) = self.parked.swap_remove(i);
-            self.close_now(fd, file);
+            match self.parked.swap_remove(i) {
+                (_, ring, true) => drop(ring),
+                (fd, file, false) => self.close_now(fd, file),
+            }
         }
     }
 
@@ -1065,7 +1070,7 @@ impl Drop for Io {
             core::mem::forget(h);
         }
         // An op may still look the number up.
-        for (_, f) in self.parked.drain(..) {
+        for (_, f, _) in self.parked.drain(..) {
             core::mem::forget(f);
         }
     }

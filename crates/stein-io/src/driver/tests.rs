@@ -1483,6 +1483,7 @@ fn a_unix_socket_nobody_listens_on_is_refused() {
     assert_eq!(c.result, Err(Errno::NOENT));
 }
 
+mod chained_post;
 mod disk;
 mod mail;
 mod open2;

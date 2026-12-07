@@ -234,7 +234,7 @@ fn check_a_chained_path_op_holds_its_directories_open(back: Backend) {
     assert!(names(ren, two), "the rename did not note its target");
     assert!(io.close(two));
     assert!(
-        io.parked.iter().any(|(f, _)| *f == two),
+        io.parked.iter().any(|(f, _, _)| *f == two),
         "the directory closed under a chained rename"
     );
     rustix::io::write(io.fd(w).expect("write end"), b"x").expect("open the gate");
