@@ -5,6 +5,9 @@ use core::mem::{align_of, size_of};
 
 use crate::{ArenaError, MAX_RESERVATION, map, page, reservation};
 
+/// A list of `Copy` values on its own reservation. It grows in place, so the elements never
+/// move and a raw pointer into it stays valid while it grows. Full is an error, never a
+/// reallocation. `Send` and `Sync` when `T` is.
 pub struct Grow<T: Copy> {
     base: *mut T,
     cap: usize,
@@ -40,19 +43,23 @@ impl<T: Copy> Grow<T> {
         })
     }
 
+    /// Elements held.
     pub fn len(&self) -> usize {
         self.len
     }
 
+    /// Whether no element is held.
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
-    /// Elements it can ever hold.
+    /// Elements it can ever hold, the reservation rounded up to whole pages divided by the
+    /// element size.
     pub fn capacity(&self) -> usize {
         self.cap
     }
 
+    /// Append `v`. [`ArenaError::Full`] in elements when the reservation is spent.
     pub fn push(&mut self, v: T) -> Result<(), ArenaError> {
         if self.len == self.cap {
             return self.full(1);
@@ -63,6 +70,8 @@ impl<T: Copy> Grow<T> {
         Ok(())
     }
 
+    /// Append all of `vs` or none of it. [`ArenaError::Full`] in elements when they do not
+    /// fit.
     pub fn extend_from_slice(&mut self, vs: &[T]) -> Result<(), ArenaError> {
         if vs.len() > self.cap - self.len {
             return self.full(vs.len());
@@ -83,6 +92,7 @@ impl<T: Copy> Grow<T> {
         })
     }
 
+    /// Remove and return the last element, `None` when empty.
     pub fn pop(&mut self) -> Option<T> {
         self.len = self.len.checked_sub(1)?;
         // SAFETY: the element at the old `len - 1` was written.
@@ -94,15 +104,18 @@ impl<T: Copy> Grow<T> {
         self.len = self.len.min(n);
     }
 
+    /// Drop every element. Pages stay committed.
     pub fn clear(&mut self) {
         self.len = 0;
     }
 
+    /// The elements held.
     pub fn as_slice(&self) -> &[T] {
         // SAFETY: the first `len` elements are written, `self` owns the mapping.
         unsafe { core::slice::from_raw_parts(self.base, self.len) }
     }
 
+    /// The elements held, to write.
     pub fn as_mut_slice(&mut self) -> &mut [T] {
         // SAFETY: as above, and `&mut self` makes the borrow unique.
         unsafe { core::slice::from_raw_parts_mut(self.base, self.len) }

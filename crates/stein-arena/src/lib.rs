@@ -1,4 +1,5 @@
 #![doc = include_str!("../README.md")]
+#![warn(missing_docs)]
 
 #[cfg(any(
     not(unix),
@@ -27,10 +28,12 @@ pub const DEFAULT_CAP: usize = 256 << 20;
 
 const _: () = assert!(DEFAULT_CAP > 0 && DEFAULT_CAP <= MAX_RESERVATION);
 
-/// Byte range of an arena. A stale span reads wrong bytes, never dangles.
+/// Byte range of an [`Arena`]. A stale span reads wrong bytes, never dangles.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Span {
+    /// Offset of the first byte from the start of the arena.
     pub at: usize,
+    /// Length in bytes.
     pub len: usize,
 }
 
@@ -41,8 +44,15 @@ pub enum ArenaError {
     /// The kernel refused the reservation. Carries the raw OS error code, which
     /// `std::io::Error::from_raw_os_error` turns into an `io::Error`.
     Map(i32),
-    /// Capacity exhausted.
-    Full { asked: usize, left: usize },
+    /// Capacity exhausted. Both counts are in the unit of the call, bytes for byte
+    /// allocations and elements for [`Grow`]. A [`Bump::alloc_slice`] or [`Bump::zeroed`]
+    /// whose byte count overflows reports its element count with nothing left.
+    Full {
+        /// What the call asked for.
+        asked: usize,
+        /// What was left before the call, alignment padding not taken off.
+        left: usize,
+    },
     /// Zero, or past `isize::MAX` bytes once rounded up to whole pages.
     BadCap(usize),
     /// A [`Grow`] of a zero sized type, which has no bytes to reserve.
@@ -71,7 +81,10 @@ impl fmt::Display for ArenaError {
 
 impl core::error::Error for ArenaError {}
 
-/// One reserved mapping and a cursor.
+/// One reserved mapping and a cursor, handing out [`Span`] offsets from `&mut self`.
+///
+/// Reads go through [`Arena::bytes`] with `&self`, so an arena can be shared across threads
+/// once filled. `Send` and `Sync`.
 pub struct Arena {
     base: *mut u8,
     cap: usize,
@@ -99,14 +112,17 @@ impl Arena {
         Arena::reserve(DEFAULT_CAP)
     }
 
+    /// Bytes handed out, the cursor's offset, alignment padding included.
     pub fn len(&self) -> usize {
         self.len
     }
 
+    /// Whether nothing is handed out since the reservation or the last reset.
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
+    /// Bytes reserved, the requested capacity rounded up to whole pages.
     pub fn capacity(&self) -> usize {
         self.cap
     }
@@ -114,6 +130,9 @@ impl Arena {
     /// Room the caller fills, `align` a power of two. Not written by the arena. Fresh pages
     /// read zero, room reused after [`Arena::reset`] holds its old bytes, and room past the
     /// kept part of a [`Arena::shrink`] reads as the shrink left it.
+    ///
+    /// `align` applies to the offset. The base is page aligned, so the address is aligned
+    /// too for any `align` up to the page size.
     pub fn alloc(&mut self, len: usize, align: usize) -> Result<Span, ArenaError> {
         let at = round_up(self.len, align.max(1)).ok_or(ArenaError::Full {
             asked: len,
@@ -133,13 +152,14 @@ impl Arena {
         Ok(Span { at, len })
     }
 
+    /// Copy `bytes` in, unaligned, and return where they landed.
     pub fn push_bytes(&mut self, bytes: &[u8]) -> Result<Span, ArenaError> {
         let span = self.alloc(bytes.len(), 1)?;
         self.bytes_mut(span).copy_from_slice(bytes);
         Ok(span)
     }
 
-    /// A span past the cursor reads empty.
+    /// The bytes of `span`. A span past the cursor reads empty.
     pub fn bytes(&self, span: Span) -> &[u8] {
         let Some(end) = span.at.checked_add(span.len) else {
             return &[];
@@ -151,6 +171,7 @@ impl Arena {
         unsafe { core::slice::from_raw_parts(self.base.add(span.at), span.len) }
     }
 
+    /// The bytes of `span` to write. A span past the cursor reads empty.
     pub fn bytes_mut(&mut self, span: Span) -> &mut [u8] {
         let Some(end) = span.at.checked_add(span.len) else {
             return &mut [];

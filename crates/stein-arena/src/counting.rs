@@ -7,6 +7,10 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::alloc::System;
 use std::io::Write as _;
 
+/// A `GlobalAlloc` that forwards to `System` and counts allocations once [`arm`]ed.
+///
+/// Install it with `#[global_allocator]` in a test binary, call [`arm`] after setup and
+/// assert [`count`] stays 0. Counters are process wide.
 pub struct Counting;
 
 static ARMED: AtomicBool = AtomicBool::new(false);

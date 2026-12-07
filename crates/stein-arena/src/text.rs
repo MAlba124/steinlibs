@@ -4,6 +4,8 @@ use core::str::Utf8Error;
 
 use crate::{ArenaError, Grow};
 
+/// UTF-8 text on its own [`Grow`] reservation. Bytes are pushed unchecked as pending,
+/// [`Text::commit`] validates them once and moves them into the text.
 pub struct Text {
     bytes: Grow<u8>,
     /// `bytes[..valid]` is UTF-8. Raised only by [`Text::commit`], lowered only
@@ -25,6 +27,7 @@ impl Text {
         self.valid
     }
 
+    /// Whether the checked text is empty. Pending bytes do not count.
     pub fn is_empty(&self) -> bool {
         self.valid == 0
     }
@@ -43,6 +46,7 @@ impl Text {
         unsafe { core::str::from_utf8_unchecked(b) }
     }
 
+    /// The checked text as bytes.
     pub fn as_bytes(&self) -> &[u8] {
         self.as_str().as_bytes()
     }
@@ -52,6 +56,7 @@ impl Text {
         self.bytes.extend_from_slice(b)
     }
 
+    /// Bytes pushed since the last commit, not yet checked.
     pub fn pending(&self) -> &[u8] {
         self.bytes.as_slice().get(self.valid..).unwrap_or(b"")
     }

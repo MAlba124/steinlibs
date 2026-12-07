@@ -22,6 +22,12 @@ macro_rules! zero {
 
 zero!(u8, u16, u32, u64, usize, i8, i16, i32, i64, isize, f32, f64);
 
+/// One reserved mapping and a cursor, handing out `&mut` slices from `&self`.
+///
+/// Allocation needs only `&self`, so many slices can be live at once, each disjoint from
+/// the others. [`Bump::reset`] rewinds to empty and needs `&mut self`, so no slice and no
+/// collection on the bump outlives it. Byte and zeroed allocations read zero, even over
+/// reused bytes. `Send`, not `Sync`, since the cursor is a `Cell`.
 pub struct Bump {
     base: *mut u8,
     cap: usize,
@@ -53,19 +59,22 @@ impl Bump {
         })
     }
 
+    /// Bytes handed out, the cursor's offset, alignment padding included.
     pub fn len(&self) -> usize {
         self.len.get()
     }
 
+    /// Whether nothing is handed out since the reservation or the last reset.
     pub fn is_empty(&self) -> bool {
         self.len.get() == 0
     }
 
+    /// Bytes reserved, the requested capacity rounded up to whole pages.
     pub fn capacity(&self) -> usize {
         self.cap
     }
 
-    /// Rewind to empty. Pages stay committed.
+    /// Rewind to empty. Pages stay committed and the next allocations reuse them.
     pub fn reset(&mut self) {
         self.len.set(0);
         #[cfg(debug_assertions)]
@@ -209,6 +218,7 @@ impl Bump {
         Ok(unsafe { core::slice::from_raw_parts_mut(self.base.add(at), n) })
     }
 
+    /// A copy of `bytes`, unaligned.
     #[allow(clippy::mut_from_ref)]
     pub fn copy(&self, bytes: &[u8]) -> Result<&mut [u8], ArenaError> {
         let out = self.alloc_bytes(bytes.len())?;
@@ -216,6 +226,7 @@ impl Bump {
         Ok(out)
     }
 
+    /// A copy of `s`.
     #[allow(clippy::mut_from_ref)]
     pub fn copy_str(&self, s: &str) -> Result<&mut str, ArenaError> {
         let out = self.copy(s.as_bytes())?;

@@ -7,6 +7,8 @@ use crate::{Arena, ArenaError, Span};
 /// Marks an empty probe slot. Also the id ceiling.
 const EMPTY: u32 = u32::MAX;
 
+/// Strings in, dense `u32` ids out in first-sight order, each distinct string stored once
+/// in an [`Arena`]. Ids are never reused and a string keeps its id for the interner's life.
 pub struct Interner {
     bytes: Arena,
     /// Indexed by id.
@@ -33,10 +35,12 @@ impl Interner {
         Interner::reserve(1 << 30)
     }
 
+    /// Distinct strings held, also the next id.
     pub fn len(&self) -> usize {
         self.spans.len()
     }
 
+    /// Whether no string is interned.
     pub fn is_empty(&self) -> bool {
         self.spans.is_empty()
     }
