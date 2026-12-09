@@ -71,6 +71,15 @@ pub(crate) fn rect_to_surface([x, y, w, h]: [i32; 4], scale: u32) -> [i32; 4] {
     [x0, y0, x1 - x0, y1 - y0]
 }
 
+/// What a new surface draws its first frame at, before the compositor says.
+/// A popup opens on its parent's output, so its parent's scale, else 1.
+pub(crate) fn initial(scales: bool, parent: Option<u32>) -> u32 {
+    match (scales, parent) {
+        (true, Some(at)) if at > 0 => at,
+        _ => UNIT,
+    }
+}
+
 /// The scale as a factor, what a scene multiplies its sizes by.
 pub(crate) fn factor(scale: u32) -> f32 {
     scale as f32 / UNIT as f32
@@ -182,6 +191,24 @@ mod tests {
         let left = rect_to_surface([0, 0, 101, 10], scale);
         let right = rect_to_surface([101, 0, 99, 10], scale);
         assert_eq!(left[0] + left[2], right[0]);
+    }
+
+    /// A popup's first frame is at its parent's scale, so it is not drawn
+    /// at 1 and then again once the compositor says.
+    #[test]
+    fn a_popup_starts_at_its_parents_scale() {
+        assert_eq!(initial(true, Some(210)), 210);
+        assert_eq!(
+            initial(true, None),
+            UNIT,
+            "a window or layer waits to be told"
+        );
+        assert_eq!(
+            initial(false, Some(210)),
+            UNIT,
+            "a scene not opted in stays at 1"
+        );
+        assert_eq!(initial(true, Some(0)), UNIT);
     }
 
     #[test]

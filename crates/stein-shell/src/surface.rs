@@ -229,6 +229,15 @@ fn create(
     };
     let (obj, size) = made;
     let scaler = scaler_for(shell, qh, &wl, key);
+    let parent = match role {
+        Role::Popup(p) => shell
+            .surfs
+            .iter()
+            .find(|s| s.key == p.parent)
+            .map(|s| s.scale),
+        _ => None,
+    };
+    let first_scale = scale::initial(!matches!(scaler, Scaler::Off), parent);
     wl.commit();
     trace!("surface {key} made as {role:?}");
     shell.surfs.push(Surf {
@@ -238,7 +247,7 @@ fn create(
         obj,
         phase: Phase::WaitConfigure,
         size,
-        scale: scale::UNIT,
+        scale: first_scale,
         told: scale::UNIT,
         scaler,
         sent: Sent::default(),
