@@ -24,6 +24,7 @@ use wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_v
 
 use crate::keyboard::{Compose, Keyboard};
 use crate::lock::{self, Facts, Lock, Step};
+use crate::scale;
 use crate::scene::Cursor;
 use crate::shell::{Shell, wake};
 use crate::surface::Surf;
@@ -71,6 +72,14 @@ fn focused_in(surfs: &mut [Surf], kbd_key: Option<u32>) -> Option<&mut Input> {
 }
 
 /// The pending input of the surface under the pointer.
+/// The scale of the surface under the pointer.
+fn pointer_scale(shell: &Shell) -> u32 {
+    shell
+        .ptr_key
+        .and_then(|k| shell.surfs.iter().find(|s| s.key == k))
+        .map_or(scale::UNIT, |s| s.scale)
+}
+
 fn pointed(shell: &mut Shell) -> Option<&mut Input> {
     let key = shell.ptr_key?;
     shell
@@ -113,7 +122,11 @@ pub(crate) fn take_input(shell: &mut Shell, i: usize) -> Input {
     input.time_ms = time_ms(now);
     input.focused = shell.kbd_key == Some(key);
     if shell.ptr_key == Some(key) {
-        input.pointer = [shell.pointer_x as f32, shell.pointer_y as f32];
+        let at = shell.surfs[i].scale;
+        input.pointer = [
+            scale::to_buffer(shell.pointer_x, at) as f32,
+            scale::to_buffer(shell.pointer_y, at) as f32,
+        ];
         input.pointer_down = shell.pointer_down;
         input.pointer_in = true;
         input.wheel = [0.0, shell.wheel];
@@ -738,10 +751,14 @@ fn button_event(
     if button == BTN_LEFT {
         shell.pointer_down = pressed;
     }
+    let at = pointer_scale(shell);
     let e = ButtonEvent {
         button: button_of(button),
         pressed,
-        at: [shell.pointer_x as i32, shell.pointer_y as i32],
+        at: [
+            scale::to_buffer(shell.pointer_x, at) as i32,
+            scale::to_buffer(shell.pointer_y, at) as i32,
+        ],
         mods: shell.mods,
     };
     if pointed(shell).is_some_and(|i| !i.push_button(e)) {

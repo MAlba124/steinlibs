@@ -297,4 +297,19 @@ pub trait Scene: 'static {
     fn output(&self) -> Option<&str> {
         None
     }
+
+    /// Draw at the output's scale. Asked once. When true the viewport,
+    /// quads, damage and pointer are in buffer pixels, surface size times
+    /// scale, and [`Scene::rescale`] says the scale. Sizes asked before the
+    /// window exists, fixed, preferred and layer, stay in surface units.
+    /// False leaves the compositor to stretch a scale 1 buffer.
+    fn hidpi(&self) -> bool {
+        false
+    }
+
+    /// The scale changed, 1.0 until first called. Before the build that
+    /// draws at it. Only called when [`Scene::hidpi`] is true.
+    fn rescale(&mut self, scale: f32) {
+        let _ = scale;
+    }
 }

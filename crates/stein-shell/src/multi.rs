@@ -48,6 +48,7 @@ pub struct Popup {
     /// The key of the surface it hangs off.
     pub parent: u32,
     /// x, y, w, h in the parent's coordinates, what it opens next to.
+    /// Buffer pixels for a hidpi scene, as is `size`.
     pub anchor: [i32; 4],
     pub size: [u32; 2],
     pub side: Side,
@@ -218,6 +219,17 @@ pub trait MultiScene: 'static {
     /// As [`Scene::video_released`], for a frame of surface `key`.
     fn video_released(&mut self, key: u32, id: u64) {
         let _ = (key, id);
+    }
+
+    /// As [`Scene::hidpi`], for every surface. Popup anchors and sizes are
+    /// then in the parent's buffer pixels and video rects in the surface's.
+    fn hidpi(&self) -> bool {
+        false
+    }
+
+    /// As [`Scene::rescale`], for surface `key`.
+    fn rescale(&mut self, key: u32, scale: f32) {
+        let _ = (key, scale);
     }
 }
 
@@ -390,5 +402,13 @@ impl MultiScene for Single {
 
     fn video_released(&mut self, _: u32, id: u64) {
         self.scene.video_released(id);
+    }
+
+    fn hidpi(&self) -> bool {
+        self.scene.hidpi()
+    }
+
+    fn rescale(&mut self, _: u32, scale: f32) {
+        self.scene.rescale(scale);
     }
 }

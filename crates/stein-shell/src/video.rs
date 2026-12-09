@@ -26,6 +26,7 @@ use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_feedback_
 use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::{self, ZwpLinuxDmabufV1};
 use wayland_protocols::wp::viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter};
 
+use crate::scale;
 use crate::shell::{Shell, ShellError};
 use crate::surface::Phase;
 
@@ -59,8 +60,8 @@ pub struct Dmabuf<'a> {
 /// What a scene says of its video layer each time it is asked.
 #[derive(Clone, Copy, Debug)]
 pub struct VideoLayer<'a> {
-    /// x, y, w, h in the surface's pixels the picture is scaled to. Empty
-    /// hides the layer.
+    /// x, y, w, h the picture is scaled to, in the scene's pixels, buffer
+    /// pixels for a hidpi scene. Empty hides the layer.
     pub rect: [i32; 4],
     /// A frame not shown yet, or none to keep what is shown.
     pub frame: Option<Dmabuf<'a>>,
@@ -104,13 +105,15 @@ pub(crate) fn sync(shell: &mut Shell, i: usize, qh: &QueueHandle<Shell>) {
         return;
     };
     let s = &mut shell.surfs[i];
+    // The scene placed it in buffer pixels, the subsurface lives in surface units.
+    let rect = scale::rect_to_surface(want.rect, s.scale);
     let layer = s.video.get_or_insert_with(|| {
         make(compositor, subs, shell.viewporter.as_ref(), &s.wl, key, qh)
     });
     let mut commit = false;
     let mut moved = false;
-    if want.rect != layer.rect {
-        let [x, y, w, h] = want.rect;
+    if rect != layer.rect {
+        let [x, y, w, h] = rect;
         if [x, y] != [layer.rect[0], layer.rect[1]] {
             layer.sub.set_position(x, y);
             moved = true;
@@ -121,10 +124,10 @@ pub(crate) fn sync(shell: &mut Shell, i: usize, qh: &QueueHandle<Shell>) {
         {
             v.set_destination(w, h);
         }
-        layer.rect = want.rect;
+        layer.rect = rect;
         commit = true;
     }
-    let empty = want.rect[2] <= 0 || want.rect[3] <= 0;
+    let empty = rect[2] <= 0 || rect[3] <= 0;
     let mut unshown = None;
     if let Some(frame) = want.frame {
         match (empty, shell.dmabuf.as_ref()) {

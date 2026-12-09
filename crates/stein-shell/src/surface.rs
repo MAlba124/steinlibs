@@ -29,6 +29,7 @@ use crate::layer::{self, Keys, Layer};
 use crate::multi::{Popup, Role, Side};
 use crate::paint::{Atlas, Backdrop, clamp_region, clamp_regions};
 use crate::plan;
+use crate::scale::{self, Scaler, Sent};
 use crate::selection;
 use crate::shell::{Shell, ShellError};
 use crate::video;
@@ -100,7 +101,14 @@ pub(crate) struct Surf {
     pub(crate) wl: wl_surface::WlSurface,
     pub(crate) obj: RoleObj,
     pub(crate) phase: Phase,
+    /// Surface size, in the compositor's units.
     pub(crate) size: [u32; 2],
+    /// In 120ths, what the compositor prefers. [`scale::UNIT`] unless hidpi.
+    pub(crate) scale: u32,
+    /// The scale the scene was last told.
+    told: u32,
+    scaler: Scaler,
+    sent: Sent,
     /// From the role's configure, 0 meaning the client picks.
     pub(crate) pending: [u32; 2],
     /// What "the client picks" resolves to.
@@ -127,6 +135,11 @@ pub(crate) struct Surf {
 }
 
 impl Surf {
+    /// What the scene draws into, the surface size at its scale.
+    pub(crate) fn buffer_size(&self) -> [u32; 2] {
+        scale::buffer_size(self.size, self.scale)
+    }
+
     /// Mapped and able to parent a popup.
     fn is_mapped(&self) -> bool {
         !self.first_frame && self.phase != Phase::Closed
@@ -215,6 +228,7 @@ fn create(
         },
     };
     let (obj, size) = made;
+    let scaler = scaler_for(shell, qh, &wl, key);
     wl.commit();
     trace!("surface {key} made as {role:?}");
     shell.surfs.push(Surf {
@@ -224,6 +238,10 @@ fn create(
         obj,
         phase: Phase::WaitConfigure,
         size,
+        scale: scale::UNIT,
+        told: scale::UNIT,
+        scaler,
+        sent: Sent::default(),
         pending: [0, 0],
         default: size,
         first_frame: true,
@@ -241,6 +259,29 @@ fn create(
 }
 
 type Made = (RoleObj, [u32; 2]);
+
+/// How a new surface scales: fractional when the compositor has it and the
+/// viewporter, whole steps on wl_surface v6, else not at all.
+fn scaler_for(
+    shell: &Shell,
+    qh: &QueueHandle<Shell>,
+    wl: &wl_surface::WlSurface,
+    key: u32,
+) -> Scaler {
+    if !shell.scene.hidpi() {
+        return Scaler::Off;
+    }
+    if let (Some(fm), Some(vp)) = (shell.fractional.as_ref(), shell.viewporter.as_ref()) {
+        return Scaler::Fractional {
+            fraction: fm.get_fractional_scale(wl, qh, key),
+            viewport: vp.get_viewport(wl, qh, ()),
+        };
+    }
+    if wl.version() >= 6 {
+        return Scaler::Integer;
+    }
+    Scaler::Off
+}
 
 fn window(
     shell: &mut Shell,
@@ -327,9 +368,14 @@ fn popup(
     let wm = shell.wm_base.clone()?;
     let parent = shell.surfs.iter().find(|s| s.key == p.parent)?;
     let pos = wm.create_positioner(qh, ());
-    let size = [p.size[0].max(1), p.size[1].max(1)];
+    // The scene placed it in the parent's buffer pixels.
+    let at = parent.scale;
+    let size = [
+        scale::to_surface(p.size[0].min(i32::MAX as u32) as i32, at).max(1) as u32,
+        scale::to_surface(p.size[1].min(i32::MAX as u32) as i32, at).max(1) as u32,
+    ];
     pos.set_size(size[0] as i32, size[1] as i32);
-    let [x, y, w, h] = p.anchor;
+    let [x, y, w, h] = scale::rect_to_surface(p.anchor, at);
     pos.set_anchor_rect(x, y, w.max(1), h.max(1));
     let (anchor, gravity) = placement(p.side);
     pos.set_anchor(anchor);
@@ -410,6 +456,7 @@ pub(crate) fn destroy(shell: &mut Shell, i: usize) {
             xdg.destroy();
         }
     }
+    scale::destroy(s.scaler);
     s.wl.destroy();
     if shell.ptr_key == Some(s.key) {
         shell.ptr_key = None;
@@ -564,7 +611,7 @@ pub(crate) fn render(
         return Ok(());
     };
     let key = shell.surfs[i].key;
-    let size = shell.surfs[i].size;
+    let size = shell.surfs[i].buffer_size();
     // The swapchain stands in for the shm buffer while the GPU presents,
     // except while a resize is still moving.
     let gpu = gpu::presents(&shell.gpu);
@@ -579,6 +626,11 @@ pub(crate) fn render(
     // Build before touching the buffer. Layout is a pure transform over the
     // configured size, so a resize needs nothing here but a different viewport.
     let input = input::take_input(shell, i);
+    let s = &mut shell.surfs[i];
+    if s.told != s.scale {
+        s.told = s.scale;
+        shell.scene.rescale(key, scale::factor(s.scale));
+    }
     shell
         .scene
         .build(key, input, [size[0] as f32, size[1] as f32]);
@@ -652,10 +704,12 @@ fn present_gpu(shell: &mut Shell, i: usize, qh: &QueueHandle<Shell>, conn: &Conn
     let paced = shell.scene.paced();
     let s = &mut shell.surfs[i];
     let key = s.key;
-    let [w, h] = s.size;
+    let [sw, sh] = s.size;
+    let [w, h] = s.buffer_size();
     if let RoleObj::Window { xdg, .. } | RoleObj::Popup { xdg, .. } = &s.obj {
-        xdg.set_window_geometry(0, 0, w as i32, h as i32);
+        xdg.set_window_geometry(0, 0, sw as i32, sh as i32);
     }
+    scale::apply(&s.scaler, &s.wl, &mut s.sent, s.size, s.scale);
     // Presenting commits the surface, so the frame request and the
     // geometry ride on that commit. The whole frame is redrawn, the
     // damage is only the compositor's hint.
@@ -706,7 +760,8 @@ fn present_shm(shell: &mut Shell, i: usize, qh: &QueueHandle<Shell>, cpu: bool, 
     let g = if cpu { &mut none } else { &mut shell.gpu };
     let s = &mut shell.surfs[i];
     let key = s.key;
-    let [w, h] = s.size;
+    let [sw, sh] = s.size;
+    let [w, h] = s.buffer_size();
     let frame = shell.scene.damage(key);
     let paint = owed(&mut s.shm, b, &frame);
     // A fresh buffer holds nothing, so the whole surface is painted. Any
@@ -756,8 +811,9 @@ fn present_shm(shell: &mut Shell, i: usize, qh: &QueueHandle<Shell>, cpu: bool, 
         return;
     };
     if let RoleObj::Window { xdg, .. } | RoleObj::Popup { xdg, .. } = &s.obj {
-        xdg.set_window_geometry(0, 0, w as i32, h as i32);
+        xdg.set_window_geometry(0, 0, sw as i32, sh as i32);
     }
+    scale::apply(&s.scaler, &s.wl, &mut s.sent, s.size, s.scale);
     s.wl.attach(Some(buffer), 0, 0);
     // Tell the compositor what actually changed, so it can limit its own
     // composite and, on a tiled or remote setup, what it transfers.
@@ -852,6 +908,22 @@ fn configured(shell: &mut Shell, key: u32) {
         s.phase = Phase::NeedsPaint;
     }
     trace!("surface {key} configured {}x{}", size[0], size[1]);
+}
+
+/// The compositor prefers scale `to`, in 120ths. The next frame is drawn at
+/// it, a new buffer size with the same surface size.
+pub(crate) fn rescale(shell: &mut Shell, key: u32, to: u32) {
+    let Some(s) = find(shell, key) else {
+        return;
+    };
+    if matches!(s.scaler, Scaler::Off) || to == 0 || to == s.scale {
+        return;
+    }
+    s.scale = to;
+    s.repaint = true;
+    if s.phase == Phase::Idle {
+        s.phase = Phase::NeedsPaint;
+    }
 }
 
 /// The compositor closed `key`. Told once: a dismissed popup can hear
@@ -1016,7 +1088,7 @@ impl Dispatch<wl_buffer::WlBuffer, u32> for Shell {
 
 impl Dispatch<wl_surface::WlSurface, u32> for Shell {
     fn event(
-        _: &mut Self,
+        shell: &mut Self,
         _: &wl_surface::WlSurface,
         event: wl_surface::Event,
         key: &u32,
@@ -1026,8 +1098,12 @@ impl Dispatch<wl_surface::WlSurface, u32> for Shell {
         match event {
             wl_surface::Event::Enter { .. } => trace!("surface {key} entered an output"),
             wl_surface::Event::PreferredBufferScale { factor } => {
-                // hidpi lands here, ignored for now, we stay at scale 1
                 trace!("surface {key} preferred scale {factor}");
+                // Fractional scale says it better when there is one.
+                let whole = find(shell, *key).is_some_and(|s| matches!(s.scaler, Scaler::Integer));
+                if whole && factor > 0 {
+                    rescale(shell, *key, factor as u32 * scale::UNIT);
+                }
             }
             _ => {}
         }

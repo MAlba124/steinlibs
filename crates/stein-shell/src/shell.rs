@@ -34,6 +34,10 @@ use crate::selection;
 use crate::surface::{self, Phase, Surf};
 use crate::video;
 use wayland_client::protocol::wl_subcompositor::WlSubcompositor;
+use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
+use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::{
+    self, WpFractionalScaleV1,
+};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1;
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 
@@ -142,6 +146,8 @@ pub(crate) struct Shell {
     pub(crate) subcompositor: Option<WlSubcompositor>,
     pub(crate) viewporter: Option<WpViewporter>,
     pub(crate) dmabuf: Option<ZwpLinuxDmabufV1>,
+    /// Fractional scale for hidpi scenes, with the viewporter.
+    pub(crate) fractional: Option<WpFractionalScaleManagerV1>,
 
     pub(crate) outputs: Vec<Output>,
     /// An output came, went or was named since the scene last heard.
@@ -225,6 +231,7 @@ impl Shell {
             subcompositor: None,
             viewporter: None,
             dmabuf: None,
+            fractional: None,
             outputs: Vec::new(),
             outputs_dirty: true,
             surfs: Vec::new(),
@@ -611,6 +618,9 @@ fn bind(
         }
         "wl_subcompositor" => shell.subcompositor = Some(registry.bind(name, 1, qh, ())),
         "wp_viewporter" => shell.viewporter = Some(registry.bind(name, 1, qh, ())),
+        "wp_fractional_scale_manager_v1" => {
+            shell.fractional = Some(registry.bind(name, 1, qh, ()));
+        }
         // create_immed is version 2, and from 4 on nothing comes unasked.
         "zwp_linux_dmabuf_v1" if version >= 2 => {
             shell.dmabuf = Some(registry.bind(name, version.min(4), qh, ()));
@@ -720,6 +730,23 @@ impl Dispatch<ZxdgDecorationManagerV1, ()> for Shell {
     }
 }
 
+impl Dispatch<WpFractionalScaleV1, u32> for Shell {
+    fn event(
+        shell: &mut Self,
+        _: &WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        key: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+            trace!("surface {key} preferred fractional scale {scale}/120");
+            surface::rescale(shell, *key, scale);
+        }
+    }
+}
+
+delegate_noop!(Shell: ignore WpFractionalScaleManagerV1);
 delegate_noop!(Shell: ignore wl_compositor::WlCompositor);
 delegate_noop!(Shell: ignore wl_shm_pool::WlShmPool);
 

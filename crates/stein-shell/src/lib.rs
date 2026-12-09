@@ -38,6 +38,7 @@ pub mod multi;
 pub mod paint;
 mod plan;
 mod round;
+mod scale;
 pub mod scene;
 mod selection;
 mod shell;
