@@ -365,7 +365,9 @@ fn turn(shell: &mut Shell, qh: &QueueHandle<Shell>, conn: &Connection) -> Result
     surface::reconcile(shell, qh)?;
     let mut i = 0;
     while i < shell.surfs.len() {
-        if shell.surfs[i].phase == Phase::NeedsPaint {
+        let surf = &shell.surfs[i];
+        let run_suspended_input = surf.is_suspended_mapped() && surf.has_pending_input();
+        if surf.phase == Phase::NeedsPaint || run_suspended_input {
             surface::render(shell, i, qh, conn)?;
         }
         i += 1;
@@ -424,17 +426,56 @@ fn teardown(shell: &mut Shell) {
 /// only right for a scene whose every change comes from the compositor. A
 /// terminal's output arrives on a pty, and would sit unread until the user
 /// happened to move the mouse. So the wait is a poll over both descriptors.
+fn service_timers(shell: &mut Shell) {
+    if input::fire_repeats(shell) {
+        trace!("woken by a key repeat");
+        wake(shell);
+    }
+    surface::settle(shell);
+    let at = pending(shell.scene.wake_at(), shell.woke_at);
+    if let Some(t) = at
+        && Instant::now() >= t
+    {
+        trace!("woken by the scene's deadline");
+        shell.woke_at = Some(t);
+        wake(shell);
+    }
+}
+
+fn service_wakeup(shell: &mut Shell, qh: &QueueHandle<Shell>) {
+    let Some(extra) = shell.scene.wakeup() else {
+        return;
+    };
+    let want = PollFlags::IN | PollFlags::ERR | PollFlags::HUP;
+    let mut fds = [PollFd::from_borrowed_fd(extra, PollFlags::IN)];
+    let zero = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    if matches!(rustix::event::poll(&mut fds, Some(&zero)), Ok(n) if n > 0)
+        && fds[0].revents().intersects(want)
+    {
+        if shell.scene.drain() {
+            trace!("woken by the scene");
+            wake(shell);
+        }
+        video::sync_all(shell, qh);
+    }
+}
+
 fn pump(queue: &mut EventQueue<Shell>, shell: &mut Shell) -> Result<(), ShellError> {
     let qh = queue.handle();
     let qh = &qh;
+    queue.flush().map_err(ShellError::Protocol)?;
     if queue
         .dispatch_pending(shell)
         .map_err(ShellError::Dispatch)?
         > 0
     {
+        service_timers(shell);
+        service_wakeup(shell, qh);
         return Ok(());
     }
-    queue.flush().map_err(ShellError::Protocol)?;
 
     // prepare_read has to happen before the poll, otherwise another reader
     // could take the events between the two and this would block on a socket
@@ -443,6 +484,8 @@ fn pump(queue: &mut EventQueue<Shell>, shell: &mut Shell) -> Result<(), ShellErr
         queue
             .dispatch_pending(shell)
             .map_err(ShellError::Dispatch)?;
+        service_timers(shell);
+        service_wakeup(shell, qh);
         return Ok(());
     };
     // Watched in every phase, not only when idle. The scene consumes it in
@@ -471,18 +514,10 @@ fn pump(queue: &mut EventQueue<Shell>, shell: &mut Shell) -> Result<(), ShellErr
     } else {
         drop(guard);
     }
-    if input::fire_repeats(shell) {
-        trace!("woken by a key repeat");
-        wake(shell);
-    }
-    surface::settle(shell);
-    if let Some(t) = at
-        && Instant::now() >= t
-    {
-        trace!("woken by the scene's deadline");
-        shell.woke_at = Some(t);
-        wake(shell);
-    }
+    queue
+        .dispatch_pending(shell)
+        .map_err(ShellError::Dispatch)?;
+    service_timers(shell);
     if scene {
         if shell.scene.drain() {
             trace!("woken by the scene");
@@ -490,9 +525,6 @@ fn pump(queue: &mut EventQueue<Shell>, shell: &mut Shell) -> Result<(), ShellErr
         }
         video::sync_all(shell, qh);
     }
-    queue
-        .dispatch_pending(shell)
-        .map_err(ShellError::Dispatch)?;
     Ok(())
 }
 
@@ -511,7 +543,9 @@ fn pending(want: Option<Instant>, fired: Option<Instant>) -> Option<Instant> {
 /// difference and goes back to sleep.
 pub(crate) fn wake(shell: &mut Shell) {
     for s in &mut shell.surfs {
-        if s.phase == Phase::Idle {
+        if s.is_suspended_mapped() {
+            s.repaint = true;
+        } else if s.phase == Phase::Idle {
             s.phase = Phase::NeedsPaint;
         }
     }

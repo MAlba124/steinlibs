@@ -123,6 +123,8 @@ pub(crate) struct Surf {
     pub(crate) built_at: Option<Instant>,
     /// What a toplevel was last told it is called.
     title: String,
+    /// True while the compositor reports the toplevel as suspended (hidden or occluded).
+    pub(crate) suspended: bool,
     /// When a GPU surface's size last changed, while it still paints in
     /// software for it. See [`SETTLE`].
     resized_at: Option<Instant>,
@@ -143,6 +145,16 @@ impl Surf {
     /// Mapped and able to parent a popup.
     fn is_mapped(&self) -> bool {
         !self.first_frame && self.phase != Phase::Closed
+    }
+
+    /// True when mapped and currently reported as suspended by the compositor.
+    pub(crate) fn is_suspended_mapped(&self) -> bool {
+        self.suspended && !self.first_frame
+    }
+
+    /// True when keyboard or pointer button events are waiting for a scene build.
+    pub(crate) fn has_pending_input(&self) -> bool {
+        !self.input.keys().is_empty() || !self.input.buttons().is_empty()
     }
 }
 
@@ -259,6 +271,7 @@ fn create(
         input: Input::default(),
         built_at: None,
         title: String::new(),
+        suspended: false,
         resized_at: None,
         bridged: false,
         repaint: false,
@@ -610,10 +623,16 @@ pub(crate) fn render(
     qh: &QueueHandle<Shell>,
     conn: &Connection,
 ) -> Result<(), ShellError> {
-    let Some(b) = free_slot(&shell.surfs[i].shm) else {
-        // compositor still owns the pixels, wait for wl_buffer.release
-        trace!("surface {} busy, waiting for release", shell.surfs[i].key);
-        return Ok(());
+    let suspended_drain = shell.surfs[i].is_suspended_mapped();
+    let b = if suspended_drain {
+        0
+    } else {
+        let Some(slot) = free_slot(&shell.surfs[i].shm) else {
+            // compositor still owns the pixels, wait for wl_buffer.release
+            trace!("surface {} busy, waiting for release", shell.surfs[i].key);
+            return Ok(());
+        };
+        slot
     };
     let t0 = Instant::now();
     let Some(global) = shell.shm.clone() else {
@@ -629,7 +648,7 @@ pub(crate) fn render(
             .resized_at
             .is_some_and(|t| t.elapsed() < SETTLE);
     let bd = shell.scene.backdrop(key);
-    if !gpu || bridge {
+    if !suspended_drain && (!gpu || bridge) {
         ensure_buffer(&mut shell.surfs[i].shm[b], key, qh, &global, size, bd)?;
     }
     // Build before touching the buffer. Layout is a pure transform over the
@@ -667,6 +686,16 @@ pub(crate) fn render(
     // until something wakes it. This is the whole point of diffing the draw
     // list, and it is what an immediate-mode toolkit usually cannot do.
     let s = &mut shell.surfs[i];
+    if suspended_drain {
+        if shell.scene.needs_present(key) {
+            s.repaint = true;
+        }
+        if s.phase == Phase::NeedsPaint {
+            s.phase = Phase::Idle;
+        }
+        s.built_at = None;
+        return Ok(());
+    }
     if !shell.scene.needs_present(key) && !s.first_frame && !s.repaint {
         s.phase = Phase::Idle;
         // The build that wakes it starts afresh with one frame's step, not the
@@ -894,6 +923,15 @@ fn retitle(shell: &mut Shell, i: usize) {
 // ---------------------------------------------------------------------------
 
 /// A configure landed: size from what the role said, 0 meaning ours.
+fn next_phase_on_configure(phase: Phase, suspended: bool, resized: bool) -> Phase {
+    match phase {
+        Phase::WaitConfigure => Phase::NeedsPaint,
+        Phase::Idle if !suspended => Phase::NeedsPaint,
+        Phase::WaitFrame if !suspended && resized => Phase::NeedsPaint,
+        other => other,
+    }
+}
+
 fn configured(shell: &mut Shell, key: u32) {
     let Some(s) = find(shell, key) else {
         return;
@@ -903,20 +941,24 @@ fn configured(shell: &mut Shell, key: u32) {
         pick(s.pending[0], s.default[0], s.size[0]),
         pick(s.pending[1], s.default[1], s.size[1]),
     ];
-    if size != s.size && (s.swap.is_some() || s.resized_at.is_some()) {
+    let resized = size != s.size;
+    if resized && (s.swap.is_some() || s.resized_at.is_some()) {
         s.resized_at = Some(Instant::now());
     }
     // A new size needs a buffer of that size even when the scene draws the
     // same thing, a window resized by less than a text cell say. The
     // compositor holds the resize until it has one.
-    if size != s.size {
+    if resized {
         s.repaint = true;
     }
     s.size = size;
-    if s.phase != Phase::Closed {
-        s.phase = Phase::NeedsPaint;
-    }
-    trace!("surface {key} configured {}x{}", size[0], size[1]);
+    s.phase = next_phase_on_configure(s.phase, s.suspended, resized);
+    trace!(
+        "surface {key} configured {}x{} suspended={}",
+        size[0],
+        size[1],
+        s.suspended
+    );
 }
 
 /// The compositor prefers scale `to`, in 120ths. The next frame is drawn at
@@ -966,6 +1008,15 @@ impl Dispatch<xdg_surface::XdgSurface, u32> for Shell {
     }
 }
 
+fn states_has(states: &[u8], target: xdg_toplevel::State) -> bool {
+    let target = target as u32;
+    states
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|bytes| u32::from_ne_bytes(*bytes) == target)
+}
+
 impl Dispatch<xdg_toplevel::XdgToplevel, u32> for Shell {
     fn event(
         shell: &mut Self,
@@ -977,9 +1028,18 @@ impl Dispatch<xdg_toplevel::XdgToplevel, u32> for Shell {
     ) {
         match event {
             // arrives before xdg_surface.configure, only stages the size
-            xdg_toplevel::Event::Configure { width, height, .. } => {
+            xdg_toplevel::Event::Configure {
+                width,
+                height,
+                states,
+            } => {
+                let is_suspended = states_has(&states, xdg_toplevel::State::Suspended);
                 if let Some(s) = find(shell, *key) {
                     s.pending = [width.max(0) as u32, height.max(0) as u32];
+                    if s.suspended && !is_suspended {
+                        s.repaint = true;
+                    }
+                    s.suspended = is_suspended;
                 }
             }
             xdg_toplevel::Event::Close => close(shell, *key),
@@ -1260,5 +1320,49 @@ mod shm_tests {
             painted[b] = true;
             assert!(held[b] == truth, "frame {frame} left buffer {b} stale");
         }
+    }
+
+    #[test]
+    fn states_has_detects_suspended_flag() {
+        let activated = (xdg_toplevel::State::Activated as u32).to_ne_bytes();
+        let suspended = (xdg_toplevel::State::Suspended as u32).to_ne_bytes();
+        assert!(!states_has(&[], xdg_toplevel::State::Suspended));
+        assert!(!states_has(&activated, xdg_toplevel::State::Suspended));
+        let mut combined = Vec::new();
+        combined.extend_from_slice(&activated);
+        combined.extend_from_slice(&suspended);
+        assert!(states_has(&combined, xdg_toplevel::State::Suspended));
+    }
+
+    #[test]
+    fn configure_preserves_wait_frame_and_respects_suspended() {
+        assert_eq!(
+            next_phase_on_configure(Phase::WaitConfigure, true, false),
+            Phase::NeedsPaint
+        );
+        assert_eq!(
+            next_phase_on_configure(Phase::WaitFrame, false, false),
+            Phase::WaitFrame
+        );
+        assert_eq!(
+            next_phase_on_configure(Phase::WaitFrame, true, true),
+            Phase::WaitFrame
+        );
+        assert_eq!(
+            next_phase_on_configure(Phase::WaitFrame, false, true),
+            Phase::NeedsPaint
+        );
+        assert_eq!(
+            next_phase_on_configure(Phase::Idle, true, false),
+            Phase::Idle
+        );
+        assert_eq!(
+            next_phase_on_configure(Phase::Idle, false, false),
+            Phase::NeedsPaint
+        );
+        assert_eq!(
+            next_phase_on_configure(Phase::Closed, false, true),
+            Phase::Closed
+        );
     }
 }

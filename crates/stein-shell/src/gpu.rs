@@ -68,9 +68,10 @@ use core::fmt;
 use stein_gpu::blur::{BlurPass, Step};
 use stein_gpu::quad::{GpuQuad, QuadAtlas, QuadKind, QuadPass};
 use stein_gpu::{
-    Acquired, Adapter, Attachment, Commands, Format, Frame, Gpu, GpuDesc, GpuError, GpuLayout, GpuPtr, GpuRange,
-    Hazard, Heap, HeapDesc, Load, MAX_COLOR, MemoryKind, Pass, RING_GRAIN, Region, Ring, Stage,
-    Store, Surface, SurfaceDesc, SwapState, Target, Texture, TextureDesc, TextureSlot, Usage,
+    Acquired, Adapter, Attachment, Commands, Format, Frame, Gpu, GpuDesc, GpuError, GpuLayout,
+    GpuPtr, GpuRange, Hazard, Heap, HeapDesc, Load, MAX_COLOR, MemoryKind, Pass, PresentMode,
+    RING_GRAIN, Region, Ring, Stage, Store, Surface, SurfaceDesc, SwapState, Target, Texture,
+    TextureDesc, TextureSlot, Usage,
 };
 use stein_ui::draw::{ImageId, Quad, frost_fallback_at};
 use wayland_client::protocol::wl_registry;
@@ -643,7 +644,11 @@ impl GpuPaint {
             self.gpu.destroy_surface(s)?;
         }
         let Some(s) = *swap else {
-            let desc = SurfaceDesc { alpha, ..SurfaceDesc::new(size) };
+            let desc = SurfaceDesc {
+                alpha,
+                mode: PresentMode::Mailbox,
+                ..SurfaceDesc::new(size)
+            };
             let s = self.gpu.create_surface(conn, wl, &desc)?;
             *swap = Some(s);
             return Ok((s, true));

@@ -49,14 +49,20 @@ fn copy(shell: &mut Shell, qh: &QueueHandle<Shell>, text: String) {
 
 /// Everything the clipboard does in one frame, after the scene has built.
 pub(crate) fn pump_clipboard(shell: &mut Shell, qh: &QueueHandle<Shell>, conn: &Connection) {
+    let mut offered = false;
     if let Some(text) = shell.scene.take_copy() {
         copy(shell, qh, text);
+        offered = true;
     }
     if let Some(clip) = shell.scene.take_clip()
         && offer(shell, qh, clipboard::offers(clip))
     {
         shell.clip.offered.clear();
         shell.clip.owned = Some(clip);
+        offered = true;
+    }
+    if offered {
+        let _ = conn.flush();
     }
     if shell.scene.wants_paste_files() {
         paste_files(shell, conn);

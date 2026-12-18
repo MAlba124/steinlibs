@@ -1201,6 +1201,27 @@ mod repeat_tests {
         assert_eq!(interval(25), Duration::from_millis(40));
         assert_eq!(interval(1000), Duration::from_millis(1));
     }
+
+    #[test]
+    fn keymap_marks_editing_keys_repeatable_and_modifiers_not() {
+        const EVDEV_BACKSPACE: u32 = 14;
+        const EVDEV_A: u32 = 30;
+        const EVDEV_LEFT: u32 = 105;
+        const EVDEV_SPACE: u32 = 57;
+        const EVDEV_LEFTSHIFT: u32 = 42;
+        const EVDEV_LEFTCTRL: u32 = 29;
+        for layout in ["us", "no"] {
+            let Some(kb) = Keyboard::named(layout) else {
+                continue;
+            };
+            assert!(kb.repeats(EVDEV_BACKSPACE + 8), "{layout} backspace");
+            assert!(kb.repeats(EVDEV_A + 8), "{layout} a");
+            assert!(kb.repeats(EVDEV_LEFT + 8), "{layout} left");
+            assert!(kb.repeats(EVDEV_SPACE + 8), "{layout} space");
+            assert!(!kb.repeats(EVDEV_LEFTSHIFT + 8), "{layout} shift");
+            assert!(!kb.repeats(EVDEV_LEFTCTRL + 8), "{layout} ctrl");
+        }
+    }
 }
 
 #[cfg(test)]
