@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use rustix::io::Errno;
 
 use super::poller::sys as os;
-use super::slot::{Blocks, List, PushMode, State, Watch};
+use super::slot::{Blocks, List, PushMode, Slot, State, Watch};
 use super::{Cqe, F_BUFFER, F_MORE, FOREVER, Fd, Mem, NONE, Op, POSITION, Queue, ring_entry};
 use crate::error::IoError;
 
@@ -79,12 +79,15 @@ impl Queue {
         match self.slots[i as usize].op {
             Op::Timeout { after } => {
                 // Clamped first, so no deadline overflows the clock and panics.
-                let Some(at) = Instant::now().checked_add(after.min(FOREVER)) else {
+                let Some(deadline) = Instant::now().checked_add(after.min(FOREVER)) else {
                     return self.finish(i, -Errno::INVAL.raw_os_error(), 0, true);
                 };
-                self.slots[i as usize].at = Some(at);
-                self.timers += 1;
-                self.arm_timer();
+                let prev_earliest = self.earliest();
+                self.slots[i as usize].at = Some(deadline);
+                self.timer_push(i);
+                if self.earliest() != prev_earliest {
+                    self.arm_timer();
+                }
             }
             Op::FutexWait { .. } | Op::Post { .. } => {
                 self.finish(i, -Errno::OPNOTSUPP.raw_os_error(), 0, true)
@@ -370,20 +373,23 @@ impl Queue {
         self.done.tail = i;
     }
 
-    pub(super) fn cancel_ready(&mut self, i: u32) {
-        let s = &mut self.slots[i as usize];
-        match s.op {
+    pub(super) fn cancel_ready(&mut self, slot_idx: u32) {
+        let slot_op = self.slots[slot_idx as usize].op;
+        let slot_state = self.slots[slot_idx as usize].state;
+        match slot_op {
             Op::Timeout { .. } => {
-                if s.at.take().is_some() {
-                    self.timers -= 1;
-                    self.finish(i, -Errno::CANCELED.raw_os_error(), 0, true);
-                    self.arm_timer();
+                let prev_earliest = self.earliest();
+                if self.timer_remove(slot_idx) {
+                    self.finish(slot_idx, -Errno::CANCELED.raw_os_error(), 0, true);
+                    if self.earliest() != prev_earliest {
+                        self.arm_timer();
+                    }
                 }
             }
-            _ if s.state == State::Flying => {
+            _ if slot_state == State::Flying => {
                 // `finish` takes it off the retry list too.
-                self.unlink(i);
-                self.finish(i, -Errno::CANCELED.raw_os_error(), 0, true);
+                self.unlink(slot_idx);
+                self.finish(slot_idx, -Errno::CANCELED.raw_os_error(), 0, true);
             }
             // A delivery is queued. `rearm` ends it.
             _ => {}
@@ -575,23 +581,24 @@ impl Queue {
         }
     }
 
-    pub(super) fn earliest(&mut self) -> Option<Instant> {
+    pub(super) fn earliest(&self) -> Option<Instant> {
         if self.timers == 0 {
             return None;
         }
-        self.slots.iter().filter_map(|s| s.at).min()
+        let root_slot = *self.timer_heap.first()?;
+        self.slots.get(root_slot as usize)?.at
     }
 
     fn arm_timer(&mut self) {
-        let at = self.earliest();
-        if let Some(p) = self.poller() {
-            p.arm(at);
+        let deadline = self.earliest();
+        if let Some(poller) = self.poller() {
+            poller.arm(deadline);
         }
     }
 
     /// Fire due timeouts earliest first and clear the poller's timer.
     fn fire_timers(&mut self, fired: bool) {
-        let expired = fired && self.poller().is_some_and(|p| p.expired());
+        let expired = fired && self.poller().is_some_and(|poller| poller.expired());
         let waiting = self.timers;
         self.fire_due();
         if expired || self.timers != waiting {
@@ -600,18 +607,79 @@ impl Queue {
     }
 
     fn fire_due(&mut self) {
-        let now = Instant::now();
-        while self.timers > 0 {
-            let due = self
-                .slots
-                .iter()
-                .enumerate()
-                .filter_map(|(i, s)| s.at.filter(|at| *at <= now).map(|at| (at, i)));
-            let Some((_, i)) = due.min() else { return };
-            self.slots[i].at = None;
-            self.timers -= 1;
-            self.finish(i as u32, -Errno::TIME.raw_os_error(), 0, true);
+        self.fire_due_at(Instant::now());
+    }
+
+    fn fire_due_at(&mut self, now: Instant) {
+        while let Some(deadline) = self.earliest() {
+            if deadline > now {
+                return;
+            }
+            let Some(root_slot) = self.timer_pop_root() else {
+                return;
+            };
+            self.finish(root_slot, -Errno::TIME.raw_os_error(), 0, true);
         }
+    }
+
+    fn timer_push(&mut self, slot_idx: u32) {
+        let pos = self.timers as usize;
+        if pos >= self.timer_heap.len() {
+            return;
+        }
+        self.timer_heap[pos] = slot_idx;
+        self.slots[slot_idx as usize].heap_pos = pos as u32;
+        self.timers += 1;
+        timer_sift_up(&mut self.slots, &mut self.timer_heap, pos);
+    }
+
+    pub(super) fn timer_remove(&mut self, slot_idx: u32) -> bool {
+        let pos = self.slots[slot_idx as usize].heap_pos;
+        if pos == NONE {
+            return false;
+        }
+        let pos = pos as usize;
+        let count = self.timers as usize;
+        self.slots[slot_idx as usize].heap_pos = NONE;
+        self.slots[slot_idx as usize].at = None;
+        if count == 0 || pos >= count || count > self.timer_heap.len() {
+            return false;
+        }
+        let last_pos = count - 1;
+        self.timers -= 1;
+        let moved_slot = self.timer_heap[last_pos];
+        self.timer_heap[last_pos] = NONE;
+        if pos == last_pos {
+            return true;
+        }
+        self.timer_heap[pos] = moved_slot;
+        self.slots[moved_slot as usize].heap_pos = pos as u32;
+        let landed = timer_sift_up(&mut self.slots, &mut self.timer_heap, pos);
+        if landed == pos {
+            timer_sift_down(&mut self.slots, &mut self.timer_heap, last_pos, pos);
+        }
+        true
+    }
+
+    fn timer_pop_root(&mut self) -> Option<u32> {
+        let count = self.timers as usize;
+        if count == 0 || count > self.timer_heap.len() {
+            return None;
+        }
+        let root_slot = self.timer_heap[0];
+        let last_pos = count - 1;
+        self.timers -= 1;
+        self.slots[root_slot as usize].at = None;
+        self.slots[root_slot as usize].heap_pos = NONE;
+        let moved_slot = self.timer_heap[last_pos];
+        self.timer_heap[last_pos] = NONE;
+        if last_pos == 0 {
+            return Some(root_slot);
+        }
+        self.timer_heap[0] = moved_slot;
+        self.slots[moved_slot as usize].heap_pos = 0;
+        timer_sift_down(&mut self.slots, &mut self.timer_heap, last_pos, 0);
+        Some(root_slot)
     }
 
     /// One non-blocking try.
@@ -818,6 +886,61 @@ impl Queue {
             }
         }
     }
+}
+
+/// Order timer slots by ascending deadline, breaking ties by slot index.
+#[inline]
+fn timer_less(slots: &[Slot], left_slot: u32, right_slot: u32) -> bool {
+    match (slots[left_slot as usize].at, slots[right_slot as usize].at) {
+        (Some(left_at), Some(right_at)) => (left_at, left_slot) < (right_at, right_slot),
+        (Some(_), None) => true,
+        (None, _) => false,
+    }
+}
+
+fn timer_sift_up(slots: &mut [Slot], heap: &mut [u32], start_pos: usize) -> usize {
+    let slot_idx = heap[start_pos];
+    let mut pos = start_pos;
+    while pos > 0 {
+        let parent_pos = (pos - 1) / 2;
+        let parent_slot = heap[parent_pos];
+        if !timer_less(slots, slot_idx, parent_slot) {
+            break;
+        }
+        heap[pos] = parent_slot;
+        slots[parent_slot as usize].heap_pos = pos as u32;
+        pos = parent_pos;
+    }
+    heap[pos] = slot_idx;
+    slots[slot_idx as usize].heap_pos = pos as u32;
+    pos
+}
+
+fn timer_sift_down(slots: &mut [Slot], heap: &mut [u32], heap_len: usize, start_pos: usize) {
+    let slot_idx = heap[start_pos];
+    let mut pos = start_pos;
+    loop {
+        let left_pos = pos * 2 + 1;
+        if left_pos >= heap_len {
+            break;
+        }
+        let right_pos = left_pos + 1;
+        let child_pos =
+            if right_pos < heap_len && timer_less(slots, heap[right_pos], heap[left_pos]) {
+                right_pos
+            } else {
+                left_pos
+            };
+        let child_slot = heap[child_pos];
+        if !timer_less(slots, child_slot, slot_idx) {
+            break;
+        }
+        heap[pos] = child_slot;
+        slots[child_slot as usize].heap_pos = pos as u32;
+        pos = child_pos;
+    }
+    heap[pos] = slot_idx;
+    slots[slot_idx as usize].heap_pos = pos as u32;
 }
 
 /// Descriptor an op waits on, and on which of its lists.
@@ -1278,7 +1401,84 @@ pub(super) mod sys {
 mod tests {
     #![allow(clippy::expect_used)]
 
+    use std::collections::BTreeSet;
     use std::os::fd::AsRawFd;
+    use std::time::{Duration, Instant};
+
+    use rustix::io::Errno;
+
+    use super::super::{Cqe, Key, NONE, Op, Owned, Queue, Setup, Want};
+    use super::timer_less;
+
+    fn ready_queue(ops: usize) -> Queue {
+        Queue::new(Owned::new(ops, 0), Setup::new(Want::READINESS)).expect("readiness queue")
+    }
+
+    fn push_timer_at(queue: &mut Queue, deadline: Instant, user: u64) -> Key {
+        let key = queue
+            .push(
+                Op::Timeout {
+                    after: Duration::from_secs(3600),
+                },
+                user,
+            )
+            .expect("push timeout");
+        let slot_idx = key.slot();
+        assert!(queue.timer_remove(slot_idx));
+        queue.slots[slot_idx as usize].at = Some(deadline);
+        queue.timer_push(slot_idx);
+        key
+    }
+
+    fn assert_heap_valid(queue: &Queue) {
+        let count = queue.timers as usize;
+        assert!(count <= queue.timer_heap.len());
+        let mut seen = vec![false; queue.slots.len()];
+        for pos in 0..count {
+            let slot_idx = queue.timer_heap[pos];
+            assert!((slot_idx as usize) < queue.slots.len());
+            assert!(!seen[slot_idx as usize], "duplicate slot in timer heap");
+            seen[slot_idx as usize] = true;
+            assert_eq!(queue.slots[slot_idx as usize].heap_pos, pos as u32);
+            assert!(queue.slots[slot_idx as usize].at.is_some());
+            if pos > 0 {
+                let parent_pos = (pos - 1) / 2;
+                let parent_slot = queue.timer_heap[parent_pos];
+                assert!(
+                    !timer_less(&queue.slots, slot_idx, parent_slot),
+                    "heap order violated"
+                );
+            }
+        }
+        for pos in count..queue.timer_heap.len() {
+            assert_eq!(queue.timer_heap[pos], NONE);
+        }
+        for (slot_idx, slot) in queue.slots.iter().enumerate() {
+            if !seen[slot_idx] {
+                assert_eq!(slot.heap_pos, NONE);
+                assert!(slot.at.is_none());
+            }
+        }
+        let expected_min = queue.slots.iter().filter_map(|slot| slot.at).min();
+        assert_eq!(queue.earliest(), expected_min);
+    }
+
+    fn reap_all(queue: &mut Queue) -> Vec<Cqe> {
+        let mut out = Vec::new();
+        while let Some(cqe) = queue.pop() {
+            out.push(cqe);
+        }
+        out
+    }
+
+    fn next_rand(state: &mut u64) -> u64 {
+        let mut mixed = *state;
+        mixed ^= mixed << 13;
+        mixed ^= mixed >> 7;
+        mixed ^= mixed << 17;
+        *state = mixed;
+        mixed
+    }
 
     /// A file past 2 GiB is told regular. The 32-bit `fstat` of 32-bit glibc fails on it
     /// with `EOVERFLOW`, which made it look pollable and its positioned read fail on epoll.
@@ -1291,5 +1491,259 @@ mod tests {
         let regular = super::sys::regular(file.as_raw_fd());
         let _ = std::fs::remove_file(&path);
         assert!(regular, "a sparse 3 GiB file is not regular");
+    }
+
+    #[test]
+    fn timer_heap_empty_behavior() {
+        let mut queue = ready_queue(8);
+        assert_eq!(queue.earliest(), None);
+        assert_eq!(queue.next_deadline(), None);
+        assert_eq!(queue.timer_pop_root(), None);
+        assert!(!queue.timer_remove(0));
+        queue.fire_due_at(Instant::now());
+        assert_eq!(queue.pop(), None);
+        assert_heap_valid(&queue);
+    }
+
+    #[test]
+    fn timer_heap_push_and_pop_sorted_order() {
+        let mut queue = ready_queue(16);
+        let base = Instant::now();
+        let offsets = [50u64, 10, 40, 20, 60, 5, 30, 15];
+        for offset in offsets {
+            push_timer_at(&mut queue, base + Duration::from_millis(offset), offset);
+            assert_heap_valid(&queue);
+        }
+        assert_eq!(queue.earliest(), Some(base + Duration::from_millis(5)));
+        assert_eq!(queue.next_deadline(), Some(base + Duration::from_millis(5)));
+
+        queue.fire_due_at(base + Duration::from_millis(25));
+        let first_batch = reap_all(&mut queue);
+        let first_users: Vec<(u64, Result<u32, Errno>)> = first_batch
+            .iter()
+            .map(|cqe| (cqe.user, cqe.result()))
+            .collect();
+        assert_eq!(
+            first_users,
+            vec![
+                (5, Err(Errno::TIME)),
+                (10, Err(Errno::TIME)),
+                (15, Err(Errno::TIME)),
+                (20, Err(Errno::TIME)),
+            ]
+        );
+        assert_heap_valid(&queue);
+        assert_eq!(queue.earliest(), Some(base + Duration::from_millis(30)));
+
+        queue.fire_due_at(base + Duration::from_millis(100));
+        let second_batch = reap_all(&mut queue);
+        let second_users: Vec<(u64, Result<u32, Errno>)> = second_batch
+            .iter()
+            .map(|cqe| (cqe.user, cqe.result()))
+            .collect();
+        assert_eq!(
+            second_users,
+            vec![
+                (30, Err(Errno::TIME)),
+                (40, Err(Errno::TIME)),
+                (50, Err(Errno::TIME)),
+                (60, Err(Errno::TIME)),
+            ]
+        );
+        assert_eq!(queue.timers, 0);
+        assert_eq!(queue.in_flight(), 0);
+        assert_heap_valid(&queue);
+    }
+
+    #[test]
+    fn timer_heap_duplicate_deadlines_break_ties_by_slot() {
+        let mut queue = ready_queue(16);
+        let base = Instant::now();
+        let shared = base + Duration::from_millis(10);
+        let later = push_timer_at(&mut queue, base + Duration::from_millis(20), 999);
+        let mut dup_keys = Vec::new();
+        for index in 0..6u64 {
+            let key = push_timer_at(&mut queue, shared, index);
+            dup_keys.push((key, index));
+            assert_heap_valid(&queue);
+        }
+        let earlier = push_timer_at(&mut queue, base + Duration::from_millis(5), 888);
+        assert_heap_valid(&queue);
+
+        let removed = dup_keys.remove(2);
+        assert!(queue.cancel(removed.0));
+        let cancelled = queue.pop().expect("cancelled cqe");
+        assert_eq!(cancelled.user, removed.1);
+        assert_eq!(cancelled.result(), Err(Errno::CANCELED));
+        assert_heap_valid(&queue);
+
+        queue.fire_due_at(base + Duration::from_millis(25));
+        let fired = reap_all(&mut queue);
+        dup_keys.sort_by_key(|entry| entry.0.slot());
+        let mut expected_users = vec![888];
+        expected_users.extend(dup_keys.iter().map(|entry| entry.1));
+        expected_users.push(999);
+        let actual_users: Vec<u64> = fired.iter().map(|cqe| cqe.user).collect();
+        assert_eq!(actual_users, expected_users);
+        assert!(fired.iter().all(|cqe| cqe.result() == Err(Errno::TIME)));
+        assert!(!queue.cancel(earlier));
+        assert!(!queue.cancel(later));
+        assert_heap_valid(&queue);
+    }
+
+    #[test]
+    fn timer_heap_cancel_head_middle_tail_and_sift_directions() {
+        let mut queue = ready_queue(16);
+        let base = Instant::now();
+        // Insertion order produces heap [10, 50, 15, 60, 70, 20, 25] without sifting.
+        let offsets = [10u64, 50, 15, 60, 70, 20, 25];
+        let mut keys = Vec::new();
+        for offset in offsets {
+            keys.push(push_timer_at(
+                &mut queue,
+                base + Duration::from_millis(offset),
+                offset,
+            ));
+            assert_heap_valid(&queue);
+        }
+
+        // Removing pos 3 (60) moves tail (25) to pos 3, which must sift up past 50 to pos 1.
+        assert_eq!(queue.slots[keys[3].slot() as usize].heap_pos, 3);
+        assert!(queue.cancel(keys[3]));
+        assert!(!queue.cancel(keys[3]));
+        assert_eq!(queue.slots[keys[6].slot() as usize].heap_pos, 1);
+        assert_heap_valid(&queue);
+
+        // Cancel head (10) so replacement sifts down from root.
+        assert_eq!(queue.slots[keys[0].slot() as usize].heap_pos, 0);
+        assert!(queue.cancel(keys[0]));
+        assert_heap_valid(&queue);
+        assert_eq!(queue.earliest(), Some(base + Duration::from_millis(15)));
+
+        // Cancel current tail.
+        let tail_slot = queue.timer_heap[queue.timers as usize - 1];
+        let tail_key = keys
+            .iter()
+            .copied()
+            .find(|key| key.slot() == tail_slot)
+            .expect("tail key");
+        let tail_user = queue.slots[tail_slot as usize].user;
+        assert!(queue.cancel(tail_key));
+        assert_heap_valid(&queue);
+
+        let cancelled = reap_all(&mut queue);
+        let cancelled_users: Vec<u64> = cancelled.iter().map(|cqe| cqe.user).collect();
+        assert_eq!(cancelled_users, vec![60, 10, tail_user]);
+        assert!(
+            cancelled
+                .iter()
+                .all(|cqe| cqe.result() == Err(Errno::CANCELED))
+        );
+
+        queue.fire_due_at(base + Duration::from_millis(100));
+        let fired = reap_all(&mut queue);
+        let mut remaining: Vec<u64> = offsets
+            .into_iter()
+            .filter(|offset| *offset != 60 && *offset != 10 && *offset != tail_user)
+            .collect();
+        remaining.sort_unstable();
+        let fired_users: Vec<u64> = fired.iter().map(|cqe| cqe.user).collect();
+        assert_eq!(fired_users, remaining);
+        assert_heap_valid(&queue);
+    }
+
+    fn drain_due_expected(
+        queue: &mut Queue,
+        cutoff: Instant,
+        active: &mut Vec<(Key, Instant, u64)>,
+        expected: &mut BTreeSet<(Instant, u32, u64)>,
+    ) {
+        queue.fire_due_at(cutoff);
+        while expected.first().is_some_and(|entry| entry.0 <= cutoff) {
+            let Some((_deadline, _slot, tag)) = expected.pop_first() else {
+                break;
+            };
+            active.retain(|entry| entry.2 != tag);
+            let cqe = queue.pop().expect("fired cqe");
+            assert_eq!(cqe.user, tag);
+            assert_eq!(cqe.result(), Err(Errno::TIME));
+        }
+        assert_eq!(queue.pop(), None);
+    }
+
+    #[test]
+    fn timer_heap_stress_randomized() {
+        let mut queue = ready_queue(256);
+        let base = Instant::now();
+        let mut rng_state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next_user = 1u64;
+        let mut active: Vec<(Key, Instant, u64)> = Vec::new();
+        let mut expected: BTreeSet<(Instant, u32, u64)> = BTreeSet::new();
+
+        for step in 0..1500u64 {
+            let roll = next_rand(&mut rng_state) % 100;
+            if (roll < 55 && active.len() < 256) || active.is_empty() {
+                let offset_ms = next_rand(&mut rng_state) % 400;
+                let deadline = base + Duration::from_millis(offset_ms);
+                let tag = next_user;
+                next_user += 1;
+                let key = push_timer_at(&mut queue, deadline, tag);
+                active.push((key, deadline, tag));
+                expected.insert((deadline, key.slot(), tag));
+            } else if roll < 80 {
+                let pick = (next_rand(&mut rng_state) as usize) % active.len();
+                let (key, deadline, tag) = active.swap_remove(pick);
+                assert!(expected.remove(&(deadline, key.slot(), tag)));
+                assert!(queue.cancel(key));
+                let cqe = queue.pop().expect("cancelled cqe");
+                assert_eq!(cqe.user, tag);
+                assert_eq!(cqe.result(), Err(Errno::CANCELED));
+            } else {
+                let cutoff_ms = next_rand(&mut rng_state) % 420;
+                let cutoff = base + Duration::from_millis(cutoff_ms);
+                drain_due_expected(&mut queue, cutoff, &mut active, &mut expected);
+            }
+            assert_eq!(queue.timers as usize, expected.len());
+            assert_eq!(queue.earliest(), expected.first().map(|entry| entry.0));
+            if step % 16 == 0 {
+                assert_heap_valid(&queue);
+            }
+        }
+
+        drain_due_expected(
+            &mut queue,
+            base + Duration::from_millis(500),
+            &mut active,
+            &mut expected,
+        );
+        assert_eq!(queue.timers, 0);
+        assert_eq!(queue.in_flight(), 0);
+        assert_heap_valid(&queue);
+    }
+
+    #[test]
+    fn timer_heap_store_roundtrip() {
+        let mut queue = ready_queue(32);
+        let base = Instant::now();
+        for offset in [30u64, 10, 20] {
+            push_timer_at(&mut queue, base + Duration::from_millis(offset), offset);
+        }
+        assert_heap_valid(&queue);
+
+        let store = queue.into_store().expect("store returned");
+        assert_eq!(store.ops(), 32);
+        let mut reused =
+            Queue::new(store, Setup::new(Want::READINESS)).expect("reused readiness queue");
+        assert_eq!(reused.timers, 0);
+        assert_eq!(reused.earliest(), None);
+        assert_heap_valid(&reused);
+
+        let key = push_timer_at(&mut reused, base + Duration::from_millis(10), 42);
+        assert_heap_valid(&reused);
+        assert!(reused.cancel(key));
+        let cqe = reused.pop().expect("reused cancelled cqe");
+        assert_eq!(cqe.user, 42);
+        assert_eq!(cqe.result(), Err(Errno::CANCELED));
+        assert_heap_valid(&reused);
     }
 }

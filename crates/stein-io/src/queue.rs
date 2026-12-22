@@ -14,7 +14,7 @@
 
 use std::net::SocketAddr;
 use std::os::fd::{BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 /// `RESOLVE_*` flags for [`Op::Open2`]. `rustix`'s on Linux and Android, this crate's own
@@ -25,7 +25,7 @@ use rustix::fs::{Mode, OFlags};
 use rustix::io::Errno;
 
 use crate::error::IoError;
-use crate::pinned::Pinned;
+use crate::pinned::{Pinned, PinnedPages};
 
 #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
 compile_error!("stein-io runs on Linux, Android and Apple targets");
@@ -749,7 +749,7 @@ pub struct Queue {
     /// Headers the kernel reads and writes by address, one per slot.
     sides: Pinned<Side>,
     /// Provided buffer ring pages, see [`Queue::add_ring`].
-    rings: Pinned<RingPage>,
+    rings: PinnedPages,
     slots: Box<[Slot]>,
     /// Readiness state per fd number, grown for higher ones, see [`Owned::new`].
     watches: Vec<Watch>,
@@ -764,6 +764,8 @@ pub struct Queue {
     retry: slot::List,
     /// Pending readiness timeouts.
     timers: u32,
+    /// Indexed min-heap of slot indices with active readiness timeouts.
+    timer_heap: Box<[u32]>,
     regions: [Option<RegionEntry>; REGIONS],
     groups: Groups,
     /// Store taken or abandoned, the drop leaves it alone.
@@ -786,7 +788,7 @@ impl Queue {
     /// Start a queue over `store`. Refuses more slots than a key can name.
     pub fn new(store: Owned, setup: Setup) -> Result<Queue, Refused> {
         let n = store.slots.len();
-        if n == 0 || n >= NONE as usize || store.sides.len() != n {
+        if n == 0 || n >= NONE as usize || store.sides.len() != n || store.timer_heap.len() != n {
             return Err(Refused {
                 store,
                 error: IoError::TooManySlots(n),
@@ -801,6 +803,7 @@ impl Queue {
             sides,
             mut watches,
             rings,
+            mut timer_heap,
         } = store;
         for (i, s) in slots.iter_mut().enumerate() {
             *s = Slot::new();
@@ -808,10 +811,11 @@ impl Queue {
         }
         // Registrations belong to the epoll a store came from, not this queue's.
         watches.fill(Watch::EMPTY);
+        timer_heap.fill(NONE);
         Ok(Queue {
             engine,
             sides: Pinned::new(sides),
-            rings: Pinned::new(rings),
+            rings,
             slots,
             watches: watches.into_vec(),
             free: 0,
@@ -820,6 +824,7 @@ impl Queue {
             done: slot::List::EMPTY,
             retry: slot::List::EMPTY,
             timers: 0,
+            timer_heap,
             regions: [None; REGIONS],
             groups: Groups {
                 entry: [None; GROUPS],
@@ -1139,7 +1144,7 @@ impl Queue {
             self.pushes = self.pushes.wrapping_add(1);
         }
         if closed {
-            self.flush_behind();
+            let _ = self.flush_behind();
         }
         Ok(key)
     }
@@ -1155,17 +1160,23 @@ impl Queue {
         let _ = self.mend();
     }
 
-    /// End a broken chain with a nop and push what waited behind it.
-    fn mend(&mut self) -> Result<(), IoError> {
+    /// End a broken chain with a nop without flushing behind entries yet.
+    fn end_broken_chain(&mut self) -> Result<(), IoError> {
         if self.chain != Chain::Broken {
             return Ok(());
         }
         #[cfg(uring)]
-        if let Engine::Uring(r) = &mut self.engine {
-            r.end_chain()?;
+        if let Engine::Uring(ring) = &mut self.engine {
+            ring.end_chain()?;
         }
         self.chain = Chain::Closed;
-        self.flush_behind();
+        Ok(())
+    }
+
+    /// End a broken chain with a nop and push what waited behind it.
+    fn mend(&mut self) -> Result<(), IoError> {
+        self.end_broken_chain()?;
+        let _ = self.flush_behind();
         Ok(())
     }
 
@@ -1176,17 +1187,23 @@ impl Queue {
         if self.chain == Chain::Closed && !self.link && self.behind == 0 {
             return Ok(());
         }
-        self.break_chain();
-        #[cfg(uring)]
-        if self.chain == Chain::Broken
-            && let Engine::Uring(ring) = &mut self.engine
-        {
-            ring.submit()?;
-            ring.chain_closed();
-            self.chain = Chain::Closed;
+        self.link = false;
+        if self.chain == Chain::Open {
+            self.chain = Chain::Broken;
         }
-        self.flush_behind();
-        Ok(())
+        match self.end_broken_chain() {
+            Ok(()) => {}
+            #[cfg(uring)]
+            Err(IoError::OpsFull) => {
+                if let Engine::Uring(ring) = &mut self.engine {
+                    ring.submit()?;
+                    ring.chain_closed();
+                    self.chain = Chain::Closed;
+                }
+            }
+            Err(err) => return Err(err),
+        }
+        self.flush_behind()
     }
 
     /// A [`Queue::link`] is pending or a chain is open or broken, so a call that pushes
@@ -1198,36 +1215,44 @@ impl Queue {
 
     /// Nothing waits on the readiness backends, which chain nothing.
     #[cfg(not(uring))]
-    fn flush_behind(&mut self) {}
+    fn flush_behind(&mut self) -> Result<(), IoError> {
+        Ok(())
+    }
 
-    /// Push what waited for a chain to close. What the ring refuses waits for the next
-    /// submit or tick.
+    /// Push what waited for a chain to close. Returns an error if the ring refuses an
+    /// entry, leaving remaining entries queued for the next submit or tick.
     #[cfg(uring)]
-    fn flush_behind(&mut self) {
-        let Engine::Uring(r) = &mut self.engine else {
-            return;
+    fn flush_behind(&mut self) -> Result<(), IoError> {
+        let Engine::Uring(ring) = &mut self.engine else {
+            return Ok(());
         };
         if self.behind == 0 || self.chain != Chain::Closed {
-            return;
+            return Ok(());
         }
-        for i in 0..self.slots.len() {
-            let s = &mut self.slots[i];
-            let key = Key::new(i as u32, s.generation);
-            let pushed = match s.behind {
+        for slot_index in 0..self.slots.len() {
+            let slot = &mut self.slots[slot_index];
+            let key = Key::new(slot_index as u32, slot.generation);
+            let pushed = match slot.behind {
                 Behind::None => continue,
                 Behind::Op => {
-                    let sent = if s.void { &Op::Nop } else { &s.op };
+                    let sent = if slot.void { &Op::Nop } else { &slot.op };
                     // SAFETY: the slot's own side, which no entry of the kernel names yet.
-                    r.push(sent, unsafe { &mut *self.sides.at(i) }, key, false, s.mode)
+                    ring.push(
+                        sent,
+                        unsafe { &mut *self.sides.at(slot_index) },
+                        key,
+                        false,
+                        slot.mode,
+                    )
                 }
-                Behind::Cancel => r.cancel(key),
+                Behind::Cancel => ring.cancel(key),
             };
-            if pushed.is_err() {
-                return;
-            }
-            s.behind = Behind::None;
+            pushed?;
+            slot.behind = Behind::None;
+            self.behind = self.behind.saturating_sub(1);
         }
         self.behind = 0;
+        Ok(())
     }
 
     /// Successful pushes that may join a chain, wrapping.
@@ -1295,24 +1320,19 @@ impl Queue {
 
     /// Provided buffer ring of `entries` (power of two) in the store's ring pages.
     pub fn add_ring(&mut self, entries: u16) -> Result<Group, IoError> {
-        let pages = (entries as usize * RING_ENTRY).div_ceil(PAGE);
-        if self.ring_pages + pages > self.rings.len() {
-            return Err(IoError::BadArena {
-                bytes: self.rings.len() * PAGE,
-                buffer: entries as usize * RING_ENTRY,
-            });
-        }
-        let at = self.rings.at(self.ring_pages);
-        // SAFETY: `pages` pages from `at` lie in the store's ring memory, checked above,
-        // and no group took them yet, so neither the kernel nor a reference touches them.
-        unsafe { core::ptr::write_bytes(at, 0, pages) };
-        // SAFETY: page aligned by `RingPage`'s type, `entries` zeroed records fit the
-        // pages above, owned by the queue and freed only after its drop drained it, which
-        // leaves nothing in flight to take from the group, or never when the drain timed
-        // out. See the `engine` field for why a ring outliving the queue changes nothing.
-        let g = unsafe { self.add_group(at.cast::<BufRingEntry>(), entries) }?;
-        self.ring_pages += pages;
-        Ok(g)
+        let page_bytes = self.rings.page_size();
+        let slice = plan_ring_slice(self.ring_pages, self.rings.pages(), entries, page_bytes)?;
+        let base = self.rings.page_ptr(slice.page_offset);
+        // SAFETY: `slice.byte_len` bytes from `base` lie in the store's ring allocation,
+        // checked by `plan_ring_slice`, and no group holds them yet.
+        unsafe { core::ptr::write_bytes(base, 0, slice.byte_len) };
+        // SAFETY: aligned to runtime `page_size()` by `PinnedPages`, `entries` zeroed records
+        // fit within `slice.byte_len`, owned by the queue and freed only after its drop
+        // drained it, which leaves nothing in flight to take from the group, or never when
+        // the drain timed out. See the `engine` field for ring fd lifetimes.
+        let group = unsafe { self.add_group(base.cast::<BufRingEntry>(), entries) }?;
+        self.ring_pages += slice.pages;
+        Ok(group)
     }
 
     /// Request cancellation. The op's own completion reports the outcome. False for stale
@@ -1367,41 +1387,32 @@ impl Queue {
         self.close_chain()?;
         match &mut self.engine {
             #[cfg(uring)]
-            Engine::Uring(_) => self.submit_all_uring(),
+            Engine::Uring(ring) => ring.submit(),
             Engine::Ready(_) => self.tick_ready(Some(Duration::ZERO)),
-        }
-    }
-
-    /// Submit every queued entry on the ring, flushing any entries still waiting behind.
-    #[cfg(uring)]
-    fn submit_all_uring(&mut self) -> Result<(), IoError> {
-        loop {
-            if let Engine::Uring(ring) = &mut self.engine {
-                ring.submit()?;
-            }
-            if self.behind == 0 {
-                return Ok(());
-            }
-            self.flush_behind();
         }
     }
 
     /// Submit and wait for one completion or `timeout`. Signals and timeouts are not errors.
     /// Ends a [`Queue::link`] chain left open.
     pub fn tick(&mut self, timeout: Option<Duration>) -> Result<(), IoError> {
-        self.close_chain()?;
-        #[cfg(uring)]
-        while self.behind > 0 && matches!(self.engine, Engine::Uring(_)) {
-            if let Engine::Uring(ring) = &mut self.engine {
-                ring.submit()?;
+        if let Err(err) = self.close_chain() {
+            #[cfg(uring)]
+            if self.ready_to_reap_on_backpressure(&err) {
+                return Ok(());
             }
-            self.flush_behind();
+            return Err(err);
         }
         match &mut self.engine {
             #[cfg(uring)]
-            Engine::Uring(r) => r.wait(timeout),
+            Engine::Uring(ring) => ring.wait(timeout),
             Engine::Ready(_) => self.tick_ready(timeout),
         }
+    }
+
+    /// Allow `tick` to return cleanly on `EBUSY` or `EAGAIN` when CQEs are ready to reap.
+    #[cfg(uring)]
+    fn ready_to_reap_on_backpressure(&mut self, err: &IoError) -> bool {
+        matches!(err, IoError::Kernel(Errno::BUSY | Errno::AGAIN)) && self.ready()
     }
 
     /// Whether a non-waiting tick could find a completion. Conservative on the readiness backends.
@@ -1599,19 +1610,15 @@ impl Queue {
     ///
     /// # Safety
     ///
-    /// `ring` is page aligned, holds `entries` zeroed entries, and is not touched by the
-    /// caller. It stays valid until the queue drops, forever if an operation that takes
-    /// from it is still in flight then.
+    /// `ring` is non-null, aligned to the runtime OS page size, holds `entries` zeroed
+    /// entries, and is not touched by the caller. It stays valid until the queue drops,
+    /// forever if an operation that takes from it is still in flight then.
     pub unsafe fn add_group(
         &mut self,
         ring: *mut BufRingEntry,
         entries: u16,
     ) -> Result<Group, IoError> {
-        if entries == 0
-            || !entries.is_power_of_two()
-            || entries > 1 << 15
-            || ring.align_offset(4096) != 0
-        {
+        if !valid_ring_group(ring.addr(), entries, page_size()) {
             return Err(IoError::BadArena {
                 bytes: entries as usize,
                 buffer: 0,
@@ -1740,15 +1747,23 @@ impl Queue {
         if self.live == 0 {
             return true;
         }
-        self.cancel_all();
         self.draining = true;
-        let start = std::time::Instant::now();
         let mut sink = [Cqe::EMPTY; 32];
+        while self.reap(&mut sink) > 0 {}
+        if self.live == 0 {
+            self.draining = false;
+            return true;
+        }
+        let mut uncancelled = self.cancel_all();
+        let start = std::time::Instant::now();
         while self.live > 0 && start.elapsed() < limit {
             if self.tick(Some(Duration::from_millis(5))).is_err() {
                 break;
             }
             while self.reap(&mut sink) > 0 {}
+            if uncancelled && self.live > 0 {
+                uncancelled = self.cancel_all();
+            }
         }
         self.draining = false;
         self.live == 0
@@ -1763,12 +1778,13 @@ impl Queue {
         }
         self.taken = true;
         let sides = core::mem::replace(&mut self.sides, Pinned::new(Box::new([])));
-        let rings = core::mem::replace(&mut self.rings, Pinned::new(Box::new([])));
+        let rings = self.rings.take()?;
         Some(Owned {
             slots: core::mem::take(&mut self.slots),
             sides: sides.into_box()?,
             watches: core::mem::take(&mut self.watches).into_boxed_slice(),
-            rings: rings.into_box()?,
+            rings,
+            timer_heap: core::mem::take(&mut self.timer_heap),
         })
     }
 
@@ -1785,19 +1801,29 @@ impl Queue {
         self.abandon();
     }
 
-    fn cancel_all(&mut self) {
-        for i in 0..self.slots.len() as u32 {
-            let s = &self.slots[i as usize];
-            if matches!(s.state, State::Flying | State::Queued) {
-                let key = Key::new(i, s.generation);
-                self.cancel(key);
+    fn cancel_all(&mut self) -> bool {
+        let mut remaining = false;
+        for slot_idx in 0..self.slots.len() as u32 {
+            let slot = &self.slots[slot_idx as usize];
+            let cancellable = matches!(slot.state, State::Flying | State::Queued)
+                && !slot.cancel
+                && !matches!(slot.op, Op::Close { .. });
+            if cancellable {
+                let key = Key::new(slot_idx, slot.generation);
+                if !self.cancel(key) {
+                    remaining = true;
+                }
             }
         }
         let _ = self.submit();
+        remaining
     }
 
     /// Free a slot and bump its generation.
     fn release(&mut self, i: u32) {
+        if self.slots[i as usize].heap_pos != NONE {
+            self.timer_remove(i);
+        }
         self.groups.ended(&self.slots[i as usize].op);
         free_slot(&mut self.slots, &mut self.free, &mut self.retired, i);
         self.live -= 1;
@@ -2089,6 +2115,7 @@ fn free_slot(slots: &mut [Slot], free: &mut u32, retired: &mut u32, i: u32) {
     let s = &mut slots[i as usize];
     (s.state, s.op, s.behind) = (State::Free, Op::Nop, Behind::None);
     (s.after_chain, s.void) = (false, false);
+    (s.at, s.heap_pos) = (None, NONE);
     s.generation = s.generation.wrapping_add(1);
     if s.generation == 0 {
         s.next = NONE;
@@ -2118,12 +2145,17 @@ fn orphan(op: &Op, res: i32) {
     }
 }
 
-/// One provided buffer ring page, 256 entries.
+/// One 4 KiB provided buffer ring page (256 entries).
+///
+/// Aligned only to 4 KiB. On systems whose runtime OS page size exceeds 4 KiB (such as
+/// 16 KiB or 64 KiB kernels), [`Queue::add_group`] requires runtime page alignment, so
+/// prefer [`Owned::with_rings`] with [`Queue::add_ring`] or memory aligned to the runtime
+/// OS page size.
 #[repr(C, align(4096))]
 pub struct RingPage(pub [u8; PAGE]);
 
 impl RingPage {
-    /// A zeroed page, as [`Queue::add_group`] wants a ring.
+    /// A zeroed 4 KiB page.
     pub const ZERO: RingPage = RingPage([0; PAGE]);
 }
 
@@ -2133,9 +2165,91 @@ const RING_ENTRY: usize = 16;
 
 const _: () = assert!(PAGE.is_multiple_of(RING_ENTRY));
 
-/// Pages a provided ring of `entries` buffers takes, see [`Owned::with_rings`].
-pub const fn ring_pages(entries: usize) -> usize {
-    entries.div_ceil(PAGE / RING_ENTRY)
+static CACHED_PAGE_SIZE: AtomicUsize = AtomicUsize::new(0);
+
+/// Runtime OS page size in bytes, always a power of two of at least 4 KiB.
+pub(crate) fn page_size() -> usize {
+    let cached = CACHED_PAGE_SIZE.load(Ordering::Relaxed);
+    if cached != 0 {
+        return cached;
+    }
+    // SAFETY: `_SC_PAGESIZE` is a read-only POSIX query with no memory side effects.
+    let raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    let detected = normalize_page_size(raw);
+    CACHED_PAGE_SIZE.store(detected, Ordering::Relaxed);
+    detected
+}
+
+/// Normalize a raw `sysconf(_SC_PAGESIZE)` result, falling back to 4 KiB if invalid.
+fn normalize_page_size(raw: libc::c_long) -> usize {
+    let size = usize::try_from(raw).unwrap_or(0);
+    if size >= PAGE && size <= u32::MAX as usize && size.is_power_of_two() {
+        size
+    } else {
+        PAGE
+    }
+}
+
+/// Runtime OS pages a provided ring of `entries` buffers takes, see [`Owned::with_rings`].
+pub fn ring_pages(entries: usize) -> usize {
+    ring_pages_for(entries, page_size())
+}
+
+/// OS pages of `page_bytes` needed for a provided buffer ring of `entries` records.
+fn ring_pages_for(entries: usize, page_bytes: usize) -> usize {
+    let per_page = (page_bytes / RING_ENTRY).max(1);
+    entries.div_ceil(per_page)
+}
+
+/// Whether `entries` is a valid provided buffer ring entry count (power of two, 1..=32768).
+fn valid_ring_entries(entries: u16) -> bool {
+    entries != 0 && entries.is_power_of_two() && entries <= 1 << 15
+}
+
+/// Whether `addr` and `entries` satisfy provided buffer ring alignment and size rules
+/// for a runtime page size of `page_bytes`.
+fn valid_ring_group(addr: usize, entries: u16, page_bytes: usize) -> bool {
+    addr != 0
+        && valid_ring_entries(entries)
+        && page_bytes >= PAGE
+        && page_bytes.is_power_of_two()
+        && addr.is_multiple_of(page_bytes)
+}
+
+/// Page-aligned slice reserved for one ring group inside the store's ring allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RingSlice {
+    page_offset: usize,
+    pages: usize,
+    byte_len: usize,
+}
+
+/// Compute the page-aligned slice for a new ring group of `entries` records.
+fn plan_ring_slice(
+    used_pages: usize,
+    total_pages: usize,
+    entries: u16,
+    page_bytes: usize,
+) -> Result<RingSlice, IoError> {
+    if !valid_ring_entries(entries) {
+        return Err(IoError::BadArena {
+            bytes: entries as usize,
+            buffer: 0,
+        });
+    }
+    let pages = ring_pages_for(entries as usize, page_bytes);
+    let end_pages = used_pages.checked_add(pages);
+    if end_pages.is_none_or(|end| end > total_pages) {
+        return Err(IoError::BadArena {
+            bytes: total_pages.saturating_mul(page_bytes),
+            buffer: entries as usize * RING_ENTRY,
+        });
+    }
+    Ok(RingSlice {
+        page_offset: used_pages,
+        pages,
+        byte_len: pages.saturating_mul(page_bytes),
+    })
 }
 
 /// Room a [`Op::Statx`] needs, including the kernel's reserve.

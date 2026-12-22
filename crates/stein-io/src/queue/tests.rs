@@ -490,19 +490,20 @@ fn two_receives_on_one_socket_share_its_bytes(want: Want) {
     assert_eq!(close(&mut q, fd, 4).result(), Ok(0));
 }
 
-#[repr(C, align(4096))]
-struct Page([u8; 4096]);
+fn ring_mem(pages: usize) -> PinnedPages {
+    PinnedPages::new(pages, page_size())
+}
 
 fn a_repeating_receive_takes_provided_buffers(want: Want) {
     let a = UdpSocket::bind("127.0.0.1:0").expect("bind");
     a.set_nonblocking(true).expect("nonblocking");
     let to = a.local_addr().expect("addr");
     let tx = UdpSocket::bind("127.0.0.1:0").expect("bind");
-    let mut page = Box::new(Page([0; 4096]));
+    let page = ring_mem(1);
     let mut bufs = [[0u8; 32]; 4];
     let mut q = queue(want);
     // SAFETY: the page outlives the queue, which is dropped first below.
-    let g = unsafe { q.add_group(page.0.as_mut_ptr().cast(), 4) }.expect("group");
+    let g = unsafe { q.add_group(page.page_ptr(0).cast(), 4) }.expect("group");
     for (i, b) in bufs.iter_mut().enumerate() {
         q.provide(g, i as u16, mem(b)).expect("provide");
     }
@@ -1061,11 +1062,11 @@ fn a_message_receive_lays_out_name_control_and_payload(want: Want) {
     let a = UdpSocket::bind("127.0.0.1:0").expect("bind");
     a.set_nonblocking(true).expect("nonblocking");
     let tx = UdpSocket::bind("127.0.0.1:0").expect("bind");
-    let mut page = Box::new(RingPage::ZERO);
+    let page = ring_mem(1);
     let mut bufs = vec![[0u8; 512]; 2];
     let mut q = queue(want);
     // SAFETY: the page outlives the queue.
-    let g = unsafe { q.add_group(page.0.as_mut_ptr().cast(), 2) }.expect("group");
+    let g = unsafe { q.add_group(page.page_ptr(0).cast(), 2) }.expect("group");
     for (i, b) in bufs.iter_mut().enumerate() {
         q.provide(g, i as u16, mem(b)).expect("provide");
     }
@@ -1094,11 +1095,11 @@ fn a_message_receive_lays_out_name_control_and_payload(want: Want) {
 fn a_message_receive_past_an_i32_count_is_refused(want: Want) {
     let a = UdpSocket::bind("127.0.0.1:0").expect("bind");
     a.set_nonblocking(true).expect("nonblocking");
-    let mut page = Box::new(RingPage::ZERO);
+    let page = ring_mem(1);
     let mut bufs = vec![[0u8; 512]; 2];
     let mut q = queue(want);
     // SAFETY: the page outlives the queue.
-    let group = unsafe { q.add_group(page.0.as_mut_ptr().cast(), 2) }.expect("group");
+    let group = unsafe { q.add_group(page.page_ptr(0).cast(), 2) }.expect("group");
     for (bid, buf) in bufs.iter_mut().enumerate() {
         q.provide(group, bid as u16, mem(buf)).expect("provide");
     }
@@ -1364,7 +1365,7 @@ fn a_segmented_send_comes_back_coalesced(want: Want) {
     let rx = UdpSocket::bind("127.0.0.1:0").expect("bind");
     rx.set_nonblocking(true).expect("nonblocking");
     let tx = UdpSocket::bind("127.0.0.1:0").expect("bind");
-    let mut page = Box::new(RingPage::ZERO);
+    let page = ring_mem(1);
     let mut bufs = vec![[0u8; 1024]; 2];
     let mut q = queue(want);
     let mut on = 1i32.to_ne_bytes();
@@ -1376,7 +1377,7 @@ fn a_segmented_send_comes_back_coalesced(want: Want) {
     };
     assert_eq!(one(&mut q, gro, 3).result(), Ok(0));
     // SAFETY: the page outlives the queue.
-    let g = unsafe { q.add_group(page.0.as_mut_ptr().cast(), 2) }.expect("group");
+    let g = unsafe { q.add_group(page.page_ptr(0).cast(), 2) }.expect("group");
     for (i, b) in bufs.iter_mut().enumerate() {
         q.provide(g, i as u16, mem(b)).expect("provide");
     }
@@ -1427,11 +1428,12 @@ fn a_segmented_send_comes_back_coalesced(want: Want) {
 }
 
 fn a_removed_group_frees_its_index(want: Want) {
-    let mut pages = [RingPage::ZERO, RingPage::ZERO];
+    let pages = ring_mem(2);
     let mut q = queue(want);
-    let [a, b] = &mut pages;
+    let first = pages.page_ptr(0).cast();
+    let second = pages.page_ptr(1).cast();
     // SAFETY: the pages outlive the queue.
-    let g = unsafe { q.add_group(a.0.as_mut_ptr().cast(), 4) }.expect("group");
+    let g = unsafe { q.add_group(first, 4) }.expect("group");
     q.remove_group(g).expect("removed");
     assert!(q.remove_group(g).is_err(), "removed once");
     let mut buf = [0u8; 8];
@@ -1440,19 +1442,17 @@ fn a_removed_group_frees_its_index(want: Want) {
         "nothing to offer to"
     );
     // SAFETY: as above.
-    let again = unsafe { q.add_group(b.0.as_mut_ptr().cast(), 4) }.expect("group");
+    let again = unsafe { q.add_group(second, 4) }.expect("group");
     assert_eq!(again, g, "the index is free again");
     for _ in 1..GROUPS {
         // SAFETY: as above, the kernel may share one ring's memory between groups here
         // only because nothing receives into them.
-        unsafe { q.add_group(a.0.as_mut_ptr().cast(), 4) }.expect("room");
+        unsafe { q.add_group(first, 4) }.expect("room");
     }
     // SAFETY: as above.
-    assert!(
-        unsafe { q.add_group(a.0.as_mut_ptr().cast(), 4) }.is_err(),
-        "full"
-    );
+    assert!(unsafe { q.add_group(first, 4) }.is_err(), "full");
     drop(q);
+    drop(pages);
 }
 
 /// `SYNC_FILE_RANGE_WRITE` and `POSIX_FADV_DONTNEED` by Linux's numbers.
@@ -1527,11 +1527,11 @@ fn a_burst_on_a_repeating_receive_comes_in_one_reap(want: Want) {
     let rx = UdpSocket::bind("127.0.0.1:0").expect("bind");
     rx.set_nonblocking(true).expect("nonblocking");
     let tx = UdpSocket::bind("127.0.0.1:0").expect("bind");
-    let mut page = Box::new(RingPage::ZERO);
+    let page = ring_mem(1);
     let mut bufs = vec![[0u8; 64]; 8];
     let mut q = queue(want);
     // SAFETY: the page outlives the queue.
-    let g = unsafe { q.add_group(page.0.as_mut_ptr().cast(), 8) }.expect("group");
+    let g = unsafe { q.add_group(page.page_ptr(0).cast(), 8) }.expect("group");
     for (i, b) in bufs.iter_mut().enumerate() {
         q.provide(g, i as u16, mem(b)).expect("provide");
     }
@@ -1566,6 +1566,7 @@ mod review3;
 mod review4;
 mod review5;
 mod review6;
+mod ring_alignment;
 mod stat_id;
 mod stream_offset;
 mod watch_table;

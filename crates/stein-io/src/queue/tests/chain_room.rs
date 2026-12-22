@@ -114,3 +114,161 @@ fn a_chain_longer_than_the_submission_queue_is_refused_at_the_member_past_it() {
     assert_eq!(q.in_flight(), 0);
     assert!(q.push(Op::Nop, 1).is_ok(), "the queue takes pushes again");
 }
+
+#[test]
+fn behind_entries_exceeding_sq_room_flush_completely_on_submit() {
+    let Some(mut queue) = ring(8) else {
+        return;
+    };
+    let mut keys = Vec::new();
+    for idx in 0..7u64 {
+        queue.link();
+        let key = queue
+            .push(
+                Op::Timeout {
+                    after: Duration::from_secs(30),
+                },
+                idx,
+            )
+            .expect("timeout");
+        keys.push(key);
+    }
+    let apart = queue.push_apart(Op::Nop, 99).expect("apart");
+    for key in &keys {
+        assert!(queue.cancel(*key));
+    }
+    assert_eq!(queue.behind, 8);
+    // Closing the chain adds a nop to fill the 8-entry SQ, then flushes 8 behind entries.
+    queue.submit().expect("submit");
+    assert_eq!(queue.chain, Chain::Closed);
+    assert_eq!(queue.behind, 0);
+    assert!(!queue.unsubmitted());
+
+    let mut seen = Vec::new();
+    assert_eq!(wait(&mut queue, 99, &mut seen).result(), Ok(0));
+    for idx in 0..7u64 {
+        let comp = wait(&mut queue, idx, &mut seen);
+        assert_eq!(comp.result(), Err(Errno::CANCELED));
+    }
+    assert_eq!(queue.in_flight(), 0);
+    assert!(!queue.cancel(apart));
+}
+
+#[test]
+fn overflowed_cq_with_full_chain_and_behind_cancel_drains_without_livelock() {
+    let Some(mut target) = ring(8) else {
+        return;
+    };
+    let Some(mut sender) = ring(64) else {
+        return;
+    };
+    let target_fd = target.as_fd().as_raw_fd();
+    let posted_total = 48u64;
+    for value in 0..posted_total {
+        sender
+            .push(
+                Op::Post {
+                    ring: target_fd,
+                    value,
+                },
+                value,
+            )
+            .expect("post");
+    }
+    sender.submit().expect("submit posts");
+    let mut sender_seen = Vec::new();
+    for value in 0..posted_total {
+        assert_eq!(wait(&mut sender, value, &mut sender_seen).result(), Ok(0));
+    }
+
+    // Fill all 8 SQ entries with an open chain and queue a cancel behind it.
+    let mut keys = Vec::new();
+    for idx in 0..8u64 {
+        target.link();
+        let key = target
+            .push(
+                Op::Timeout {
+                    after: Duration::from_secs(30),
+                },
+                100 + idx,
+            )
+            .expect("timeout");
+        keys.push(key);
+    }
+    assert!(target.cancel(keys[0]));
+
+    match target.submit() {
+        Ok(()) => {
+            assert_eq!(target.chain, Chain::Closed);
+            assert_eq!(target.behind, 0);
+            assert!(!target.unsubmitted());
+        }
+        Err(IoError::Kernel(Errno::BUSY | Errno::AGAIN)) => {
+            assert!(target.unsubmitted());
+            assert!(target.chain == Chain::Broken || target.behind > 0);
+        }
+        Err(other) => panic!("unexpected submit error {other:?}"),
+    }
+
+    // tick must let the caller reap ready CQEs rather than spinning or failing.
+    let mut posted_seen = 0u64;
+    let mut timeouts_seen = 0u64;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while (posted_seen < posted_total || timeouts_seen < 8) && Instant::now() < deadline {
+        target.tick(Some(Duration::from_millis(20))).expect("tick");
+        while let Some(cqe) = target.pop() {
+            if cqe.is_posted() {
+                posted_seen += 1;
+            } else {
+                timeouts_seen += 1;
+            }
+        }
+    }
+    assert_eq!(posted_seen, posted_total);
+    assert_eq!(timeouts_seen, 8);
+    assert_eq!(target.in_flight(), 0);
+}
+
+#[test]
+fn quiesce_drains_overflowed_cq_with_full_chain_and_behind_cancel() {
+    let Some(mut target) = ring(8) else {
+        return;
+    };
+    let Some(mut sender) = ring(64) else {
+        return;
+    };
+    let target_fd = target.as_fd().as_raw_fd();
+    for value in 0..48u64 {
+        sender
+            .push(
+                Op::Post {
+                    ring: target_fd,
+                    value,
+                },
+                value,
+            )
+            .expect("post");
+    }
+    sender.submit().expect("submit posts");
+    let mut sender_seen = Vec::new();
+    for value in 0..48u64 {
+        assert_eq!(wait(&mut sender, value, &mut sender_seen).result(), Ok(0));
+    }
+
+    let mut keys = Vec::new();
+    for idx in 0..8u64 {
+        target.link();
+        let key = target
+            .push(
+                Op::Timeout {
+                    after: Duration::from_secs(30),
+                },
+                idx,
+            )
+            .expect("timeout");
+        keys.push(key);
+    }
+    assert!(target.cancel(keys[0]));
+    assert!(target.quiesce(Duration::from_secs(1)));
+    assert_eq!(target.in_flight(), 0);
+}

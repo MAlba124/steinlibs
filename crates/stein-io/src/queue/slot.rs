@@ -9,7 +9,8 @@ use std::time::Instant;
 use io_uring::types::{OpenHow, Timespec};
 use rustix::net::addr::SocketAddrStorage;
 
-use super::{NONE, Op, RingPage};
+use super::{NONE, Op};
+use crate::pinned::PinnedPages;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum State {
@@ -100,6 +101,8 @@ pub(super) struct Slot {
     pub(super) flags: u32,
     /// Readiness timeout deadline.
     pub(super) at: Option<Instant>,
+    /// Position in the readiness timer heap, or `NONE`.
+    pub(super) heap_pos: u32,
     /// Bytes a readiness [`Op::RecvAll`] or whole [`Op::Send`] has moved so far.
     pub(super) progress: u32,
     /// A send linked to the next, which readiness sends whole.
@@ -129,6 +132,7 @@ impl Slot {
             res: 0,
             flags: 0,
             at: None,
+            heap_pos: NONE,
             progress: 0,
             whole: false,
             after_chain: false,
@@ -216,7 +220,8 @@ pub struct Owned {
     pub(super) slots: Box<[Slot]>,
     pub(super) sides: Box<[Side]>,
     pub(super) watches: Box<[Watch]>,
-    pub(super) rings: Box<[RingPage]>,
+    pub(super) rings: PinnedPages,
+    pub(super) timer_heap: Box<[u32]>,
 }
 
 impl Owned {
@@ -233,13 +238,15 @@ impl Owned {
         Owned::with_rings(ops, fds, 0)
     }
 
-    /// With `pages` of ring memory, see [`super::ring_pages`].
+    /// With `pages` runtime OS pages of ring memory aligned to the OS page size,
+    /// see [`super::ring_pages`].
     pub fn with_rings(ops: usize, fds: usize, pages: usize) -> Owned {
         Owned {
             slots: (0..ops).map(|_| Slot::new()).collect(),
             sides: (0..ops).map(|_| Side::new()).collect(),
             watches: vec![Watch::EMPTY; fds].into_boxed_slice(),
-            rings: (0..pages).map(|_| RingPage::ZERO).collect(),
+            rings: PinnedPages::new(pages, super::page_size()),
+            timer_heap: vec![NONE; ops].into_boxed_slice(),
         }
     }
 
@@ -248,8 +255,8 @@ impl Owned {
         self.slots.len()
     }
 
-    /// Ring pages it holds.
+    /// Runtime OS ring pages it holds.
     pub fn ring_pages(&self) -> usize {
-        self.rings.len()
+        self.rings.pages()
     }
 }

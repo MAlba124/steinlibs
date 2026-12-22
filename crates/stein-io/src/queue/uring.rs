@@ -169,20 +169,14 @@ impl Ring {
     /// SQ full, submit to make room and push again. With a chain open only the entries
     /// before it go, since the kernel ends a chain at the end of a submit.
     #[inline(never)]
-    fn queue_full(&mut self, e: &squeue::Entry) -> Result<(), IoError> {
+    fn queue_full(&mut self, entry: &squeue::Entry) -> Result<(), IoError> {
         if self.chained == 0 {
-            loop {
-                match self.ring.submit() {
-                    Ok(_) => break,
-                    Err(err) if err.raw_os_error() == Some(libc::EINTR) => continue,
-                    Err(err) => return Err(errno_of(err)),
-                }
-            }
+            self.submit_once()?;
         } else {
             self.submit_before_chain()?;
         }
         // SAFETY: as in `queue`.
-        unsafe { self.ring.submission().push(e) }.map_err(|_| IoError::OpsFull)
+        unsafe { self.ring.submission().push(entry) }.map_err(|_| IoError::OpsFull)
     }
 
     /// Submit the entries ahead of the open chain. [`IoError::OpsFull`] when the chain alone
@@ -212,19 +206,32 @@ impl Ring {
         }
     }
 
-    /// Submit, and again if deferred task work is pending.
+    /// Single non-waiting submit, retrying on `EINTR`.
+    fn submit_once(&mut self) -> Result<usize, IoError> {
+        retry_submit_intr(&mut self.ring, |ring| ring.submit())
+    }
+
+    /// Submit all queued entries, retrying on `EINTR`, and again if deferred task work is pending.
     pub(super) fn submit(&mut self) -> Result<(), IoError> {
-        for _ in 0..2 {
-            match self.ring.submit() {
-                Ok(_) => {}
-                Err(e) if quiet(&e) => {}
-                Err(e) => return Err(errno_of(e)),
+        drain_sq(
+            &mut self.ring,
+            |ring| ring.submit(),
+            |ring| ring.submission().is_empty(),
+            |ring| ring.submission().taskrun(),
+        )
+    }
+
+    /// Submit queued entries, allowing `EBUSY` or `EAGAIN` when completions are ready to reap.
+    fn submit_or_reap(&mut self) -> Result<(), IoError> {
+        match self.submit() {
+            Ok(()) => Ok(()),
+            Err(IoError::Kernel(Errno::BUSY | Errno::AGAIN))
+                if !self.ring.completion().is_empty() =>
+            {
+                Ok(())
             }
-            if !self.ring.submission().taskrun() {
-                break;
-            }
+            Err(err) => Err(err),
         }
-        Ok(())
     }
 
     pub(super) fn unsubmitted(&mut self) -> bool {
@@ -241,21 +248,23 @@ impl Ring {
 
     pub(super) fn wait(&mut self, timeout: Option<Duration>) -> Result<(), IoError> {
         if !self.ring.completion().is_empty() {
-            return self.submit();
+            return self.submit_or_reap();
         }
-        let r = match timeout {
-            Some(d) => {
-                let ts = Timespec::from(d.min(FOREVER));
-                let args = SubmitArgs::new().timespec(&ts);
+        let waited = match timeout {
+            Some(duration) => {
+                let timespec = Timespec::from(duration.min(FOREVER));
+                let args = SubmitArgs::new().timespec(&timespec);
                 self.ring.submitter().submit_with_args(1, &args)
             }
             None => self.ring.submit_and_wait(1),
         };
-        match r {
-            Ok(_) => Ok(()),
-            Err(e) if quiet(&e) => Ok(()),
-            Err(e) => Err(errno_of(e)),
-        }
+        finish_wait(
+            self,
+            waited,
+            |ring| ring.ring.submission().is_empty(),
+            |ring| ring.ring.completion().is_empty(),
+            |ring| ring.submit_or_reap(),
+        )
     }
 
     pub(super) fn pending(&mut self) -> bool {
@@ -388,9 +397,9 @@ impl Ring {
         entries: u16,
         bgid: u16,
     ) -> Result<(), IoError> {
-        // SAFETY: page aligned and `entries` zeroed records, checked by `Queue::add_group`
-        // or vouched for by its caller. It stays valid while an op can take from it, by
-        // queue ownership for store pages or by `add_group`'s contract.
+        // SAFETY: runtime page aligned and `entries` zeroed records, checked by
+        // `Queue::add_group` or vouched for by its caller. It stays valid while an op can
+        // take from it, by queue ownership for store pages or by `add_group`'s contract.
         unsafe {
             self.ring
                 .submitter()
@@ -790,11 +799,289 @@ fn name(side: &mut super::slot::Side, to: std::net::SocketAddr) -> libc::socklen
     len as libc::socklen_t
 }
 
-fn errno_of(e: std::io::Error) -> IoError {
-    IoError::Kernel(Errno::from_raw_os_error(e.raw_os_error().unwrap_or(5)))
+fn errno_of(err: std::io::Error) -> IoError {
+    IoError::Kernel(Errno::from_raw_os_error(err.raw_os_error().unwrap_or(5)))
 }
 
-/// Benign wait errors. Timeout, signal, full queue.
-fn quiet(e: &std::io::Error) -> bool {
-    matches!(e.raw_os_error(), Some(c) if c == libc::ETIME || c == libc::EINTR || c == libc::EAGAIN || c == libc::EBUSY)
+/// Retry a non-waiting submit on `EINTR`, propagating all other errors.
+#[inline]
+fn retry_submit_intr<Context>(
+    context: &mut Context,
+    mut submit_fn: impl FnMut(&mut Context) -> std::io::Result<usize>,
+) -> Result<usize, IoError> {
+    loop {
+        match submit_fn(context) {
+            Ok(submitted) => return Ok(submitted),
+            Err(err) if err.raw_os_error() == Some(libc::EINTR) => continue,
+            Err(err) => return Err(errno_of(err)),
+        }
+    }
+}
+
+/// Submit until the SQ drains, returning `EAGAIN` on zero progress,
+/// then flush deferred task work once if pending.
+#[inline]
+fn drain_sq<Context>(
+    context: &mut Context,
+    mut submit_fn: impl FnMut(&mut Context) -> std::io::Result<usize>,
+    mut sq_empty: impl FnMut(&mut Context) -> bool,
+    mut taskrun: impl FnMut(&mut Context) -> bool,
+) -> Result<(), IoError> {
+    loop {
+        let submitted = retry_submit_intr(context, &mut submit_fn)?;
+        if sq_empty(context) {
+            break;
+        }
+        if submitted == 0 {
+            return Err(IoError::Kernel(Errno::AGAIN));
+        }
+    }
+    if taskrun(context) {
+        retry_submit_intr(context, &mut submit_fn)?;
+    }
+    Ok(())
+}
+
+/// Handle a blocking `io_uring_enter` result without leaving unsubmitted SQEs
+/// or spinning when the CQ is empty.
+#[inline]
+fn finish_wait<Context>(
+    context: &mut Context,
+    waited: std::io::Result<usize>,
+    mut sq_empty: impl FnMut(&mut Context) -> bool,
+    mut cq_empty: impl FnMut(&mut Context) -> bool,
+    mut submit_or_reap: impl FnMut(&mut Context) -> Result<(), IoError>,
+) -> Result<(), IoError> {
+    match waited {
+        Ok(_) => {
+            if !sq_empty(context) {
+                return submit_or_reap(context);
+            }
+            Ok(())
+        }
+        Err(err) if matches!(err.raw_os_error(), Some(libc::ETIME | libc::EINTR)) => {
+            if !sq_empty(context) {
+                return submit_or_reap(context);
+            }
+            Ok(())
+        }
+        Err(err)
+            if matches!(err.raw_os_error(), Some(libc::EBUSY | libc::EAGAIN))
+                && !cq_empty(context) =>
+        {
+            Ok(())
+        }
+        Err(err) => Err(errno_of(err)),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    struct FakeSubmit {
+        queued: usize,
+        taskrun: bool,
+        calls: usize,
+        outcomes: std::collections::VecDeque<std::io::Result<usize>>,
+    }
+
+    impl FakeSubmit {
+        fn new(queued: usize, taskrun: bool, outcomes: Vec<std::io::Result<usize>>) -> Self {
+            Self {
+                queued,
+                taskrun,
+                calls: 0,
+                outcomes: outcomes.into(),
+            }
+        }
+
+        fn step(&mut self) -> std::io::Result<usize> {
+            self.calls += 1;
+            let outcome = self.outcomes.pop_front().unwrap_or(Ok(0));
+            if let Ok(submitted) = outcome {
+                if self.queued == 0 {
+                    self.taskrun = false;
+                }
+                self.queued = self.queued.saturating_sub(submitted);
+            }
+            outcome
+        }
+    }
+
+    #[test]
+    fn submit_retries_eintr_until_sq_drains() {
+        let mut fake = FakeSubmit::new(
+            3,
+            false,
+            vec![
+                Err(std::io::Error::from_raw_os_error(libc::EINTR)),
+                Err(std::io::Error::from_raw_os_error(libc::EINTR)),
+                Ok(3),
+            ],
+        );
+        let result = drain_sq(
+            &mut fake,
+            FakeSubmit::step,
+            |state| state.queued == 0,
+            |state| state.taskrun,
+        );
+        assert!(result.is_ok());
+        assert_eq!(fake.calls, 3);
+        assert_eq!(fake.queued, 0);
+    }
+
+    #[test]
+    fn submit_propagates_ebusy_and_eagain_without_swallowing() {
+        for (raw_err, expected) in [(libc::EBUSY, Errno::BUSY), (libc::EAGAIN, Errno::AGAIN)] {
+            let mut fake = FakeSubmit::new(
+                2,
+                false,
+                vec![Err(std::io::Error::from_raw_os_error(raw_err))],
+            );
+            let result = drain_sq(
+                &mut fake,
+                FakeSubmit::step,
+                |state| state.queued == 0,
+                |state| state.taskrun,
+            );
+            assert!(matches!(result, Err(IoError::Kernel(errno)) if errno == expected));
+            assert_eq!(fake.calls, 1);
+            assert_eq!(fake.queued, 2);
+        }
+    }
+
+    #[test]
+    fn submit_zero_progress_returns_eagain_instead_of_spinning() {
+        let mut fake = FakeSubmit::new(2, false, vec![Ok(0), Ok(0)]);
+        let result = drain_sq(
+            &mut fake,
+            FakeSubmit::step,
+            |state| state.queued == 0,
+            |state| state.taskrun,
+        );
+        assert!(matches!(result, Err(IoError::Kernel(Errno::AGAIN))));
+        assert_eq!(fake.calls, 1);
+        assert_eq!(fake.queued, 2);
+    }
+
+    #[test]
+    fn submit_partial_drain_and_taskrun_retry_eintr() {
+        let mut fake = FakeSubmit::new(
+            5,
+            true,
+            vec![
+                Ok(2),
+                Err(std::io::Error::from_raw_os_error(libc::EINTR)),
+                Ok(3),
+                Err(std::io::Error::from_raw_os_error(libc::EINTR)),
+                Ok(0),
+            ],
+        );
+        let result = drain_sq(
+            &mut fake,
+            FakeSubmit::step,
+            |state| state.queued == 0,
+            |state| state.taskrun,
+        );
+        assert!(result.is_ok());
+        assert_eq!(fake.calls, 5);
+        assert_eq!(fake.queued, 0);
+        assert!(!fake.taskrun);
+    }
+
+    #[test]
+    fn wait_eintr_flushes_only_when_sq_still_has_entries() {
+        struct WaitState {
+            sq_empty: bool,
+            cq_empty: bool,
+            flushed: usize,
+        }
+
+        let mut pending = WaitState {
+            sq_empty: false,
+            cq_empty: true,
+            flushed: 0,
+        };
+        let result = finish_wait(
+            &mut pending,
+            Err(std::io::Error::from_raw_os_error(libc::EINTR)),
+            |state| state.sq_empty,
+            |state| state.cq_empty,
+            |state| {
+                state.flushed += 1;
+                state.sq_empty = true;
+                Ok(())
+            },
+        );
+        assert!(result.is_ok());
+        assert_eq!(pending.flushed, 1);
+        assert!(pending.sq_empty);
+
+        let mut submitted = WaitState {
+            sq_empty: true,
+            cq_empty: true,
+            flushed: 0,
+        };
+        let result = finish_wait(
+            &mut submitted,
+            Err(std::io::Error::from_raw_os_error(libc::EINTR)),
+            |state| state.sq_empty,
+            |state| state.cq_empty,
+            |state| {
+                state.flushed += 1;
+                Ok(())
+            },
+        );
+        assert!(result.is_ok());
+        assert_eq!(submitted.flushed, 0);
+    }
+
+    #[test]
+    fn wait_backpressure_allows_reap_only_when_cq_non_empty() {
+        for (raw_err, expected) in [(libc::EBUSY, Errno::BUSY), (libc::EAGAIN, Errno::AGAIN)] {
+            let mut ready = false;
+            let ok_result = finish_wait(
+                &mut ready,
+                Err(std::io::Error::from_raw_os_error(raw_err)),
+                |_| true,
+                |cq_empty| *cq_empty,
+                |_| Ok(()),
+            );
+            assert!(ok_result.is_ok());
+
+            let mut empty = true;
+            let err_result = finish_wait(
+                &mut empty,
+                Err(std::io::Error::from_raw_os_error(raw_err)),
+                |_| true,
+                |cq_empty| *cq_empty,
+                |_| Ok(()),
+            );
+            assert!(matches!(err_result, Err(IoError::Kernel(errno)) if errno == expected));
+        }
+    }
+
+    #[test]
+    fn wait_propagates_fatal_errors_and_accepts_etime() {
+        let mut ignored = ();
+        let etime_result = finish_wait(
+            &mut ignored,
+            Err(std::io::Error::from_raw_os_error(libc::ETIME)),
+            |_| true,
+            |_| true,
+            |_| Ok(()),
+        );
+        assert!(etime_result.is_ok());
+
+        let fatal_result = finish_wait(
+            &mut ignored,
+            Err(std::io::Error::from_raw_os_error(libc::EBADF)),
+            |_| true,
+            |_| false,
+            |_| Ok(()),
+        );
+        assert!(matches!(fatal_result, Err(IoError::Kernel(Errno::BADF))));
+    }
 }
