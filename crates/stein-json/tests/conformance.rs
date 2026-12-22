@@ -2,51 +2,89 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use stein_json::{ErrorKind, MAX_DEPTH, Node, ROOT, count, parse, write};
+use stein_json::{ErrorKind, Kind, MAX_DEPTH, Node, ROOT, count, parse, write};
 
+/// The nodes of `src`, or its error, on which every entry point must agree.
 fn parse_owned(src: &[u8]) -> Result<Vec<Node>, stein_json::JsonError> {
-    let needed = count(src)?;
-    let mut nodes = vec![Node::EMPTY; needed.max(1)];
-    let doc = parse(src, &mut nodes)?;
-    let len = doc.nodes().len();
-    assert_eq!(len, needed);
-    nodes.truncate(len);
-    Ok(nodes)
+    // One node takes a byte at least, so the table never runs out.
+    let mut nodes = vec![Node::EMPTY; src.len() + 1];
+    let parsed = parse(src, &mut nodes).map(|doc| doc.nodes().to_vec());
+    assert_eq!(count(src), parsed.as_ref().map(Vec::len).map_err(|e| *e));
+    #[cfg(feature = "alloc")]
+    {
+        let mut grown = Vec::new();
+        let by_vec = stein_json::parse_vec(src, &mut grown).map(|doc| doc.nodes().to_vec());
+        assert_eq!(by_vec, parsed, "parse_vec differs on {src:?}");
+    }
+    parsed
 }
 
 #[test]
 fn rfc8259_valid_scalars_escapes_and_surrogates() {
-    let valid_docs: &[&[u8]] = &[
-        b"null",
-        b"true",
-        b"false",
-        b"0",
-        b"-0",
-        b"0.0",
-        b"-0.0",
-        b"0e0",
-        b"0e+0",
-        b"0e-0",
-        b"1.00",
-        b"1e00",
-        b"1E+007",
-        b"-1234567890.0987654321e-42",
-        b"\"\"",
-        b"\"\\u0000\"",
-        b"\"\\b\\f\\n\\r\\t\\/\\\\\\\"\"",
-        b"\"\x7f\"",
-        b"\"\\ud800\\udc00\"",
-        b"\"\\uDBFF\\uDFFF\"",
-        b"\"\\uD83D\\ude00\"",
-        b"\"\\ufffe\\uFFFF\"",
-        b" \t\r\n{\t\r\n }\t\r\n",
-        b" \t\r\n[\t\r\n ]\t\r\n",
-        b"{\"a\":1,\"a\":2}",
-        b"[[],{},\"\",0,true,false,null]",
+    let scalars: &[(&[u8], Kind)] = &[
+        (b"null", Kind::Null),
+        (b"true", Kind::True),
+        (b"false", Kind::False),
+        (b"0", Kind::Number),
+        (b"-0", Kind::Number),
+        (b"0.0", Kind::Number),
+        (b"-0.0", Kind::Number),
+        (b"0e0", Kind::Number),
+        (b"0e+0", Kind::Number),
+        (b"0e-0", Kind::Number),
+        (b"1.00", Kind::Number),
+        (b"1e00", Kind::Number),
+        (b"1E+007", Kind::Number),
+        (b"-1234567890.0987654321e-42", Kind::Number),
+        (b"\"\"", Kind::String),
+        (b"\"\\u0000\"", Kind::String),
     ];
-    for sample in valid_docs {
-        assert!(parse_owned(sample).is_ok(), "expected valid: {sample:?}");
+    for (sample, kind) in scalars {
+        // Alone, in space, and as an element, where numbers take another path.
+        let wrapped: [(Vec<u8>, usize); 3] = [
+            (sample.to_vec(), 0),
+            ([b" \t\r\n", *sample, b" \t\r\n"].concat(), 0),
+            ([b"[", *sample, b" , ", *sample, b"]"].concat(), 2),
+        ];
+        for (src, index) in &wrapped {
+            let mut nodes = [Node::EMPTY; 3];
+            let doc = parse(src, &mut nodes).unwrap();
+            assert_eq!(doc.nodes(), parse_owned(src).unwrap());
+            assert_eq!(doc.nodes().len(), index + 1, "{src:?}");
+            let node = *index as u32;
+            assert_eq!(doc.kind(node), Some(*kind), "{src:?}");
+            assert_eq!(doc.raw(node), *sample, "{src:?}");
+        }
     }
+
+    let empty_object = parse_owned(b" \t\r\n{\t\r\n }\t\r\n").unwrap();
+    let empty_array = parse_owned(b" \t\r\n[\t\r\n ]\t\r\n").unwrap();
+    assert_eq!(
+        (empty_object.len(), empty_object[0].kind()),
+        (1, Kind::Object)
+    );
+    assert_eq!((empty_array.len(), empty_array[0].kind()), (1, Kind::Array));
+    let kinds = |src: &[u8]| -> Vec<Kind> {
+        parse_owned(src)
+            .unwrap()
+            .iter()
+            .map(|node| node.kind())
+            .collect()
+    };
+    assert_eq!(
+        kinds(b"[[],{},\"\",0,true,false,null]"),
+        [
+            Kind::Array,
+            Kind::Array,
+            Kind::Object,
+            Kind::String,
+            Kind::Number,
+            Kind::True,
+            Kind::False,
+            Kind::Null
+        ]
+    );
+    assert_eq!(kinds(b"{\"a\":1,\"a\":2}").len(), 5);
 
     let cases: &[(&[u8], &str)] = &[
         (b"\"\\u0000\"", "\0"),
@@ -94,12 +132,50 @@ fn rfc8259_invalid_whitespace_bom_and_punctuation() {
         (b"NaN", ErrorKind::BadByte),
         (b"Infinity", ErrorKind::BadByte),
         (b"-Infinity", ErrorKind::BadNumber),
+        (b"trve", ErrorKind::BadLiteral),
+        (b"[falsy]", ErrorKind::BadLiteral),
+        (b"nul1", ErrorKind::BadLiteral),
         (b"TRUE", ErrorKind::BadByte),
         (b"NULL", ErrorKind::BadByte),
     ];
     for (sample, expected_kind) in invalid_docs {
         let err = parse_owned(sample).unwrap_err();
         assert_eq!(err.kind(), *expected_kind, "sample={sample:?}");
+    }
+}
+
+#[test]
+fn rfc8259_mismatched_and_unclosed_brackets() {
+    let broken: &[(&[u8], ErrorKind, u32)] = &[
+        (b"]", ErrorKind::BadByte, 0),
+        (b"}", ErrorKind::BadByte, 0),
+        (b"[}", ErrorKind::BadByte, 1),
+        (b"[1}", ErrorKind::BadByte, 2),
+        (b"{]", ErrorKind::BadKey, 1),
+        (b"{\"a\":1]", ErrorKind::BadByte, 6),
+        (b"[{\"a\":[1}]", ErrorKind::BadByte, 8),
+        (b"[[1]}", ErrorKind::BadByte, 4),
+        (b"{\"a\":{}]", ErrorKind::BadByte, 7),
+        (b"[1]]", ErrorKind::Trailing, 3),
+        (b"{}}", ErrorKind::Trailing, 2),
+        (b"[", ErrorKind::Truncated, 1),
+        (b"[ ", ErrorKind::Truncated, 2),
+        (b"[1", ErrorKind::Truncated, 2),
+        (b"[1,", ErrorKind::Truncated, 3),
+        (b"[[1]", ErrorKind::Truncated, 4),
+        (b"{\"a\":1", ErrorKind::Truncated, 6),
+        (b"{\"a\":", ErrorKind::Truncated, 5),
+        (b"{\"a\":{}", ErrorKind::Truncated, 7),
+    ];
+    for (sample, kind, at) in broken {
+        let err = parse_owned(sample).unwrap_err();
+        assert_eq!((err.kind(), err.at()), (*kind, *at), "sample={sample:?}");
+    }
+
+    let whole: &[u8] = br#"{"key":[1,-2.5e3,"a\u00e9\n",{"in":[true,false,null]},[]],"z":{}}"#;
+    assert!(parse_owned(whole).is_ok());
+    for cut in 0..whole.len() {
+        assert!(parse_owned(&whole[..cut]).is_err(), "cut at {cut} parsed");
     }
 }
 
@@ -159,10 +235,12 @@ fn rfc8259_invalid_strings_escapes_and_utf8() {
     ];
     for sample in bad_escapes {
         let err = parse_owned(sample).unwrap_err();
-        assert!(
-            matches!(err.kind(), ErrorKind::BadEscape | ErrorKind::Truncated),
-            "sample={sample:?}, err={err:?}"
-        );
+        // An escaped quote closes nothing, so that one runs off the end.
+        let want = match *sample {
+            b"\"\\\"" => ErrorKind::Truncated,
+            _ => ErrorKind::BadEscape,
+        };
+        assert_eq!(err.kind(), want, "sample={sample:?}");
     }
 
     let bad_utf8: &[(&[u8], u32)] = &[
@@ -230,29 +308,46 @@ fn digit_runs_simd_lane_boundaries_and_bad_tokens() {
         assert_eq!(*val, idx as u32);
     }
 
-    // Place valid and invalid tokens at every offset across the 32-byte SIMD block.
-    for prefix_count in 0..20usize {
-        let mut prefix = String::from("[");
-        for item in 0..prefix_count {
-            if item > 0 {
-                prefix.push(',');
-            }
-            prefix.push_str(&format!("{}", item % 10));
+    // Every byte offset of a token within a 32 byte block, twice over. Two digits in the
+    // first number move the rest to the other parity.
+    for offset in 0..64usize {
+        let mut prefix = String::new();
+        if offset % 2 == 1 {
+            prefix.push_str("10,");
         }
-        if prefix_count > 0 {
-            prefix.push(',');
+        while prefix.len() < offset {
+            prefix.push_str(&format!("{},", prefix.len() % 10));
         }
-        let suffix = ",1,2,3,4,5,6,7,8,9,0,1,2,3,4,5,6,7,8,9]";
+        // An offset of one has no room for a number and its comma.
+        if prefix.len() != offset {
+            continue;
+        }
+        let before: Vec<&str> = prefix.split_terminator(',').collect();
+        let after = [
+            "1", "23", "3", "4", "5", "678", "7", "8", "9", "0", "1", "2", "3", "4",
+        ];
 
         for valid_mid in ["0", "42", "-7", "0.5", "1e2", "4294967295", "4294967296"] {
-            let input = format!("{prefix}{valid_mid}{suffix}");
-            assert!(parse_owned(input.as_bytes()).is_ok(), "input={input}");
+            let input = format!("[{prefix}{valid_mid},{}]", after.join(","));
+            assert_numbers(&input, &[&before[..], &[valid_mid], &after].concat());
         }
         for invalid_mid in ["00", "01", "09", "-01", "1.", "1e", "1a", "", ","] {
-            let input = format!("{prefix}{invalid_mid}{suffix}");
+            let input = format!("[{prefix}{invalid_mid},{}]", after.join(","));
             assert!(parse_owned(input.as_bytes()).is_err(), "input={input}");
         }
     }
+}
+
+/// `input` is an array of exactly the numbers in `want`, as written.
+fn assert_numbers(input: &str, want: &[&str]) {
+    let mut nodes = parse_owned(input.as_bytes()).unwrap();
+    let doc = parse(input.as_bytes(), &mut nodes).unwrap();
+    assert_eq!(doc.len(ROOT), want.len(), "input={input}");
+    let read: Vec<&str> = doc
+        .children(ROOT)
+        .map(|index| doc.number(index).unwrap())
+        .collect();
+    assert_eq!(read, want, "input={input}");
 }
 
 #[test]
