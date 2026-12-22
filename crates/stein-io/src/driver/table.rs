@@ -261,6 +261,11 @@ impl Table {
         self.active as usize
     }
 
+    #[cfg(test)]
+    pub(super) fn quarantined(&self) -> usize {
+        self.quarantined as usize
+    }
+
     pub(super) fn in_flight(&self) -> usize {
         (self.active - self.retired_done) as usize
     }
