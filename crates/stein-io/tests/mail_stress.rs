@@ -58,7 +58,21 @@ fn pump(driver: &mut Io) -> Option<Completion> {
     }
 }
 
+/// Post and wait for it. The driver must have nothing else to deliver.
 fn post_sync(driver: &mut Io, peer: Peer, value: u64) -> Result<u32, Errno> {
+    let mut inbox = Vec::new();
+    let result = post_keeping(driver, peer, value, &mut inbox);
+    assert!(inbox.is_empty(), "unexpected messages {inbox:?}");
+    result
+}
+
+/// Post and wait for it. Messages that come meanwhile go to `inbox`.
+fn post_keeping(
+    driver: &mut Io,
+    peer: Peer,
+    value: u64,
+    inbox: &mut Vec<u64>,
+) -> Result<u32, Errno> {
     let post_id = driver.post(peer, value).expect("post submit");
     let started = Instant::now();
     loop {
@@ -68,6 +82,8 @@ fn post_sync(driver: &mut Io, peer: Peer, value: u64) -> Result<u32, Errno> {
                 assert!(completion.is_final());
                 return completion.result;
             }
+            assert_eq!(completion.kind, Kind::Msg, "unexpected {completion:?}");
+            inbox.push(completion.value().expect("msg value"));
         }
         assert!(started.elapsed() < DEADLINE, "post completion timed out");
         driver
@@ -204,13 +220,21 @@ fn run_token_ring(kind: DriverKind) {
                 .send(driver.mailbox().expect("mailbox"))
                 .expect("box");
             let next_peer = driver.peer(peer_rx.recv().expect("next mailbox"));
+            // The token can come round before its own post completes here.
+            let mut inbox = Vec::new();
             if node_idx == 0 {
-                post_with_retry(&mut driver, next_peer, 1);
+                let sent = post_keeping(&mut driver, next_peer, 1, &mut inbox);
+                assert_eq!(sent, Ok(0));
             }
             for _ in 0..LAPS {
-                let token = take_messages(&mut driver, 1)[0];
+                let token = match inbox.pop() {
+                    Some(token) => token,
+                    None => take_messages(&mut driver, 1)[0],
+                };
+                assert!(inbox.is_empty(), "more than one token");
                 if token < TOTAL_HOPS {
-                    post_with_retry(&mut driver, next_peer, token + 1);
+                    let sent = post_keeping(&mut driver, next_peer, token + 1, &mut inbox);
+                    assert_eq!(sent, Ok(0));
                 } else {
                     assert_eq!(node_idx, 0);
                     assert_eq!(token, TOTAL_HOPS);
@@ -431,19 +455,27 @@ fn check_waker_stress(kind: DriverKind) {
         .expect("post-coalesce tick");
     assert!(driver.next_completion().is_none(), "extra coalesced wake");
 
-    let produced = Arc::new(AtomicUsize::new(0));
+    // Each producer waits until a wake made the consumer look at its item, so one lost
+    // wake stops it for good.
+    let made: Arc<[AtomicUsize; PRODUCERS]> = Arc::default();
+    let seen: Arc<[AtomicUsize; PRODUCERS]> = Arc::default();
+    let gave_up = Arc::new(AtomicBool::new(false));
     let barrier = Arc::new(Barrier::new(PRODUCERS + 1));
     let mut threads = Vec::with_capacity(PRODUCERS);
-    for _ in 0..PRODUCERS {
+    for lane in 0..PRODUCERS {
         let producer_waker = waker.clone();
-        let counter = Arc::clone(&produced);
+        let (made, seen) = (Arc::clone(&made), Arc::clone(&seen));
+        let gave_up = Arc::clone(&gave_up);
         let start_barrier = Arc::clone(&barrier);
         threads.push(thread::spawn(move || {
             start_barrier.wait();
-            for item_idx in 0..ITEMS_PER_PRODUCER {
-                counter.fetch_add(1, Ordering::Release);
+            for item in 1..=ITEMS_PER_PRODUCER {
+                made[lane].store(item, Ordering::Release);
                 producer_waker.wake();
-                if item_idx % 64 == 0 {
+                while seen[lane].load(Ordering::Acquire) < item {
+                    if gave_up.load(Ordering::Relaxed) {
+                        return;
+                    }
                     thread::yield_now();
                 }
             }
@@ -451,19 +483,30 @@ fn check_waker_stress(kind: DriverKind) {
     }
 
     barrier.wait();
-    let started = Instant::now();
-    while produced.load(Ordering::Acquire) < TOTAL_ITEMS {
-        assert!(
-            started.elapsed() < DEADLINE,
-            "{kind:?} lost wake at {}/{TOTAL_ITEMS}",
-            produced.load(Ordering::Acquire)
-        );
-        driver
-            .tick(Some(Duration::from_secs(2)))
-            .expect("consumer tick");
+    let mut total_seen = 0;
+    let mut last_wake = Instant::now();
+    while total_seen < TOTAL_ITEMS {
+        driver.tick(Some(DEADLINE)).expect("consumer tick");
+        let mut woken = false;
         while let Some(completion) = driver.next_completion() {
             assert_eq!(completion.kind, Kind::Wake);
             assert_eq!(completion.result, Ok(0));
+            woken = true;
+        }
+        if !woken {
+            // A tick may return with nothing, but not for this long.
+            if last_wake.elapsed() < DEADLINE {
+                continue;
+            }
+            gave_up.store(true, Ordering::Relaxed);
+            panic!("{kind:?} lost a wake at {total_seen}/{TOTAL_ITEMS}");
+        }
+        last_wake = Instant::now();
+        total_seen = 0;
+        for (made, seen) in made.iter().zip(seen.iter()) {
+            let item = made.load(Ordering::Acquire);
+            seen.store(item, Ordering::Release);
+            total_seen += item;
         }
     }
     for handle in threads {
