@@ -14,7 +14,7 @@ fn queued(io: &mut Io) {
 }
 
 /// Reap queue completions directly until one for `user` comes, so the driver never sees it.
-fn intercept(io: &mut Io, user: u64) -> Cqe {
+pub(super) fn intercept(io: &mut Io, user: u64) -> Cqe {
     let start = Instant::now();
     loop {
         let mut got = [Cqe::EMPTY; 16];
@@ -28,7 +28,7 @@ fn intercept(io: &mut Io, user: u64) -> Cqe {
 }
 
 /// Fill every queue slot with a long timeout the driver ignores. Returns their keys.
-fn fill_queue(io: &mut Io) -> Vec<queue::Key> {
+pub(super) fn fill_queue(io: &mut Io) -> Vec<queue::Key> {
     let mut keys = Vec::new();
     let hour = queue::Op::Timeout {
         after: Duration::from_secs(3600),
@@ -42,7 +42,7 @@ fn fill_queue(io: &mut Io) -> Vec<queue::Key> {
 }
 
 /// Cancel the filler timeouts and wait until their slots are free.
-fn empty_queue(io: &mut Io, keys: Vec<queue::Key>) {
+pub(super) fn empty_queue(io: &mut Io, keys: Vec<queue::Key>) {
     let n = keys.len();
     for k in keys {
         io.q.cancel(k);

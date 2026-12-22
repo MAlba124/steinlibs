@@ -867,7 +867,8 @@ impl Queue {
     }
 
     /// Readable when [`Queue::tick`] has work. On the readiness backends timeouts are not behind it,
-    /// see [`Queue::next_deadline`].
+    /// see [`Queue::next_deadline`]. Call [`Queue::submit`] before waiting on it, which also
+    /// makes it readable for completions that are already waiting.
     ///
     /// On the ring this is the ring fd. Whoever holds a dup of it can post any completion
     /// with `MSG_RING` from raw `io_uring` code, a forged final one included, which would
@@ -1395,14 +1396,18 @@ impl Queue {
         asked
     }
 
-    /// Submit without waiting, ending a [`Queue::link`] chain left open. On `epoll` a
-    /// zero-timeout poll.
+    /// Submit without waiting, ending a [`Queue::link`] chain left open. The readiness
+    /// backends have nothing to submit and look at no descriptor, only a tick does, but
+    /// completions already waiting make [`Queue::as_fd`] readable.
     pub fn submit(&mut self) -> Result<(), IoError> {
         self.close_chain()?;
         match &mut self.engine {
             #[cfg(uring)]
             Engine::Uring(ring) => ring.submit(),
-            Engine::Ready(_) => self.tick_ready(Some(Duration::ZERO)),
+            Engine::Ready(_) => {
+                self.signal_waiting();
+                Ok(())
+            }
         }
     }
 

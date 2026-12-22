@@ -596,6 +596,17 @@ impl Queue {
         }
     }
 
+    /// Make the poller readable while completions or retries wait, as their edges are
+    /// spent. The next tick sees the timer expired and arms it for the earliest deadline.
+    pub(super) fn signal_waiting(&self) {
+        if self.done.is_empty() && self.retry.is_empty() {
+            return;
+        }
+        if let Some(poller) = self.poller() {
+            poller.arm(Some(Instant::now()));
+        }
+    }
+
     /// Fire due timeouts earliest first and clear the poller's timer.
     fn fire_timers(&mut self, fired: bool) {
         let expired = fired && self.poller().is_some_and(|poller| poller.expired());

@@ -233,7 +233,8 @@ impl Io {
         self.q.backend()
     }
 
-    /// Readable exactly when [`Io::tick`] has work. For embedding in another event loop.
+    /// Readable when [`Io::tick`] has work, for embedding in another event loop. Before each
+    /// wait on it call [`Io::flush`], then take what [`Io::next_completion`] still has.
     /// On a ring it is the ring fd, so do not hand a dup of it to untrusted code, see
     /// [`Io::mailbox`].
     pub fn as_fd(&self) -> BorrowedFd<'_> {
@@ -600,7 +601,8 @@ impl Io {
     }
 
     /// Submit queued work without waiting.
-    /// Required before waiting on [`Io::as_fd`] yourself, or the wait hangs on unsubmitted work.
+    /// Required before waiting on [`Io::as_fd`] yourself, or the wait hangs on unsubmitted work
+    /// or, on a readiness backend, on completions the queue already holds.
     pub fn flush(&mut self) -> Result<(), IoError> {
         self.retry_own_rearms();
         self.q.submit()

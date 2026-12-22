@@ -1485,6 +1485,7 @@ fn a_unix_socket_nobody_listens_on_is_refused() {
 
 mod chained_post;
 mod disk;
+mod embed;
 mod mail;
 mod open2;
 mod path_bytes;
