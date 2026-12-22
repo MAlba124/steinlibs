@@ -77,6 +77,10 @@ name = "differential"
 required-features = ["driver"]
 
 [[test]]
+name = "parity"
+required-features = ["driver"]
+
+[[test]]
 name = "mail_stress"
 required-features = ["driver"]
 
