@@ -7,38 +7,34 @@ use std::ptr::NonNull;
 
 use stein_arena::{Arena, ArenaError, Bump};
 
+/// Miri under Stacked Borrows fails this when a grow returns the narrowed pointer it was
+/// given. A plain run cannot tell.
 #[test]
-fn safe_boxed_slice_into_vec_grow_in_place() {
+fn a_vec_rebuilt_from_a_leaked_slice_grows_past_the_borrow() {
     let bump = Bump::reserve(4096).unwrap();
     let mut vec: Vec<u8, &Bump> = Vec::with_capacity_in(16, &bump);
     vec.extend_from_slice(&[0x77u8; 16]);
-    let boxed: Box<[u8], &Bump> = vec.into_boxed_slice();
-    let mut vec_again: Vec<u8, &Bump> = boxed.into_vec();
-    vec_again.push(0x88);
-    assert_eq!(vec_again.len(), 17);
-    assert_eq!(vec_again[16], 0x88);
+    let narrowed: &mut [u8] = vec.leak();
+    // SAFETY: the pointer, length, capacity and allocator are those of the leaked vec.
+    let mut rebuilt = unsafe { Vec::from_raw_parts_in(narrowed.as_mut_ptr(), 16, 16, &bump) };
+    rebuilt.push(0x88);
+    assert_eq!(rebuilt[..16], [0x77u8; 16]);
+    assert_eq!(rebuilt[16], 0x88);
 }
 
+/// The shrink counterpart, the block grows again after it.
 #[test]
-fn allocator_grow_from_narrowed_box_provenance() {
+fn a_shrunk_block_can_grow_back() {
     let bump = Bump::reserve(4096).unwrap();
-    let mut boxed: Box<[u8; 16], &Bump> = Box::new_in([0x11u8; 16], &bump);
-    boxed[0] = 0x33;
-    let old_layout = Layout::new::<[u8; 16]>();
-    let new_layout = Layout::new::<[u8; 32]>();
-    let (raw_ptr, alloc_ref) = Box::into_raw_with_allocator(boxed);
-    let ptr = NonNull::new(raw_ptr.cast::<u8>()).unwrap();
-    // SAFETY: `ptr` came from `alloc_ref` with `old_layout`, `new_layout` is larger.
-    let grown = unsafe { alloc_ref.grow(ptr, old_layout, new_layout) }.unwrap();
-    assert_eq!(grown.len(), 32);
-    // SAFETY: `grown` is a live 32-byte allocation owned exclusively here.
-    let slice = unsafe { core::slice::from_raw_parts_mut(grown.cast::<u8>().as_ptr(), 32) };
-    assert_eq!(slice[0], 0x33);
-    assert!(slice[1..16].iter().all(|byte| *byte == 0x11));
-    slice[16..32].fill(0x22);
-    assert!(slice[16..32].iter().all(|byte| *byte == 0x22));
-    // SAFETY: `grown` matches `new_layout` and is not used again.
-    unsafe { alloc_ref.deallocate(grown.cast(), new_layout) };
+    let mut vec: Vec<u8, &Bump> = Vec::with_capacity_in(64, &bump);
+    vec.extend_from_slice(&[0x11u8; 16]);
+    let boxed: Box<[u8], &Bump> = vec.into_boxed_slice();
+    assert_eq!(bump.len(), 16);
+    let mut vec_again = boxed.into_vec();
+    vec_again.extend_from_slice(&[0x22u8; 48]);
+    assert_eq!(vec_again[..16], [0x11u8; 16]);
+    assert_eq!(vec_again[16..], [0x22u8; 48]);
+    assert_eq!(bump.len(), vec_again.capacity());
 }
 
 #[test]
