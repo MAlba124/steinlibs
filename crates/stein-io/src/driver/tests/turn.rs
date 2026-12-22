@@ -177,7 +177,7 @@ fn a_stat_asked_after_the_open_landed_is_answered_at_once() {
         let open = io.open(&path_bytes(&p)).expect("open");
         let gone = io.open(b"/definitely/not/here").expect("open");
         turn(&mut io);
-        let landed = |id| io.ops.get(id).is_some_and(|o| o.done);
+        let landed = |id| io.ops.is_retired(id);
         assert!(landed(open) && landed(gone), "{how:?}");
         let stat = io.stat_opened(open).expect("stat");
         let none = io.stat_opened(gone).expect("stat");

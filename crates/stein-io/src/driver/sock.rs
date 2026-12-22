@@ -93,31 +93,31 @@ impl Io {
         Ok(id)
     }
 
-    pub(super) fn done_accept(&mut self, id: OpId, op: Op, c: &Cqe) {
-        if c.res < 0 {
-            return self.retire(id, Err(Errno::from_raw_os_error(-c.res)), None);
+    pub(super) fn done_accept(&mut self, id: OpId, op: Op, stopping: bool, cqe: &Cqe) {
+        if cqe.res < 0 {
+            return self.retire(id, Err(Errno::from_raw_os_error(-cqe.res)), None);
         }
         // SAFETY: fresh from the kernel, nothing else has its number.
-        let new = unsafe { OwnedFd::from_raw_fd(c.res) };
+        let new = unsafe { OwnedFd::from_raw_fd(cqe.res) };
         let fd = new.as_raw_fd();
-        let addr = c.addr.or_else(|| net::peer_addr(&new));
+        let addr = cqe.addr.or_else(|| net::peer_addr(&new));
         self.keep(fd, new);
         if !op.multishot {
             return self.retire_with(id, Ok(fd as u32), None, addr);
         }
         self.deliver_more(id, op, Ok(fd as u32), None, addr);
-        if self.stopped(id, &op) {
+        if self.stopped(id, stopping) {
             return;
         }
         // Single-shot accept, rearmed.
-        let r = self.resubmit(
+        let res = self.resubmit(
             id,
             queue::Op::Accept {
                 fd: raw(op.fd),
                 multi: false,
             },
         );
-        self.resubmit_failed(id, op, r);
+        self.resubmit_failed(id, op, res);
     }
 
     /// Driver supplies the buffer. `repeating` stays armed, multishot on the buffer ring.
@@ -135,78 +135,78 @@ impl Io {
 
     /// Arm a receive, a re-arm on the driver's own behalf with `own`.
     pub(super) fn arm_recv(&mut self, id: OpId, fd: RawFd, own: bool) -> Result<(), IoError> {
-        let repeating = self.ops.get(id).is_some_and(|o| o.multishot);
+        let repeating = matches!(
+            self.ops.get(id),
+            Some(SlotState::InFlight { op, .. }) if op.multishot
+        );
         if let Some(group) = self.group.filter(|_| repeating) {
             // Kernel picks a ring buffer on arrival, idle sockets hold none.
             return self.push_op(id, queue::Op::RecvMulti { fd: raw(fd), group }, own);
         }
         let Ok(bid) = self.bufs.take_lent() else {
             // No buffer, rearm when one frees.
-            self.rearm.push(id);
+            self.park_for_rearm(id);
             return Ok(());
         };
-        if let Some(slot) = self.ops.get_mut(id) {
-            slot.buf = Some(bid);
-        }
+        self.ops.set_arena_buf(id, bid);
         let mem = self.buffer(bid, 0, u32::MAX);
         self.push_op(id, queue::Op::Recv { fd: raw(fd), mem }, own)
     }
 
-    pub(super) fn done_recv(&mut self, id: OpId, op: Op, c: &Cqe) {
-        let Some(bid) = op.buf else {
+    pub(super) fn done_recv(&mut self, id: OpId, op: Op, stopping: bool, cqe: &Cqe) {
+        if self.ops.arena_buf(id).is_none() {
             // Kernel picked from the ring.
-            return self.done_selected(id, op, c);
+            return self.done_selected(id, op, stopping, cqe);
+        }
+        if cqe.res < 0 {
+            return self.retire(id, Err(Errno::from_raw_os_error(-cqe.res)), None);
+        }
+        let Some(bid) = self.ops.take_arena_buf(id) else {
+            return;
         };
-        if c.res < 0 {
-            return self.fail_read(id, bid, Errno::from_raw_os_error(-c.res));
-        }
-        let n = c.res as u32;
-        let buf = Some(self.landed(bid, n));
+        let count = cqe.res as u32;
+        let buf = Some(self.landed(bid, count));
         // EOF ends even a repeating receive.
-        if !op.multishot || n == 0 {
-            return self.retire(id, Ok(n), buf);
+        if !op.multishot || count == 0 {
+            return self.retire(id, Ok(count), buf);
         }
-        self.deliver_more(id, op, Ok(n), buf, None);
-        // Delivered buffer is the caller's now, rearm with a fresh one.
-        if let Some(slot) = self.ops.get_mut(id) {
-            slot.buf = None;
-        }
-        if self.stopped(id, &op) {
+        self.deliver_more(id, op, Ok(count), buf, None);
+        if self.stopped(id, stopping) {
             return;
         }
-        let r = self.arm_recv(id, op.fd, true);
-        self.resubmit_failed(id, op, r);
+        let res = self.arm_recv(id, op.fd, true);
+        self.resubmit_failed(id, op, res);
     }
 
     /// Receive on a kernel-picked ring buffer.
-    fn done_selected(&mut self, id: OpId, op: Op, c: &Cqe) {
-        if c.res < 0 {
-            return self.selected_failed(id, op, c);
+    fn done_selected(&mut self, id: OpId, op: Op, stopping: bool, cqe: &Cqe) {
+        if cqe.res < 0 {
+            return self.selected_failed(id, stopping, cqe);
         }
-        let n = c.res as u32;
-        let buf = self.hold(c.buffer(), n);
-        if n == 0 {
+        let count = cqe.res as u32;
+        let buf = self.hold(cqe.buffer(), count);
+        if count == 0 {
             // EOF ends a multishot regardless of the more flag.
             return self.retire(id, Ok(0), buf);
         }
-        self.deliver_more(id, op, Ok(n), buf, None);
-        if !c.more() && !self.stopped(id, &op) {
+        self.deliver_more(id, op, Ok(count), buf, None);
+        if !cqe.more() && !self.stopped(id, stopping) {
             // Kernel ended the multishot, usually ring dry. Rearm.
-            let r = self.arm_recv(id, op.fd, true);
-            self.resubmit_failed(id, op, r);
+            let res = self.arm_recv(id, op.fd, true);
+            self.resubmit_failed(id, op, res);
         }
     }
 
-    fn selected_failed(&mut self, id: OpId, op: Op, c: &Cqe) {
+    fn selected_failed(&mut self, id: OpId, stopping: bool, cqe: &Cqe) {
         // ENOBUFS ends the submission, not the connection. Rearm later.
-        if -c.res == Errno::NOBUFS.raw_os_error() {
-            if self.stopped(id, &op) {
+        if -cqe.res == Errno::NOBUFS.raw_os_error() {
+            if self.stopped(id, stopping) {
                 return;
             }
-            return self.rearm.push(id);
+            return self.park_for_rearm(id);
         }
-        if !c.more() {
-            self.retire(id, Err(Errno::from_raw_os_error(-c.res)), None);
+        if !cqe.more() {
+            self.retire(id, Err(Errno::from_raw_os_error(-cqe.res)), None);
         }
     }
 
@@ -256,34 +256,30 @@ impl Io {
         Ok(id)
     }
 
-    pub(super) fn done_send(&mut self, id: OpId, op: Op, res: i32) {
-        let Some(bid) = op.buf else {
+    pub(super) fn done_send(&mut self, id: OpId, op: Op, stopping: bool, res: i32) {
+        let Some((bid, offset)) = self.ops.arena_buf(id) else {
             return;
         };
         if res < 0 {
-            return self.fail_read(id, bid, Errno::from_raw_os_error(-res));
+            return self.retire(id, Err(Errno::from_raw_os_error(-res)), None);
         }
         let sent = op.sent + res as u32;
         if sent >= op.len || res == 0 {
-            self.free_buf(bid);
             return self.retire(id, Ok(sent), None);
         }
-        if op.stopping {
-            self.free_buf(bid);
+        if stopping {
             return self.retire(id, Err(Errno::CANCELED), None);
         }
         // Short write, submit the rest under the same id.
-        if let Some(slot) = self.ops.get_mut(id) {
-            slot.sent = sent;
-        }
+        self.ops.set_sent(id, sent);
         let mem = self.buffer(bid, sent, op.len - sent);
         let fd = raw(op.fd);
         let rest = match op.kind {
             // Explicit offsets advance, POSITION stays.
-            Kind::Write if op.offset != POSITION => queue::Op::Write {
+            Kind::Write if offset != POSITION => queue::Op::Write {
                 fd,
                 mem,
-                at: op.offset + sent as u64,
+                at: offset + sent as u64,
             },
             Kind::Write => queue::Op::Write {
                 fd,
@@ -292,11 +288,8 @@ impl Io {
             },
             _ => queue::Op::Send { fd, mem },
         };
-        let r = self.resubmit(id, rest);
-        if r.is_err() {
-            self.free_buf(bid);
-        }
-        self.resubmit_failed(id, op, r);
+        let pushed = self.resubmit(id, rest);
+        self.resubmit_failed(id, op, pushed);
     }
 
     /// Send `len` bytes of `data` from `at`, read where they lie, no copy into the arena and
@@ -321,55 +314,44 @@ impl Io {
     ) -> Result<OpId, IoError> {
         // Read once, so every resubmit sends from the same memory.
         let bytes = (*data).as_ref();
-        let (ptr, whole) = (bytes.as_ptr(), bytes.len());
-        let at = at.min(whole);
-        let len = len.min(whole - at).min(u32::MAX as usize) as u32;
+        let whole = bytes.len();
+        let start = at.min(whole);
+        let send_len = len.min(whole - start).min(u32::MAX as usize) as u32;
+        let ptr = bytes[start..start + send_len as usize].as_ptr();
         let mut op = Op::new(Kind::SendShared, fd);
-        (op.offset, op.len) = (at as u64, len);
-        let id = self.insert(op)?;
-        let held = Held {
-            data,
-            ptr,
-            len: whole,
-        };
-        let mem = held_mem(&held, at, len);
-        if let Some(h) = self.held.get_mut(id.slot() as usize) {
-            *h = Some(held);
-        }
+        op.len = send_len;
+        let held = Held { data, ptr };
+        // SAFETY: `ptr` points to `send_len` valid bytes of `held.data`, which moves into
+        // the slot (or `Quarantined` after cancel) and outlives every kernel read.
+        let mem = unsafe { Mem::raw(held.ptr.cast_mut(), send_len as usize) };
+        let id = self.insert_with(op, Payload::Shared(held))?;
         self.submit(id, queue::Op::Send { fd: raw(fd), mem })?;
         Ok(id)
     }
 
-    pub(super) fn done_send_shared(&mut self, id: OpId, op: Op, res: i32) {
+    pub(super) fn done_send_shared(&mut self, id: OpId, op: Op, stopping: bool, res: i32) {
         if res < 0 {
-            self.take_held(id);
             return self.retire(id, Err(Errno::from_raw_os_error(-res)), None);
         }
         let sent = op.sent + res as u32;
         if sent >= op.len || res == 0 {
-            self.take_held(id);
             return self.retire(id, Ok(sent), None);
         }
-        if op.stopping {
-            self.take_held(id);
+        if stopping {
             return self.retire(id, Err(Errno::CANCELED), None);
         }
         // Short write, the rest under the same id from the same memory.
-        let Some(Some(held)) = self.held.get(id.slot() as usize) else {
+        let Some(mem) = self.ops.advance_send_shared(id, sent, op.len - sent) else {
             return self.retire(id, Ok(sent), None);
         };
-        let mem = held_mem(held, op.offset as usize + sent as usize, op.len - sent);
-        if let Some(slot) = self.ops.get_mut(id) {
-            slot.sent = sent;
-        }
-        let r = self.resubmit(
+        let pushed = self.resubmit(
             id,
             queue::Op::Send {
                 fd: raw(op.fd),
                 mem,
             },
         );
-        self.resubmit_failed(id, op, r);
+        self.resubmit_failed(id, op, pushed);
     }
 
     /// [`Io::recv`] with the sender address. Repeating stays armed through empty datagrams.
@@ -387,36 +369,31 @@ impl Io {
 
     pub(super) fn arm_recvfrom(&mut self, id: OpId, fd: RawFd, own: bool) -> Result<(), IoError> {
         let Ok(bid) = self.bufs.take_lent() else {
-            self.rearm.push(id);
+            self.park_for_rearm(id);
             return Ok(());
         };
-        if let Some(slot) = self.ops.get_mut(id) {
-            slot.buf = Some(bid);
-        }
+        self.ops.set_arena_buf(id, bid);
         let mem = self.buffer(bid, 0, u32::MAX);
         self.push_op(id, queue::Op::RecvFrom { fd: raw(fd), mem }, own)
     }
 
-    pub(super) fn done_recvfrom(&mut self, id: OpId, op: Op, c: &Cqe) {
-        let Some(bid) = op.buf else {
+    pub(super) fn done_recvfrom(&mut self, id: OpId, op: Op, stopping: bool, cqe: &Cqe) {
+        if cqe.res < 0 {
+            return self.retire(id, Err(Errno::from_raw_os_error(-cqe.res)), None);
+        }
+        let Some(bid) = self.ops.take_arena_buf(id) else {
             return;
         };
-        if c.res < 0 {
-            return self.fail_read(id, bid, Errno::from_raw_os_error(-c.res));
-        }
-        let buf = Some(self.landed(bid, c.res as u32));
+        let buf = Some(self.landed(bid, cqe.res as u32));
         if !op.multishot {
-            return self.retire_with(id, Ok(c.res as u32), buf, c.addr);
+            return self.retire_with(id, Ok(cqe.res as u32), buf, cqe.addr);
         }
-        self.deliver_more(id, op, Ok(c.res as u32), buf, c.addr);
-        if let Some(slot) = self.ops.get_mut(id) {
-            slot.buf = None;
-        }
-        if self.stopped(id, &op) {
+        self.deliver_more(id, op, Ok(cqe.res as u32), buf, cqe.addr);
+        if self.stopped(id, stopping) {
             return;
         }
-        let r = self.arm_recvfrom(id, op.fd, true);
-        self.resubmit_failed(id, op, r);
+        let res = self.arm_recvfrom(id, op.fd, true);
+        self.resubmit_failed(id, op, res);
     }
 
     /// One datagram. Driver owns `buf` as for [`Io::send`].
@@ -451,17 +428,6 @@ impl Io {
             },
         )?;
         Ok(id)
-    }
-
-    pub(super) fn done_sendto(&mut self, id: OpId, op: Op, res: i32) {
-        let Some(bid) = op.buf else {
-            return;
-        };
-        if res < 0 {
-            return self.fail_read(id, bid, Errno::from_raw_os_error(-res));
-        }
-        self.free_buf(bid);
-        self.retire(id, Ok(res as u32), None);
     }
 
     pub(super) fn done_connect(&mut self, id: OpId, op: Op, res: i32) {
@@ -544,12 +510,12 @@ impl Io {
     }
 
     pub(super) fn done_recv_into(&mut self, id: OpId, op: Op, res: i32) {
-        let Some(bid) = op.buf else {
+        if res < 0 {
+            return self.retire(id, Err(Errno::from_raw_os_error(-res)), None);
+        }
+        let Some(bid) = self.ops.take_arena_buf(id) else {
             return;
         };
-        if res < 0 {
-            return self.fail_read(id, bid, Errno::from_raw_os_error(-res));
-        }
         let buf = self.landed(bid, op.sent + res as u32);
         self.retire(id, Ok(res as u32), Some(buf));
     }
@@ -624,10 +590,9 @@ impl Io {
         let chained = self.q.in_chain();
         let key = match self.q.push_control(send, &room[..n], id.to_user_data()) {
             Ok(key) => key,
-            Err(e) => {
-                self.take_op(id);
-                self.free_buf(bid);
-                return Err(e);
+            Err(err) => {
+                self.abort_push(id);
+                return Err(err);
             }
         };
         self.submitted(id, key, chained);
@@ -674,7 +639,10 @@ impl Io {
         let Some(group) = self.group else {
             return Ok(());
         };
-        let name = self.ops.get(id).is_some_and(|o| o.aux == 1);
+        let name = matches!(
+            self.ops.get(id),
+            Some(SlotState::InFlight { op, .. }) if op.aux == 1
+        );
         let control = msg::CONTROL_ROOM as u32;
         let op = queue::Op::RecvMsgMulti {
             fd: raw(fd),
@@ -695,12 +663,12 @@ impl Io {
         msg::parse_named(self.bufs.filled(b))
     }
 
-    pub(super) fn done_recvmsg(&mut self, id: OpId, op: Op, c: &Cqe) {
-        if c.res < 0 {
-            return self.selected_failed(id, op, c);
+    pub(super) fn done_recvmsg(&mut self, id: OpId, op: Op, stopping: bool, cqe: &Cqe) {
+        if cqe.res < 0 {
+            return self.selected_failed(id, stopping, cqe);
         }
-        let Some(buf) = self.hold(c.buffer(), c.res as u32) else {
-            if !c.more() {
+        let Some(buf) = self.hold(cqe.buffer(), cqe.res as u32) else {
+            if !cqe.more() {
                 self.retire(id, Ok(0), None);
             }
             return;
@@ -710,15 +678,15 @@ impl Io {
         } else {
             msg::HEAD
         };
-        let n = msg::payload_len_at(self.bufs.filled(&buf), head).unwrap_or(0);
-        if n == 0 && !c.more() {
+        let payload_len = msg::payload_len_at(self.bufs.filled(&buf), head).unwrap_or(0);
+        if payload_len == 0 && !cqe.more() {
             // Empty and final, stream end.
             return self.retire(id, Ok(0), Some(buf));
         }
-        self.deliver_more(id, op, Ok(n), Some(buf), None);
-        if !c.more() && !self.stopped(id, &op) {
-            let r = self.arm_recvmsg(id, op.fd, true);
-            self.resubmit_failed(id, op, r);
+        self.deliver_more(id, op, Ok(payload_len), Some(buf), None);
+        if !cqe.more() && !self.stopped(id, stopping) {
+            let res = self.arm_recvmsg(id, op.fd, true);
+            self.resubmit_failed(id, op, res);
         }
     }
 
@@ -727,24 +695,22 @@ impl Io {
     /// `ECANCELED` unless it ended on its own. A repeating op whose entry completed before
     /// the stop reached it delivers that and is not armed again.
     pub fn stop(&mut self, id: OpId) -> bool {
-        if !self.is_live(id) {
-            return false;
+        match self.ops.get(id) {
+            Some(SlotState::WaitingRearm { .. }) => {
+                // Waiting for a buffer, nothing in flight.
+                self.retire(id, Err(Errno::CANCELED), None);
+                true
+            }
+            Some(SlotState::InFlight { .. } | SlotState::InFlightShared { .. }) => {
+                let Some(key) = self.ops.mark_stopping(id) else {
+                    return false;
+                };
+                self.q.cancel(key);
+                self.settle_now();
+                true
+            }
+            _ => false,
         }
-        if let Some(i) = self.rearm.iter().position(|r| *r == id) {
-            // Waiting for a buffer, nothing in flight.
-            self.rearm.swap_remove(i);
-            self.retire(id, Err(Errno::CANCELED), None);
-            return true;
-        }
-        let Some(key) = self.key_of(id) else {
-            return false;
-        };
-        if let Some(slot) = self.ops.get_mut(id) {
-            slot.stopping = true;
-        }
-        self.q.cancel(key);
-        self.settle_now();
-        true
     }
 
     /// Poll for readable, or writable with `write`. Completes with `Ok(0)`.
@@ -797,7 +763,6 @@ impl Io {
     ) -> Result<OpId, IoError> {
         let mut op = Op::new(Kind::Splice, to);
         op.aux = from as u32;
-        op.offset = offset;
         op.len = len;
         let id = self.insert(op)?;
         self.submit(
@@ -811,16 +776,4 @@ impl Io {
         )?;
         Ok(id)
     }
-}
-
-/// `len` bytes of held memory from `at` as a queue `Mem`, clamped to it.
-fn held_mem(h: &Held, at: usize, len: u32) -> Mem {
-    let at = at.min(h.len);
-    let len = (len as usize).min(h.len - at);
-    // SAFETY: `ptr` and `len` are what `as_ref` gave once at the start, so every resubmit
-    // names the same bytes. The driver holds the `Shared` behind them in the op's slot until
-    // its last completion, in the quarantine after a cancel, or forever if the drain timed
-    // out, so the object, and the bytes it lent out of `&self`, outlive every kernel read.
-    // A send only reads them, the pointer is mutable only because `Mem` serves both ways.
-    unsafe { Mem::raw(h.ptr.wrapping_add(at).cast_mut(), len) }
 }

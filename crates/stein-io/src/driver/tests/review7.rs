@@ -168,11 +168,11 @@ fn check_closing_a_directory_reaches_ops_relative_to_it(back: Backend) {
     let gone = io.unlink(two, b"f", false).expect("unlink");
     if back == Backend::Uring {
         assert_eq!(
-            io.live_on[one as usize], 2,
+            io.fd_counts[one as usize].live, 2,
             "open and rename name the first"
         );
         assert_eq!(
-            io.live_on[two as usize], 2,
+            io.fd_counts[two as usize].live, 2,
             "rename and unlink name the second"
         );
     }
@@ -221,14 +221,10 @@ fn check_a_chained_path_op_holds_its_directories_open(back: Backend) {
     let ren = io.rename(one, b"f", two, b"g").expect("rename");
     if back == Backend::READINESS {
         // Epoll runs no chain, path ops finish at the push.
-        assert!(io.chain_fds.is_empty());
+        assert!(io.fd_counts.iter().all(|counts| counts.chained == 0));
         return;
     }
-    let names = |id: OpId, fd: RawFd| {
-        io.chain_fds
-            .iter()
-            .any(|&(u, f)| u == id.to_user_data() && f == fd)
-    };
+    let names = |id: OpId, fd: RawFd| io.ops.slot_pins_fd(id, fd);
     assert!(names(open, one), "the open did not note its directory");
     assert!(names(ren, one), "the rename did not note its source");
     assert!(names(ren, two), "the rename did not note its target");

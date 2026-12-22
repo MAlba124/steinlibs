@@ -16,7 +16,7 @@ use crate::pinned::Pinned;
 use crate::queue::{self, Cqe, Fd, Mem, Queue, Setup, Want};
 pub use crate::queue::{Backend, CWD, RingFlags};
 pub use mail::Waker;
-use table::Table;
+use table::{Held, OpenForStat, Payload, SlotState, Span, Table};
 
 /// Memory a [`Io::send_shared`] reads from. The driver holds a reference until the send's
 /// last completion, so the caller may drop its own at once.
@@ -53,23 +53,11 @@ impl Storage {
     }
 }
 
-/// Memory a [`Kind::SendShared`] reads, as it was when the send started.
-struct Held {
-    /// Keeps `ptr` alive.
-    data: Shared,
-    ptr: *const u8,
-    len: usize,
-}
-
-/// A region range an operation in flight names, keyed by its user data.
-#[derive(Clone, Copy, Debug)]
-struct Span {
-    user: u64,
-    region: u16,
-    at: usize,
-    end: usize,
-    /// The kernel writes it, a read into the region.
-    writes: bool,
+/// Live and chained op counts for a single descriptor number.
+#[derive(Clone, Copy, Default)]
+struct FdCounts {
+    live: u32,
+    chained: u32,
 }
 
 /// The driver. Owns an arena of equal buffers, an operation table and the descriptors it
@@ -99,35 +87,23 @@ pub struct Io {
     /// Adopted mailboxes. A post goes only to one of these, and a ring one, which a ring
     /// close refuses, closes here.
     peers: Vec<Peer>,
-    /// Buffers the kernel may still write after a cancel, keyed by user data.
-    /// Kind kept so an open or accept that completed anyway gets its fd closed.
-    quarantine: Vec<(u64, Option<u16>, Kind)>,
-    /// Receives that could not arm because the arena was empty.
+    /// Compact index of `WaitingRearm` ops waiting on buffer capacity.
     rearm: Vec<OpId>,
     /// Owned descriptors indexed by number.
     owned: Vec<Option<OwnedFd>>,
     done: VecDeque<Completion>,
-    /// Live ops per descriptor, lets close skip the pool walk.
-    live_on: Vec<u32>,
-    /// Finished ops still holding their slot, see [`Op::done`].
-    retired: usize,
+    /// Per-descriptor live and chained op counts, indexed by fd number.
+    fd_counts: Vec<FdCounts>,
     /// Memory held for the driver's life, by [`Region`].
     regions: Vec<Pinned<u8>>,
-    /// Region ranges in flight, so the caller cannot touch them.
-    spans: Vec<Span>,
+    /// Compact index of slots holding `Payload::Region` for O(active_spans) conflict checks.
+    span_slots: Vec<u32>,
     /// Epoll mailbox pipe. Read end is polled, write end is duped for senders.
     mail: Option<(OwnedFd, OwnedFd)>,
     /// Mailbox pipe poll needs rearming once a queue slot frees.
     mail_rearm: bool,
     /// Reentrancy guard for [`Io::harvest`].
     harvesting: bool,
-    /// Queue key per slot for cancel, written once when the op's entry goes out. Separate
-    /// column keeps `Op` four words.
-    keys: Vec<Keyed>,
-    /// Memory a [`Kind::SendShared`] reads, per slot.
-    held: Vec<Option<Held>>,
-    /// Held memory the kernel may still read after a cancel, keyed by user data.
-    held_quarantine: Vec<(u64, Shared)>,
     /// The descriptor [`Waker`]s wake, polled under [`WAKE`].
     wake: Option<OwnedFd>,
     /// Wake descriptor poll needs rearming once a queue slot frees.
@@ -136,10 +112,7 @@ pub struct Io {
     drain: Duration,
     /// Harvest scratch, kept so a harvest writes no fresh array.
     scratch: Box<[Cqe]>,
-    /// Descriptors that ops which joined a chain name, by user data, until their final
-    /// completion, cancelled or not. See [`Queue::in_chain`].
-    chain_fds: Vec<(u64, RawFd)>,
-    /// Closes waiting until no op in `chain_fds` names their descriptor, and whether it is
+    /// Closes waiting until no chained op names their descriptor, and whether it is
     /// a ring [`Peer`], which the ring refuses to close, so it drops here when let go.
     parked: Vec<(RawFd, OwnedFd, bool)>,
 }
@@ -204,11 +177,11 @@ impl Io {
             return Err(IoError::TooManySlots(store.ops));
         }
         let bufs = Bufs::owned(store.bufs, buf_size)?;
-        let ops = Table::new(store.ops);
         let mut q = Queue::new(store.queue, setup).map_err(|r| r.error)?;
-        let cap = ops.capacity();
         // Cancelled ops keep their queue slot until the kernel lets go, so up to one each.
         let slots = q.room();
+        let ops = Table::with_quarantine(store.ops, slots);
+        let cap = ops.capacity();
         let mut io = Io {
             q,
             ops,
@@ -217,25 +190,19 @@ impl Io {
             ring_free: 0,
             ring_close: false,
             peers: Vec::new(),
-            quarantine: Vec::with_capacity(slots),
             rearm: Vec::with_capacity(cap),
             owned: Vec::with_capacity(FD_ROOM),
             done: VecDeque::with_capacity(cap * 2),
-            live_on: vec![0; FD_ROOM],
-            retired: 0,
+            fd_counts: vec![FdCounts::default(); FD_ROOM],
             regions: Vec::with_capacity(REGIONS),
-            spans: Vec::with_capacity(slots),
+            span_slots: Vec::with_capacity(slots),
             mail: None,
             mail_rearm: false,
             harvesting: false,
-            keys: vec![Keyed::NONE; cap],
-            held: (0..cap).map(|_| None).collect(),
-            held_quarantine: Vec::with_capacity(cap),
             wake: None,
             wake_rearm: false,
             drain: DRAIN,
             scratch: vec![Cqe::EMPTY; HARVEST].into_boxed_slice(),
-            chain_fds: Vec::with_capacity(cap * 2),
             parked: Vec::with_capacity(cap),
         };
         io.start_ring();
@@ -349,7 +316,7 @@ impl Io {
 
     /// Excludes ops whose completion is queued but not yet taken.
     pub fn in_flight(&self) -> usize {
-        self.ops.len() - self.retired
+        self.ops.in_flight()
     }
 
     /// Operation slots that served their 2^31 operations and are gone for good, see
@@ -361,12 +328,12 @@ impl Io {
 
     /// False for completed, cancelled, or unknown ops.
     pub fn is_live(&self, id: OpId) -> bool {
-        self.ops.get(id).is_some_and(|o| !o.done)
+        self.ops.is_live(id)
     }
 
     /// The descriptor a live op works on, `None` for a timeout or an unknown id.
     pub fn op_fd(&self, id: OpId) -> Option<RawFd> {
-        self.ops.get(id).map(|o| o.fd).filter(|&fd| fd >= 0)
+        self.ops.op_fd(id)
     }
 
     /// A [`Kind::Timeout`] that completes with `Ok(0)` once `after` passed. A cancelled
@@ -401,7 +368,7 @@ impl Io {
         if self.owned.len() < n {
             self.owned.resize_with(n, || None);
         }
-        self.grow_live_on(n);
+        self.grow_fd_counts(n);
     }
 
     /// Borrow an owned descriptor for synchronous calls like [`crate::dir::list`].
@@ -416,49 +383,44 @@ impl Io {
     }
 
     /// Frees the slot now, late events hit a stale handle and drop.
-    /// A buffer the kernel may still write is quarantined until its event lands.
+    /// Kernel-referenced payloads, fd-creating ops, and chained fds stay quarantined
+    /// in the slot until the final CQE lands.
     pub fn cancel(&mut self, id: OpId) -> bool {
-        // Before the slot goes, a send's memory stays until its event lands.
-        let held = self.take_held(id);
-        let Some(op) = self.take_op(id) else {
+        let Some(state) = self.ops.get(id) else {
             return false;
         };
-        if op.done {
-            // Already finished, its completion stays queued.
-            self.retired -= 1;
-            return true;
-        }
-        if let Some(h) = held {
-            self.held_quarantine.push((id.to_user_data(), h));
-        }
-        self.rearm.retain(|r| *r != id);
-        if op.aux == STAT_WAITS && self.cancel_waiting(op) {
-            return true;
-        }
-        if op.buf.is_some() || gives_fd(op.kind) {
-            self.quarantine.push((id.to_user_data(), op.buf, op.kind));
-        }
-        if let Some(key) = self.key_of(id) {
-            self.q.cancel(key);
-        }
-        true
-    }
-
-    /// The key of `id`'s entry. `None` for an op that never pushed one, as the slot still
-    /// holds an earlier occupant's. One whose entry ended keeps its key until the slot is
-    /// reused, so callers check `done` first, and the queue's generation makes a key of an
-    /// ended entry name nothing anyway.
-    fn key_of(&self, id: OpId) -> Option<queue::Key> {
-        let k = self.keys.get(id.slot() as usize)?;
-        (k.user == id.to_user_data()).then_some(queue::Key(k.key))
-    }
-
-    fn set_key(&mut self, id: OpId, key: queue::Key) {
-        if let Some(k) = self.keys.get_mut(id.slot() as usize) {
-            *k = Keyed {
-                key: key.0,
-                user: id.to_user_data(),
-            };
+        match state {
+            SlotState::Retired { .. } => {
+                self.ops.free_active(id);
+                true
+            }
+            SlotState::WaitingStat { .. } => {
+                if let Some(SlotState::WaitingStat { bid }) = self.ops.free_active(id) {
+                    self.free_buf(bid);
+                }
+                true
+            }
+            SlotState::WaitingRearm { .. } => {
+                if let Some(SlotState::WaitingRearm { op, rearm_pos }) = self.ops.free_active(id) {
+                    self.remove_rearm_at(rearm_pos);
+                    self.count_fds(&op, false);
+                }
+                true
+            }
+            SlotState::InFlight { .. } | SlotState::InFlightShared { .. } => {
+                let Some(cancelled) = self.ops.cancel_in_flight(id) else {
+                    return false;
+                };
+                self.count_fds(&cancelled.op, false);
+                if cancelled.key.0 != NO_KEY {
+                    self.q.cancel(cancelled.key);
+                }
+                if let Some(stat_id) = cancelled.waiting_stat {
+                    self.stat_landed(stat_id, Err(Errno::CANCELED));
+                }
+                true
+            }
+            SlotState::Free | SlotState::Quarantined { .. } => false,
         }
     }
 
@@ -498,7 +460,7 @@ impl Io {
                 let _ = self.q.submit();
             }
         }
-        if self.chain_fds.iter().any(|(_, f)| *f == fd) {
+        if self.is_fd_chained(fd) {
             self.parked.push((fd, file, ring_peer));
             return true;
         }
@@ -518,51 +480,79 @@ impl Io {
         drop(file);
     }
 
-    /// Note what a chained op names, see `chain_fds`.
-    fn note_chained(&mut self, id: OpId) {
-        let Some(op) = self.ops.get(id).copied() else {
-            return;
-        };
-        let user = id.to_user_data();
-        for fd in fds_of(&op) {
-            if fd >= 0 {
-                self.chain_fds.push((user, fd));
+    fn is_fd_chained(&self, fd: RawFd) -> bool {
+        usize::try_from(fd)
+            .ok()
+            .and_then(|index| self.fd_counts.get(index))
+            .is_some_and(|counts| counts.chained > 0)
+    }
+
+    /// Increment chained-fd counters for an op that joined a chain.
+    fn note_chained_fds(&mut self, fds: [RawFd; 2]) {
+        for fd in fds {
+            if let Some(counts) = usize::try_from(fd)
+                .ok()
+                .and_then(|index| self.fd_counts.get_mut(index))
+            {
+                counts.chained += 1;
             }
         }
     }
 
-    /// An op ended, so the closes only it held up run.
-    fn unchain(&mut self, user: u64) {
-        let before = self.chain_fds.len();
-        self.chain_fds.retain(|(u, _)| *u != user);
-        if self.chain_fds.len() == before {
+    /// Decrement chained-fd counters for an ended op and run any parked closes it held up.
+    fn release_chained(&mut self, fds: [RawFd; 2]) {
+        let mut cleared = false;
+        for fd in fds {
+            if let Some(counts) = usize::try_from(fd)
+                .ok()
+                .and_then(|index| self.fd_counts.get_mut(index))
+            {
+                counts.chained = counts.chained.saturating_sub(1);
+                if counts.chained == 0 {
+                    cleared = true;
+                }
+            }
+        }
+        if !cleared || self.parked.is_empty() {
             return;
         }
-        let mut i = 0;
-        while i < self.parked.len() {
-            let fd = self.parked[i].0;
-            if self.chain_fds.iter().any(|(_, f)| *f == fd) {
-                i += 1;
+        let mut cursor = 0;
+        while cursor < self.parked.len() {
+            let fd = self.parked[cursor].0;
+            if self.is_fd_chained(fd) {
+                cursor += 1;
                 continue;
             }
-            match self.parked.swap_remove(i) {
+            match self.parked.swap_remove(cursor) {
                 (_, ring, true) => drop(ring),
                 (fd, file, false) => self.close_now(fd, file),
             }
         }
     }
 
-    /// Cursor walk since cancel removes from the pool being walked. An fd past `live_on`
+    /// Cursor walk since cancel removes from the pool being walked. An fd past `fd_counts`
     /// has uncounted ops, so it is walked too.
     fn cancel_ops_on(&mut self, fd: RawFd) {
-        if fd < 0 || self.live_on.get(fd as usize).is_some_and(|n| *n == 0) {
+        if fd < 0
+            || self
+                .fd_counts
+                .get(fd as usize)
+                .is_some_and(|counts| counts.live == 0)
+        {
             return;
         }
         let mut slot = 0;
         while let Some(id) = self.ops.next_live(slot) {
             slot = id.slot() + 1;
-            let on = |op: &Op| fds_of(op).contains(&fd) && !op.done;
-            if self.ops.get(id).is_some_and(on) {
+            let names_fd = match self.ops.get(id) {
+                Some(
+                    SlotState::InFlight { op, .. }
+                    | SlotState::InFlightShared { op, .. }
+                    | SlotState::WaitingRearm { op, .. },
+                ) => fds_of(op).contains(&fd),
+                _ => false,
+            };
+            if names_fd {
                 self.cancel(id);
             }
         }
@@ -570,18 +560,22 @@ impl Io {
 
     /// Lend a caller's buffer to an op, refused for one of another driver.
     fn lend(&mut self, buf: BufId) -> Result<u16, IoError> {
-        let i = buf.index();
-        self.bufs.lend(buf).ok_or(IoError::NotHeld(i))
+        let index = buf.index();
+        self.bufs.lend(buf).ok_or(IoError::NotHeld(index))
     }
 
-    /// [`Io::insert`] of an op on a caller's buffer, lent here. Freed if no slot, as the
-    /// caller handed it over. Returns the op and the buffer's index.
+    /// [`Io::insert_with`] of an op on a caller's buffer, lent here. Freed if no slot, as
+    /// the caller handed it over. Returns the op and the buffer's index.
     fn insert_on(&mut self, op: Op, buf: BufId) -> Result<(OpId, u16), IoError> {
-        let i = self.lend(buf)?;
+        self.insert_on_extra(op, buf, 0)
+    }
+
+    fn insert_on_extra(&mut self, op: Op, buf: BufId, extra: u64) -> Result<(OpId, u16), IoError> {
+        let bid = self.lend(buf)?;
         let id = self
-            .insert(op.with_buf(i))
-            .inspect_err(|_| self.free_buf(i))?;
-        Ok((id, i))
+            .insert_with(op, Payload::ArenaBuf { bid, extra })
+            .inspect_err(|_| self.free_buf(bid))?;
+        Ok((id, bid))
     }
 
     /// `buf` back if one buffer holds `len` bytes at `at`. Else it is freed as for a
@@ -616,11 +610,10 @@ impl Io {
     /// id names nothing once its final completion is taken.
     pub fn next_completion(&mut self) -> Option<Completion> {
         // Read in place, popped once straight to the caller.
-        let c = self.done.front()?;
-        let (last, id) = (c.is_final(), c.op);
-        if last && self.ops.get(id).is_some_and(|o| o.done) {
-            self.take_op(id);
-            self.retired -= 1;
+        let front = self.done.front()?;
+        let (last, id) = (front.is_final(), front.op);
+        if last && self.ops.is_retired(id) {
+            self.ops.free_active(id);
         }
         self.done.pop_front()
     }
@@ -698,24 +691,54 @@ impl Io {
                 self.submitted(id, key, chained);
                 Ok(())
             }
-            Err(e) => {
-                // Never reached the kernel. Slot and buffer freed, the caller handed it over.
-                self.unspan(id.to_user_data());
-                if let Some(o) = self.take_op(id) {
-                    self.retired -= usize::from(o.done);
-                    if let Some(b) = o.buf {
-                        self.free_buf(b);
-                    }
-                }
-                Err(e)
+            Err(err) => {
+                // Never reached the kernel. Slot and payload freed, the caller handed it over.
+                self.abort_push(id);
+                Err(err)
             }
         }
     }
 
+    fn abort_push(&mut self, id: OpId) {
+        let Some(previous) = self.ops.free_active(id) else {
+            return;
+        };
+        match previous {
+            SlotState::InFlight {
+                op,
+                payload,
+                chained,
+                ..
+            } => {
+                self.count_fds(&op, false);
+                self.release_payload(payload.into_payload());
+                if chained {
+                    self.release_chained(fds_of(&op));
+                }
+            }
+            SlotState::InFlightShared {
+                op, held, chained, ..
+            } => {
+                self.count_fds(&op, false);
+                self.release_payload(Payload::Shared(held));
+                if chained {
+                    self.release_chained(fds_of(&op));
+                }
+            }
+            SlotState::WaitingRearm { op, rearm_pos } => {
+                self.remove_rearm_at(rearm_pos);
+                self.count_fds(&op, false);
+            }
+            SlotState::WaitingStat { bid } => {
+                self.free_buf(bid);
+            }
+            SlotState::Free | SlotState::Quarantined { .. } | SlotState::Retired { .. } => {}
+        }
+    }
+
     fn submitted(&mut self, id: OpId, key: queue::Key, chained: bool) {
-        self.set_key(id, key);
-        if chained {
-            self.note_chained(id);
+        if let Some(fds) = self.ops.mark_submitted(id, key, chained) {
+            self.note_chained_fds(fds);
         }
         self.settle_now();
     }
@@ -727,81 +750,87 @@ impl Io {
         }
     }
 
-    fn complete(&mut self, c: &Cqe) {
-        if c.is_posted() {
-            return self.deliver_msg(c.user);
+    fn complete(&mut self, cqe: &Cqe) {
+        if cqe.is_posted() {
+            return self.deliver_msg(cqe.user);
         }
-        if c.user >= CLOSING {
+        if cqe.user >= CLOSING {
             // Driver's own close or the mailbox poll.
-            return self.own_entry(c);
+            return self.own_entry(cqe);
         }
-        if !c.more() && !self.chain_fds.is_empty() {
-            self.unchain(c.user);
-        }
-        if !c.more() && !self.spans.is_empty() {
-            self.unspan(c.user);
-        }
-        let id = OpId::from_user_data(c.user);
-        // Cancelled or finished otherwise. The generation makes a stale id a miss, not a
-        // hit on the reused slot.
-        let op = match self.ops.get(id) {
-            Some(op) if !op.done => *op,
-            _ => return self.reap_stale(c),
+        let id = OpId::from_user_data(cqe.user);
+        let Some(hit) = self.ops.inspect_in_flight(id, !cqe.more()) else {
+            return self.reap_stale(cqe);
         };
-        self.apply(id, op, c);
+        if let Some(fds) = hit.unchained_fds {
+            self.release_chained(fds);
+        }
+        self.apply(id, hit.op, hit.stopping, cqe);
     }
 
-    /// Release what a forgotten op's completion still holds.
-    fn reap_stale(&mut self, c: &Cqe) {
+    /// Release what a cancelled op's completion still holds.
+    fn reap_stale(&mut self, cqe: &Cqe) {
         // A cancelled receive may still have been handed a ring buffer.
-        self.offer_again(c.flags);
-        if c.more() {
+        self.offer_again(cqe.flags);
+        if cqe.more() {
             return;
         }
-        if let Some(i) = self.held_quarantine.iter().position(|(u, _)| *u == c.user) {
-            self.held_quarantine.swap_remove(i);
-        }
-        let Some(i) = self.quarantine.iter().position(|(u, _, _)| *u == c.user) else {
+        let Some((kind, chained_fds, payload)) = self.ops.reap_quarantined(cqe.user) else {
             return;
         };
-        let (_, b, kind) = self.quarantine.swap_remove(i);
-        if let Some(b) = b {
-            self.free_buf(b);
+        self.release_payload(payload);
+        if chained_fds[0] >= 0 || chained_fds[1] >= 0 {
+            self.release_chained(chained_fds);
         }
-        if gives_fd(kind) && c.res >= 0 {
+        if gives_fd(kind) && cqe.res >= 0 {
             // Open or accept beat its cancel. Close the orphan fd or it leaks.
             // SAFETY: fresh from the kernel, nothing else knows its number.
-            drop(unsafe { OwnedFd::from_raw_fd(c.res) });
+            drop(unsafe { OwnedFd::from_raw_fd(cqe.res) });
         }
     }
 
-    /// The region range of an op that ended, free for the caller again.
-    fn unspan(&mut self, user: u64) {
-        if let Some(i) = self.spans.iter().position(|s| s.user == user) {
-            self.spans.swap_remove(i);
+    /// Single cleanup funnel for per-slot payloads on retire, abort, or quarantine reap.
+    fn release_payload(&mut self, payload: Payload) {
+        match payload {
+            Payload::None => {}
+            Payload::ArenaBuf { bid, .. } => self.free_buf(bid),
+            Payload::Shared(held) => drop(held),
+            Payload::Region(span) => self.remove_span(span),
         }
     }
 
-    fn apply(&mut self, id: OpId, op: Op, c: &Cqe) {
-        let res = c.res;
+    /// O(1) swap-remove of a region span from `span_slots`.
+    fn remove_span(&mut self, span: Span) {
+        let pos = span.pos() as usize;
+        if pos >= self.span_slots.len() {
+            return;
+        }
+        self.span_slots.swap_remove(pos);
+        if let Some(&moved_slot) = self.span_slots.get(pos) {
+            self.ops.set_span_pos(moved_slot, pos as u32);
+        }
+    }
+
+    fn apply(&mut self, id: OpId, op: Op, stopping: bool, cqe: &Cqe) {
+        let res = cqe.res;
         match op.kind {
             Kind::Timeout => self.done_timeout(id, res),
             Kind::Connect => self.done_connect(id, op, res),
-            Kind::Recv => self.done_recv(id, op, c),
-            Kind::Open | Kind::Open2 => self.done_open(id, op, res),
+            Kind::Recv => self.done_recv(id, op, stopping, cqe),
+            Kind::Open | Kind::Open2 => self.done_open(id, res),
             Kind::Read | Kind::Stat => self.done_file(id, op, res),
-            Kind::Accept => self.done_accept(id, op, c),
-            Kind::RecvFrom => self.done_recvfrom(id, op, c),
-            Kind::SendTo | Kind::SendMsg => self.done_sendto(id, op, res),
-            Kind::Send | Kind::Write => self.done_send(id, op, res),
-            Kind::SendShared => self.done_send_shared(id, op, res),
-            _ => self.apply_rest(id, op, c),
+            Kind::Accept => self.done_accept(id, op, stopping, cqe),
+            Kind::RecvFrom => self.done_recvfrom(id, op, stopping, cqe),
+            Kind::SendTo | Kind::SendMsg => self.done_plain(id, res),
+            Kind::Send | Kind::Write => self.done_send(id, op, stopping, res),
+            Kind::SendShared => self.done_send_shared(id, op, stopping, res),
+            _ => self.apply_rest(id, op, stopping, cqe),
         }
     }
 
     /// Cold kinds, out of line so [`Io::apply`] stays small enough to inline (measured).
     #[inline(never)]
-    fn apply_rest(&mut self, id: OpId, op: Op, c: &Cqe) {
+    fn apply_rest(&mut self, id: OpId, op: Op, stopping: bool, cqe: &Cqe) {
         match op.kind {
             Kind::Fallocate
             | Kind::Sync
@@ -809,14 +838,14 @@ impl Io {
             | Kind::ReadMem
             | Kind::WriteMem
             | Kind::Splice
-            | Kind::Post => self.done_plain(id, c.res),
+            | Kind::Post => self.done_plain(id, cqe.res),
             // Poll result is the event mask, not a count.
-            Kind::Ready => self.done_plain(id, c.res.min(0)),
+            Kind::Ready => self.done_plain(id, cqe.res.min(0)),
             Kind::Rename | Kind::Unlink | Kind::Mkdir | Kind::SetSockOpt => {
-                self.done_path(id, op, c.res)
+                self.done_path(id, op, cqe.res)
             }
-            Kind::RecvInto => self.done_recv_into(id, op, c.res),
-            Kind::RecvMsg => self.done_recvmsg(id, op, c),
+            Kind::RecvInto => self.done_recv_into(id, op, cqe.res),
+            Kind::RecvMsg => self.done_recvmsg(id, op, stopping, cqe),
             _ => (),
         }
     }
@@ -847,21 +876,52 @@ impl Io {
         buf: Option<Buf>,
         addr: Option<SocketAddr>,
     ) {
-        let Some(slot) = self.ops.get_mut(id) else {
+        let Some(previous) = self.ops.retire_slot(id) else {
             return;
         };
-        if slot.done {
-            return;
-        }
-        // Buffer moves to the completion so the record cannot release it twice.
-        slot.done = true;
-        slot.buf = None;
-        let op = *slot;
-        self.retired += 1;
+        let (kind, fd) = match previous {
+            SlotState::InFlight {
+                op,
+                payload,
+                chained,
+                ..
+            } => {
+                self.count_fds(&op, false);
+                self.release_payload(payload.into_payload());
+                if chained {
+                    self.release_chained(fds_of(&op));
+                }
+                (op.kind, op.fd)
+            }
+            SlotState::InFlightShared {
+                op, held, chained, ..
+            } => {
+                self.count_fds(&op, false);
+                self.release_payload(Payload::Shared(held));
+                if chained {
+                    self.release_chained(fds_of(&op));
+                }
+                (op.kind, op.fd)
+            }
+            SlotState::WaitingRearm { op, rearm_pos } => {
+                self.remove_rearm_at(rearm_pos);
+                self.count_fds(&op, false);
+                (op.kind, op.fd)
+            }
+            SlotState::WaitingStat { bid } => {
+                if buf.is_none() {
+                    self.free_buf(bid);
+                }
+                (Kind::Stat, -1)
+            }
+            SlotState::Free | SlotState::Quarantined { .. } | SlotState::Retired { .. } => {
+                return;
+            }
+        };
         self.done.push_back(Completion {
             op: id,
-            kind: op.kind,
-            fd: op.fd,
+            kind,
+            fd,
             result,
             buf,
             addr,
@@ -889,15 +949,10 @@ impl Io {
         });
     }
 
-    fn fail_read(&mut self, id: OpId, bid: u16, e: Errno) {
-        self.free_buf(bid);
-        self.retire(id, Err(e), None);
-    }
-
-    /// Buffer `i` handed to the caller with `len` bytes filled.
-    fn landed(&mut self, i: u16, len: u32) -> Buf {
+    /// Buffer `bid` handed to the caller with `len` bytes filled.
+    fn landed(&mut self, bid: u16, len: u32) -> Buf {
         Buf {
-            id: self.bufs.land(i),
+            id: self.bufs.land(bid),
             len,
         }
     }
@@ -911,8 +966,8 @@ impl Io {
 
     /// A stopped op whose entry ended before the stop's cancel found it, so it is not armed
     /// again and ends with `ECANCELED`, see [`Io::stop`]. False for one not stopped.
-    pub(super) fn stopped(&mut self, id: OpId, op: &Op) -> bool {
-        if !op.stopping {
+    pub(super) fn stopped(&mut self, id: OpId, stopping: bool) -> bool {
+        if !stopping {
             return false;
         }
         self.retire(id, Err(Errno::CANCELED), None);
@@ -954,7 +1009,14 @@ impl Io {
     }
 
     fn insert(&mut self, op: Op) -> Result<OpId, IoError> {
-        let id = self.ops.insert(op).ok_or(IoError::OpsFull)?;
+        self.insert_with(op, Payload::None)
+    }
+
+    fn insert_with(&mut self, op: Op, payload: Payload) -> Result<OpId, IoError> {
+        let id = self
+            .ops
+            .insert_in_flight(op, payload)
+            .ok_or(IoError::OpsFull)?;
         self.count_fds(&op, true);
         Ok(id)
     }
@@ -968,80 +1030,97 @@ impl Io {
 
     /// One more or one less live op on `fd`. Every change of an op's fd goes through here
     /// or [`Io::set_fd`], so [`Io::close`] sees each op on the fd it closes. An fd past
-    /// `live_on` is not counted, so a bogus number allocates nothing, and is counted once
-    /// [`Io::grow_live_on`] covers it.
+    /// `fd_counts` is not counted, so a bogus number allocates nothing, and is counted once
+    /// [`Io::grow_fd_counts`] covers it.
     fn count_on(&mut self, fd: RawFd, more: bool) {
-        let Some(n) = usize::try_from(fd)
+        let Some(counts) = usize::try_from(fd)
             .ok()
-            .and_then(|i| self.live_on.get_mut(i))
+            .and_then(|index| self.fd_counts.get_mut(index))
         else {
             return;
         };
-        *n = if more { *n + 1 } else { n.saturating_sub(1) };
+        counts.live = if more {
+            counts.live + 1
+        } else {
+            counts.live.saturating_sub(1)
+        };
     }
 
-    /// Cover descriptors below `n`, counting the live ops on the new ones. Grown only for
-    /// descriptors the driver owns or was told to expect, so bounded by real ones.
-    fn grow_live_on(&mut self, n: usize) {
-        let from = self.live_on.len();
-        if n <= from {
+    /// Cover descriptors below `needed`, counting live and chained ops on the new ones.
+    /// Grown only for descriptors the driver owns or was told to expect, so bounded by real ones.
+    fn grow_fd_counts(&mut self, needed: usize) {
+        let from = self.fd_counts.len();
+        if needed <= from {
             return;
         }
-        self.live_on.resize(n, 0);
-        let mut slot = 0;
-        while let Some(id) = self.ops.next_live(slot) {
-            slot = id.slot() + 1;
-            let fds = self.ops.get(id).map_or([-1; 2], fds_of);
-            for fd in fds {
-                if let Some(c) = usize::try_from(fd).ok().filter(|i| (from..n).contains(i)) {
-                    self.live_on[c] += 1;
+        self.fd_counts.resize(needed, FdCounts::default());
+        let fd_counts = &mut self.fd_counts;
+        self.ops.visit_fds(|fd, is_chained| {
+            if let Some(index) = usize::try_from(fd)
+                .ok()
+                .filter(|index| (from..needed).contains(index))
+            {
+                if is_chained {
+                    fd_counts[index].chained += 1;
+                } else {
+                    fd_counts[index].live += 1;
                 }
             }
-        }
+        });
     }
 
     /// Point a live op at another fd, moving its count.
     fn set_fd(&mut self, id: OpId, fd: RawFd) {
-        let Some(old) = self.ops.get(id).map(|o| o.fd) else {
-            return;
+        let old = match self.ops.get(id) {
+            Some(
+                SlotState::InFlight { op, .. }
+                | SlotState::InFlightShared { op, .. }
+                | SlotState::WaitingRearm { op, .. },
+            ) => op.fd,
+            _ => return,
         };
         if old == fd {
             return;
         }
         self.count_on(old, false);
         self.count_on(fd, true);
-        if let Some(slot) = self.ops.get_mut(id) {
-            slot.fd = fd;
+        if let Some(
+            SlotState::InFlight { op, .. }
+            | SlotState::InFlightShared { op, .. }
+            | SlotState::WaitingRearm { op, .. },
+        ) = self.ops.get_mut(id)
+        {
+            op.fd = fd;
         }
-    }
-
-    /// Mirror of [`Io::insert`]. All removals go here to keep `live_on` right.
-    /// The generation is checked first, so a stale or forged id touches no slot column.
-    fn take_op(&mut self, id: OpId) -> Option<Op> {
-        let op = self.ops.remove(id)?;
-        if let Some(h) = self.held.get_mut(id.slot() as usize) {
-            *h = None;
-        }
-        self.count_fds(&op, false);
-        Some(op)
-    }
-
-    /// The memory slot `id` holds, if it is that op's.
-    fn take_held(&mut self, id: OpId) -> Option<Shared> {
-        self.ops.get(id)?;
-        self.held
-            .get_mut(id.slot() as usize)?
-            .take()
-            .map(|h| h.data)
     }
 
     fn keep(&mut self, raw: RawFd, fd: OwnedFd) {
-        let i = raw as usize;
-        if self.owned.len() <= i {
-            self.owned.resize_with(i + 1, || None);
+        let index = raw as usize;
+        if self.owned.len() <= index {
+            self.owned.resize_with(index + 1, || None);
         }
-        self.grow_live_on(i + 1);
-        self.owned[i] = Some(fd);
+        self.grow_fd_counts(index + 1);
+        self.owned[index] = Some(fd);
+    }
+
+    /// Move an `InFlight` receive into `WaitingRearm` and index it in `rearm`.
+    pub(super) fn park_for_rearm(&mut self, id: OpId) {
+        let pos = self.rearm.len() as u32;
+        if self.ops.park_rearm(id, pos) {
+            self.rearm.push(id);
+        }
+    }
+
+    /// O(1) swap-remove from `rearm`, updating the moved op's `rearm_pos`.
+    fn remove_rearm_at(&mut self, pos: u32) {
+        let index = pos as usize;
+        if index >= self.rearm.len() {
+            return;
+        }
+        self.rearm.swap_remove(index);
+        if let Some(&moved_id) = self.rearm.get(index) {
+            self.ops.set_rearm_pos(moved_id, pos);
+        }
     }
 
     /// Arm receives that had no buffer at submission, plus deferred own polls.
@@ -1050,22 +1129,31 @@ impl Io {
         if self.rearm.is_empty() || (self.bufs.is_empty() && self.ring_free == 0) {
             return;
         }
-        for _ in 0..self.rearm.len() {
-            let Some(id) = self.rearm.pop() else { break };
-            self.retry_one(id);
+        let mut cursor = 0;
+        let mut remaining = self.rearm.len();
+        while remaining > 0 && cursor < self.rearm.len() {
+            remaining -= 1;
+            let id = self.rearm[cursor];
+            if !self.can_rearm(id) {
+                cursor += 1;
+                continue;
+            }
+            if let Some((op, rearm_pos)) = self.ops.unpark_rearm(id) {
+                self.remove_rearm_at(rearm_pos);
+                self.retry_one(id, op);
+            } else {
+                self.remove_rearm_at(cursor as u32);
+            }
         }
     }
 
-    fn retry_one(&mut self, id: OpId) {
-        let Some(op) = self.ops.get(id).copied() else {
-            return;
-        };
-        let r = match op.kind {
+    fn retry_one(&mut self, id: OpId, op: Op) {
+        let res = match op.kind {
             Kind::RecvFrom => self.arm_recvfrom(id, op.fd, true),
             Kind::RecvMsg => self.arm_recvmsg(id, op.fd, true),
             _ => self.arm_recv(id, op.fd, true),
         };
-        self.resubmit_failed(id, op, r);
+        self.resubmit_failed(id, op, res);
     }
 }
 
@@ -1078,18 +1166,13 @@ impl Drop for Io {
         }
         self.q.give_up();
         self.bufs.leak();
-        for r in &mut self.regions {
-            r.leak();
+        for region in &mut self.regions {
+            region.leak();
         }
-        for h in self.held.drain(..) {
-            core::mem::forget(h);
-        }
-        for (_, h) in self.held_quarantine.drain(..) {
-            core::mem::forget(h);
-        }
+        self.ops.leak_payloads();
         // An op may still look the number up.
-        for (_, f, _) in self.parked.drain(..) {
-            core::mem::forget(f);
+        for (_, file, _) in self.parked.drain(..) {
+            core::mem::forget(file);
         }
     }
 }
@@ -1127,22 +1210,7 @@ pub(crate) const WAKE: u64 = u64::MAX - 1;
 /// No queue entry.
 pub(crate) const NO_KEY: u64 = u64::MAX;
 
-/// A slot's queue key and the op it belongs to, see [`Io::key_of`].
-#[derive(Clone, Copy)]
-struct Keyed {
-    key: u64,
-    /// User data of the op that pushed the entry.
-    user: u64,
-}
-
-impl Keyed {
-    /// Matches no op, as no handle has generation zero.
-    const NONE: Keyed = Keyed {
-        key: NO_KEY,
-        user: 0,
-    };
-}
-/// Open `aux`, a stat waits on it with its handle in `offset`.
+/// Open `aux`, a stat waits on it with its handle in `Payload::ArenaBuf::extra`.
 /// Stat `aux`, it is that stat and has no kernel entry.
 const STAT_WAITS: u32 = 1;
 

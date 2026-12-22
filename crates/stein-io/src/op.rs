@@ -115,53 +115,30 @@ impl Kind {
 #[derive(Clone, Copy, Debug)]
 pub struct Op {
     pub(crate) kind: Kind,
+    pub(crate) multishot: bool,
     /// The descriptor, or `-1` for a [`Kind::Timeout`]. A path op names the directory its
     /// path resolves against while in flight, an open until it lands.
     pub(crate) fd: RawFd,
-    /// Index of the send buffer, or receive buffer chosen up front, see
-    /// [`crate::BufId::index`]. `None` with a provided buffer ring.
-    pub(crate) buf: Option<u16>,
-    /// Bytes of `buf` already sent.
+    /// Bytes already sent, or landing prefix offset for [`Kind::Read`] and [`Kind::RecvInto`].
     pub(crate) sent: u32,
-    /// Total bytes to send.
+    /// Total bytes to send, or receive length for [`Kind::RecvInto`].
     pub(crate) len: u32,
-    /// File offset for [`Kind::Read`] and [`Kind::Write`]. `u64::MAX` on a write
-    /// means the descriptor's own position. Start in the held memory for
-    /// [`Kind::SendShared`].
-    pub(crate) offset: u64,
-    /// Per-kind argument. Region for [`Kind::ReadMem`] and [`Kind::WriteMem`],
-    /// source fd for [`Kind::Splice`], target directory for [`Kind::Rename`], bytes so
-    /// far for [`Kind::RecvInto`] on readiness, write side for [`Kind::Ready`], name room
-    /// for [`Kind::RecvMsg`].
+    /// Per-kind argument. Source fd for [`Kind::Splice`], target directory for
+    /// [`Kind::Rename`], write side for [`Kind::Ready`], name room for [`Kind::RecvMsg`],
+    /// or waiting-stat marker for [`Kind::Open`] and [`Kind::Open2`].
     pub(crate) aux: u32,
-    pub(crate) multishot: bool,
-    /// [`crate::Io::stop`] asked to end it, so it is not armed again whatever its entry
-    /// delivered.
-    pub(crate) stopping: bool,
-    /// Completion queued but not taken. The slot stays held until
-    /// [`crate::Io::next_completion`] so it is not reused before the caller sees it.
-    pub(crate) done: bool,
 }
 
 impl Op {
     pub(crate) fn new(kind: Kind, fd: RawFd) -> Op {
         Op {
             kind,
+            multishot: false,
             fd,
-            buf: None,
             sent: 0,
             len: 0,
-            offset: 0,
             aux: 0,
-            multishot: false,
-            stopping: false,
-            done: false,
         }
-    }
-
-    pub(crate) fn with_buf(mut self, buf: u16) -> Op {
-        self.buf = Some(buf);
-        self
     }
 }
 

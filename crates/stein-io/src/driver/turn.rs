@@ -12,9 +12,7 @@ impl Io {
     }
 
     fn stat_opened_in(&mut self, open: OpId) -> Result<OpId, IoError> {
-        let waited = self.ops.get(open).copied();
-        let opening = |o: &Op| matches!(o.kind, Kind::Open | Kind::Open2) && o.aux == 0;
-        let Some(o) = waited.filter(opening) else {
+        let Some(open_state) = self.ops.open_for_stat(open) else {
             return Err(IoError::NotOpening);
         };
         let max = self.bufs.size() as usize;
@@ -23,60 +21,32 @@ impl Io {
             return Err(IoError::TooLong { len, max });
         }
         let bid = self.bufs.take_lent().map_err(|_| IoError::BuffersFull)?;
-        let mut op = Op::new(Kind::Stat, -1).with_buf(bid);
-        op.aux = STAT_WAITS;
-        let id = match self.insert(op) {
-            Ok(id) => id,
-            Err(e) => {
-                self.free_buf(bid);
-                return Err(e);
-            }
+        let Some(stat_id) = self.ops.insert_waiting_stat(bid) else {
+            self.free_buf(bid);
+            return Err(IoError::OpsFull);
         };
-        if let Some(slot) = self.ops.get_mut(open) {
-            slot.aux = STAT_WAITS;
-            slot.offset = id.to_user_data();
-        }
-        if !o.done {
-            return Ok(id);
-        }
+        self.ops.attach_stat(open, stat_id);
+        let OpenForStat::Landed(fd) = open_state else {
+            return Ok(stat_id);
+        };
         // Open already landed, its result is queued.
-        let failed = self.done.iter().find(|c| c.op == open);
-        match failed.and_then(|c| c.result.err()) {
-            Some(e) => self.fail_read(id, bid, e),
-            None => self.stat_fd_now(id, o.fd, bid),
+        let failed = self.done.iter().find(|comp| comp.op == open);
+        match failed.and_then(|comp| comp.result.err()) {
+            Some(err) => self.retire(stat_id, Err(err), None),
+            None => self.stat_fd_now(stat_id, fd, bid),
         }
-        Ok(id)
+        Ok(stat_id)
     }
 
-    /// Answer the stat waiting on this open, if any.
-    pub(super) fn stat_landed(&mut self, open: Op, r: Result<RawFd, Errno>) {
-        if open.aux != STAT_WAITS {
-            return;
-        }
-        let id = OpId::from_user_data(open.offset);
-        let waiting = self.ops.get(id).filter(|o| !o.done);
-        let Some(bid) = waiting.and_then(|o| o.buf) else {
+    /// Answer the stat waiting on an open, if still waiting.
+    pub(super) fn stat_landed(&mut self, stat_id: OpId, result: Result<RawFd, Errno>) {
+        let Some(&SlotState::WaitingStat { bid }) = self.ops.get(stat_id) else {
             return;
         };
-        match r {
-            Ok(fd) => self.stat_fd_now(id, fd, bid),
-            Err(e) => self.fail_read(id, bid, e),
+        match result {
+            Ok(fd) => self.stat_fd_now(stat_id, fd, bid),
+            Err(err) => self.retire(stat_id, Err(err), None),
         }
-    }
-
-    /// Cancel an open or its waiting stat. True if nothing is left in the kernel.
-    /// The stat has no entry, so its buffer frees at once.
-    pub(super) fn cancel_waiting(&mut self, op: Op) -> bool {
-        if matches!(op.kind, Kind::Open | Kind::Open2) {
-            self.stat_landed(op, Err(Errno::CANCELED));
-        }
-        if op.kind != Kind::Stat {
-            return false;
-        }
-        if let Some(b) = op.buf {
-            self.free_buf(b);
-        }
-        true
     }
 
     /// The queue owns the fd from here and never closes it again, nor cancels the close,
@@ -104,7 +74,7 @@ impl Io {
     /// A receive waiting for a buffer finds one. A multishot one on the provided ring
     /// needs a ring buffer, any other a free list one.
     pub(super) fn can_rearm(&self, id: OpId) -> bool {
-        let Some(op) = self.ops.get(id) else {
+        let Some(SlotState::WaitingRearm { op, .. }) = self.ops.get(id) else {
             return false;
         };
         let multi = op.kind == Kind::RecvMsg || (op.kind == Kind::Recv && op.multishot);

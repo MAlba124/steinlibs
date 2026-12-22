@@ -124,9 +124,7 @@ impl Io {
 
     fn read_at_in(&mut self, fd: RawFd, offset: u64) -> Result<OpId, IoError> {
         let bid = self.bufs.take_lent().map_err(|_| IoError::BuffersFull)?;
-        let mut op = Op::new(Kind::Read, fd).with_buf(bid);
-        op.offset = offset;
-        let id = self.insert_lent(op, bid)?;
+        let id = self.insert_lent(Op::new(Kind::Read, fd), bid)?;
         let mem = self.buffer(bid, 0, u32::MAX);
         self.submit(
             id,
@@ -163,7 +161,6 @@ impl Io {
     ) -> Result<OpId, IoError> {
         let buf = self.fits(buf, at, len)?;
         let mut op = Op::new(Kind::Read, fd);
-        op.offset = offset;
         // Reuse `sent`/`len` for the landing range.
         op.sent = at;
         op.len = len;
@@ -187,7 +184,7 @@ impl Io {
 
     fn read_stream_in(&mut self, fd: RawFd) -> Result<OpId, IoError> {
         let bid = self.bufs.take_lent().map_err(|_| IoError::BuffersFull)?;
-        let id = self.insert_lent(Op::new(Kind::Read, fd).with_buf(bid), bid)?;
+        let id = self.insert_lent(Op::new(Kind::Read, fd), bid)?;
         let mem = self.buffer(bid, 0, u32::MAX);
         self.submit(
             id,
@@ -210,8 +207,7 @@ impl Io {
         let buf = self.fits(buf, 0, len)?;
         let mut op = Op::new(Kind::Write, fd);
         op.len = len;
-        op.offset = offset;
-        let (id, bid) = self.insert_on(op, buf)?;
+        let (id, bid) = self.insert_on_extra(op, buf, offset)?;
         let mem = self.buffer(bid, 0, op.len);
         self.submit(
             id,
@@ -277,17 +273,17 @@ impl Io {
     /// Synchronous fd stat, for a stat that waited on its open.
     pub(super) fn stat_fd_now(&mut self, id: OpId, fd: RawFd, bid: u16) {
         let got = match borrow(&self.owned, fd) {
-            Some(f) => file::stat_now(f),
+            Some(file) => file::stat_now(file),
             None => Err(Errno::BADF),
         };
         match got {
-            Ok(m) => {
+            Ok(meta) => {
                 // No kernel entry holds it, the stat ran here.
                 let buf = self.landed(bid, file::META_LEN);
-                file::encode(&m, self.bufs.bytes_mut(&buf.id));
+                file::encode(&meta, self.bufs.bytes_mut(&buf.id));
                 self.retire(id, Ok(file::META_LEN), Some(buf));
             }
-            Err(e) => self.fail_read(id, bid, e),
+            Err(err) => self.retire(id, Err(err), None),
         }
     }
 
@@ -297,9 +293,7 @@ impl Io {
     }
 
     fn fallocate_in(&mut self, fd: RawFd, offset: u64, len: u64) -> Result<OpId, IoError> {
-        let mut op = Op::new(Kind::Fallocate, fd);
-        op.offset = offset;
-        let id = self.insert(op)?;
+        let id = self.insert(Op::new(Kind::Fallocate, fd))?;
         self.submit(
             id,
             queue::Op::Fallocate {
@@ -353,14 +347,19 @@ impl Io {
     }
 
     /// Start of a range no op in flight conflicts with. A write conflicts with any op.
-    fn free_range(&self, r: Region, at: usize, len: usize, write: bool) -> Option<*mut u8> {
-        let m = self.regions.get(r.0 as usize)?;
-        let end = at.checked_add(len).filter(|end| *end <= m.len())?;
-        let busy = self
-            .spans
-            .iter()
-            .any(|s| s.region == r.0 && s.at < end && at < s.end && (write || s.writes));
-        (!busy).then(|| m.at(at))
+    fn free_range(&self, region: Region, at: usize, len: usize, write: bool) -> Option<*mut u8> {
+        let pinned = self.regions.get(region.0 as usize)?;
+        let end = at.checked_add(len).filter(|end| *end <= pinned.len())?;
+        let busy = self.span_slots.iter().any(|&slot_index| {
+            let Some(span) = self.ops.slot_span(slot_index) else {
+                return false;
+            };
+            span.region() == region.0
+                && span.at < end
+                && at < span.end()
+                && (write || span.writes())
+        });
+        (!busy).then(|| pinned.at(at))
     }
 
     fn span_of(&self, r: Region, at: usize, len: u32) -> Result<Mem, IoError> {
@@ -381,16 +380,19 @@ impl Io {
     }
 
     /// Insert and submit a region op, its range a span until the last completion.
-    fn submit_span(&mut self, op: Op, r: Region, at: usize, q: queue::Op) -> Result<OpId, IoError> {
-        let id = self.insert(op)?;
-        self.spans.push(Span {
-            user: id.to_user_data(),
-            region: r.0,
-            at,
-            end: at + op.len as usize,
-            writes: op.kind == Kind::ReadMem,
-        });
-        self.submit(id, q)?;
+    fn submit_span(
+        &mut self,
+        op: Op,
+        region: Region,
+        at: usize,
+        len: u32,
+        qop: queue::Op,
+    ) -> Result<OpId, IoError> {
+        let pos = self.span_slots.len() as u32;
+        let span = Span::new(region.0, op.kind == Kind::ReadMem, at, len, pos);
+        let id = self.insert_with(op, Payload::Region(span))?;
+        self.span_slots.push(id.slot());
+        self.submit(id, qop)?;
         Ok(id)
     }
 
@@ -410,18 +412,19 @@ impl Io {
         &mut self,
         fd: RawFd,
         offset: u64,
-        r: Region,
+        region: Region,
         at: usize,
         len: u32,
     ) -> Result<OpId, IoError> {
-        let mem = self.span_of(r, at, len)?;
-        let op = mem_op(Kind::ReadMem, fd, offset, r, at, len);
+        let mem = self.span_of(region, at, len)?;
+        let mut op = Op::new(Kind::ReadMem, fd);
+        op.len = len;
         let read = queue::Op::Read {
             fd: raw(fd),
             mem,
             at: offset,
         };
-        self.submit_span(op, r, at, read)
+        self.submit_span(op, region, at, len, read)
     }
 
     /// Single write from a region, [`POSITION`] for fd position. Short writes are reported, not continued.
@@ -440,18 +443,19 @@ impl Io {
         &mut self,
         fd: RawFd,
         offset: u64,
-        r: Region,
+        region: Region,
         at: usize,
         len: u32,
     ) -> Result<OpId, IoError> {
-        let mem = self.span_of(r, at, len)?;
-        let op = mem_op(Kind::WriteMem, fd, offset, r, at, len);
+        let mem = self.span_of(region, at, len)?;
+        let mut op = Op::new(Kind::WriteMem, fd);
+        op.len = len;
         let write = queue::Op::Write {
             fd: raw(fd),
             mem,
             at: offset,
         };
-        self.submit_span(op, r, at, write)
+        self.submit_span(op, region, at, len, write)
     }
 
     /// `fsync`, or `fdatasync` with `data`. Completes with `Ok(0)`.
@@ -477,9 +481,7 @@ impl Io {
     }
 
     fn truncate_in(&mut self, fd: RawFd, len: u64) -> Result<OpId, IoError> {
-        let mut op = Op::new(Kind::Truncate, fd);
-        op.offset = len;
-        let id = self.insert(op)?;
+        let id = self.insert(Op::new(Kind::Truncate, fd))?;
         self.submit(id, queue::Op::Truncate { fd: raw(fd), len })?;
         Ok(id)
     }
@@ -626,27 +628,22 @@ impl Io {
 
     /// Frees `bid` if there is no slot.
     fn insert_lent(&mut self, op: Op, bid: u16) -> Result<OpId, IoError> {
-        self.insert(op).inspect_err(|_| {
-            self.free_buf(bid);
-        })
+        self.insert_with(op, Payload::ArenaBuf { bid, extra: 0 })
+            .inspect_err(|_| {
+                self.free_buf(bid);
+            })
     }
 
     /// Lends a path buffer the driver filled to `op`, whose `fd` is the directory its path
     /// resolves against until an open lands. Returns the op and the buffer's index.
     fn insert_path(&mut self, op: Op, bid: BufId) -> Result<(OpId, u16), IoError> {
-        let i = self.lend(bid)?;
-        let id = self.insert_lent(op.with_buf(i), i)?;
-        Ok((id, i))
+        let index = self.lend(bid)?;
+        let id = self.insert_lent(op, index)?;
+        Ok((id, index))
     }
 
     /// Op whose buffer only held kernel input.
     pub(super) fn done_path(&mut self, id: OpId, op: Op, res: i32) {
-        if let Some(b) = op.buf {
-            self.free_buf(b);
-        }
-        if let Some(slot) = self.ops.get_mut(id) {
-            slot.buf = None;
-        }
         if matches!(op.kind, Kind::Rename | Kind::Unlink | Kind::Mkdir) {
             // Named its directory while in flight, its completion names no descriptor.
             self.set_fd(id, -1);
@@ -654,24 +651,24 @@ impl Io {
         self.done_plain(id, res);
     }
 
-    pub(super) fn done_open(&mut self, id: OpId, op: Op, res: i32) {
-        if let Some(b) = op.buf {
-            self.free_buf(b);
-        }
-        if let Some(slot) = self.ops.get_mut(id) {
-            slot.buf = None;
-        }
+    pub(super) fn done_open(&mut self, id: OpId, res: i32) {
+        let waiting_stat = self.ops.waiting_stat(id);
         if res < 0 {
-            let e = Errno::from_raw_os_error(-res);
+            let err = Errno::from_raw_os_error(-res);
             // Named its directory while in flight, a failed one reports no descriptor.
             self.set_fd(id, -1);
-            self.retire(id, Err(e), None);
-            return self.stat_landed(op, Err(e));
+            self.retire(id, Err(err), None);
+            if let Some(stat_id) = waiting_stat {
+                self.stat_landed(stat_id, Err(err));
+            }
+            return;
         }
         // SAFETY: fresh from the kernel, nothing else has its number.
         let fd = unsafe { OwnedFd::from_raw_fd(res) };
         self.adopt(id, fd);
-        self.stat_landed(op, Ok(res));
+        if let Some(stat_id) = waiting_stat {
+            self.stat_landed(stat_id, Ok(res));
+        }
     }
 
     fn adopt(&mut self, id: OpId, fd: OwnedFd) {
@@ -683,12 +680,12 @@ impl Io {
 
     /// File read or stat. One buffer, one delivery.
     pub(super) fn done_file(&mut self, id: OpId, op: Op, res: i32) {
-        let Some(bid) = op.buf else {
+        if res < 0 {
+            return self.retire(id, Err(Errno::from_raw_os_error(-res)), None);
+        }
+        let Some(bid) = self.ops.take_arena_buf(id) else {
             return;
         };
-        if res < 0 {
-            return self.fail_read(id, bid, Errno::from_raw_os_error(-res));
-        }
         let len = match op.kind {
             Kind::Stat => file::META_LEN,
             _ => res as u32,
@@ -710,13 +707,4 @@ fn whole_path(path: &[u8]) -> Result<(), IoError> {
         Some(at) => Err(IoError::NulInPath { at }),
         None => Ok(()),
     }
-}
-
-fn mem_op(kind: Kind, fd: RawFd, offset: u64, r: Region, at: usize, len: u32) -> Op {
-    let mut op = Op::new(kind, fd);
-    op.offset = offset;
-    op.aux = u32::from(r.0);
-    op.sent = at as u32;
-    op.len = len;
-    op
 }

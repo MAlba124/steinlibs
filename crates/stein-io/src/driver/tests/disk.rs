@@ -431,9 +431,11 @@ fn check_slots_are_held_until_taken(back: Backend) {
 }
 
 #[test]
-fn an_operation_record_is_still_four_words() {
-    assert_eq!(size_of::<Op>(), 32);
-    assert_eq!(size_of::<Option<Op>>(), 32);
+fn an_operation_record_fits_compactly_in_one_cache_line_slot() {
+    assert_eq!(size_of::<Op>(), 20);
+    assert_eq!(size_of::<Option<Op>>(), 20);
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(size_of::<table::Slot>(), 64);
 }
 
 macro_rules! both {
