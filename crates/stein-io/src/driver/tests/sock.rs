@@ -855,147 +855,59 @@ fn check_a_length_past_the_buffer_is_refused(back: Backend) {
     }
 }
 
-/// Retiring a multishot recv on 0 bytes while F_MORE is set must cancel the armed queue slot.
-fn check_zero_byte_more_recv_cancels_armed_queue_slot(back: Backend) {
+/// An empty datagram is a message, so a repeating receive goes on past it.
+fn check_an_empty_datagram_leaves_a_repeating_receive_armed(back: Backend) {
     use std::net::UdpSocket;
-    driver!(io, back, ops = 4, bufs = 16, size = 256);
-    if io.provided_buffers() == 0 {
-        return;
-    }
-    let free = io.available();
-    let peer = UdpSocket::bind("127.0.0.1:0").expect("peer");
-    let rx_fd = io
-        .connect_udp(peer.local_addr().expect("peer addr"))
-        .expect("connect_udp");
-    peer.connect(io.local_addr(rx_fd).expect("rx addr"))
-        .expect("connect");
-
-    let recv_id = io.recv(rx_fd, true).expect("recv");
-    io.flush().expect("flush");
-    assert_eq!(io.q.in_flight(), 1, "{back:?} recv not armed in queue");
-
-    let cqe = Cqe {
-        user: recv_id.to_user_data(),
-        res: 0,
-        flags: queue::F_MORE,
-        addr: None,
-    };
-    io.complete(&cqe);
-
-    let comp = io.next_completion().expect("eof completion");
-    assert_eq!(comp.op, recv_id);
-    assert_eq!(comp.kind, Kind::Recv);
-    assert_eq!(comp.result, Ok(0));
-    assert!(comp.is_eof());
-    assert!(comp.is_final());
-    assert!(!io.is_live(recv_id));
-    assert_eq!(io.in_flight(), 0);
-    if let Some(buf) = comp.buf {
-        io.release(buf);
-    }
-
-    let start = Instant::now();
-    while io.q.in_flight() > 0 && start.elapsed() < LIMIT {
-        io.tick(Some(Duration::from_millis(5))).expect("tick");
-        assert!(
-            io.next_completion().is_none(),
-            "{back:?} stale cancel reported a completion"
-        );
-    }
-    assert_eq!(
-        io.q.in_flight(),
-        0,
-        "{back:?} leaked RecvMulti queue slot after 0-byte F_MORE"
-    );
-
-    peer.send(b"after").expect("send");
-    let next_id = io.recv(rx_fd, false).expect("recv next");
-    let next_comp = pump(&mut io).expect("next completion");
-    assert_eq!(next_comp.op, next_id);
-    assert_eq!(next_comp.result, Ok(5));
-    let next_buf = next_comp.buf.expect("buffer");
-    assert_eq!(io.filled(&next_buf), b"after");
-    io.release(next_buf);
-
-    assert!(io.close(rx_fd));
-    assert_eq!(io.available(), free);
-    assert_eq!(io.in_flight(), 0);
-}
-
-/// Retiring a multishot recv on 0 bytes with F_MORE while a chain is open keeps the chain open
-/// and cancels the armed slot once the chain closes.
-fn check_zero_byte_more_recv_defers_cancel_behind_open_chain(back: Backend) {
-    use std::net::UdpSocket;
-    driver!(io, back, ops = 8, bufs = 16, size = 256);
-    if io.provided_buffers() == 0 {
-        return;
-    }
-    let free = io.available();
-    let peer = UdpSocket::bind("127.0.0.1:0").expect("peer");
-    let rx_fd = io
-        .connect_udp(peer.local_addr().expect("peer addr"))
-        .expect("connect_udp");
-    peer.connect(io.local_addr(rx_fd).expect("rx addr"))
-        .expect("connect");
-
-    let recv_id = io.recv(rx_fd, true).expect("recv");
-    io.flush().expect("flush");
-    assert_eq!(io.q.in_flight(), 1, "{back:?} recv not armed in queue");
-
-    // Open a chain with a linked timeout.
-    io.q.link();
-    let head_id = io.timeout(Duration::from_millis(1)).expect("head timeout");
-    if back == Backend::Uring {
-        assert!(io.q.chain_pending(), "chain should be open before complete");
-    }
-
-    let cqe = Cqe {
-        user: recv_id.to_user_data(),
-        res: 0,
-        flags: queue::F_MORE,
-        addr: None,
-    };
-    io.complete(&cqe);
-
-    if back == Backend::Uring {
-        assert!(
-            io.q.chain_pending(),
-            "0-byte F_MORE cancel must not prematurely submit an open chain"
-        );
-    }
-
-    // Close the chain with its tail op and drain everything.
-    let tail_id = io.timeout(Duration::from_millis(1)).expect("tail timeout");
-    io.flush().expect("flush tail");
-
-    let mut saw_recv = false;
-    let mut saw_head = false;
-    let mut saw_tail = false;
-    let start = Instant::now();
-    while (io.q.in_flight() > 0 || !saw_recv || !saw_head || !saw_tail) && start.elapsed() < LIMIT {
-        while let Some(comp) = io.next_completion() {
-            if let Some(buf) = comp.buf {
+    // Below eight buffers there is no provided ring, the other receive path.
+    for bufs in [16, 4] {
+        driver!(io, back, ops = 4, bufs = bufs, size = 256);
+        let free = io.available();
+        let peer = UdpSocket::bind("127.0.0.1:0").expect("peer");
+        let fd = io
+            .connect_udp(peer.local_addr().expect("peer addr"))
+            .expect("connect_udp");
+        peer.connect(io.local_addr(fd).expect("addr"))
+            .expect("connect");
+        let id = io.recv(fd, true).expect("recv");
+        for sent in [&b""[..], b"one", b"", b"", b"two"] {
+            peer.send(sent).expect("send");
+            let done = pump(&mut io).expect("datagram");
+            assert_eq!(done.op, id, "{back:?}");
+            assert_eq!(done.result, Ok(sent.len() as u32), "{back:?}");
+            assert!(done.more && !done.is_eof(), "{back:?} {bufs} buffers");
+            if let Some(buf) = done.buf {
+                assert_eq!(io.filled(&buf), sent);
                 io.release(buf);
             }
-            if comp.op == recv_id {
-                assert!(!saw_recv, "{back:?} duplicate recv completion");
-                assert_eq!(comp.result, Ok(0));
-                saw_recv = true;
-            } else if comp.op == head_id {
-                saw_head = true;
-            } else if comp.op == tail_id {
-                saw_tail = true;
-            }
         }
-        if io.q.in_flight() > 0 || !saw_head || !saw_tail {
+        assert!(io.is_live(id));
+        assert!(io.close(fd));
+        let start = Instant::now();
+        while io.available() < free && start.elapsed() < LIMIT {
             io.tick(Some(Duration::from_millis(5))).expect("tick");
         }
+        assert_eq!(io.available(), free, "{back:?} lost a buffer");
     }
-    assert!(saw_recv && saw_head && saw_tail);
-    assert_eq!(io.q.in_flight(), 0, "{back:?} leaked queue slot");
-    assert!(io.close(rx_fd));
-    assert_eq!(io.available(), free);
-    assert_eq!(io.in_flight(), 0);
+}
+
+/// Zero never ends a repeating receive on a datagram socket, so one shut down for reading
+/// must block rather than return zero for ever.
+fn check_a_shut_datagram_socket_does_not_spin(back: Backend) {
+    use std::os::unix::net::UnixDatagram;
+    driver!(io, back, ops = 4, bufs = 16, size = 256);
+    let (near, _far) = UnixDatagram::pair().expect("pair");
+    let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+    udp.connect(udp.local_addr().expect("addr"))
+        .expect("connect");
+    near.shutdown(std::net::Shutdown::Read).expect("shutdown");
+    rustix::net::shutdown(&udp, rustix::net::Shutdown::Read).expect("shutdown");
+    for fd in [io.own(near.into()), io.own(udp.into())] {
+        io.recv(fd, true).expect("recv");
+    }
+    for _ in 0..4 {
+        io.tick(Some(Duration::from_millis(5))).expect("tick");
+        assert!(io.next_completion().is_none(), "{back:?}");
+    }
 }
 
 macro_rules! both {
@@ -1011,6 +923,8 @@ macro_rules! both {
 }
 
 both! {
+    an_empty_datagram_leaves_a_repeating_receive_armed => check_an_empty_datagram_leaves_a_repeating_receive_armed,
+    a_shut_datagram_socket_does_not_spin => check_a_shut_datagram_socket_does_not_spin,
     socket_options_are_set => check_socket_options_are_set,
     linked_options_run_in_order => check_linked_options_run_in_order,
     a_sized_receive_takes_exactly_its_length => check_a_sized_receive_takes_exactly_its_length,
@@ -1023,6 +937,4 @@ both! {
     a_splice_into_a_full_socket_is_cut_short => check_a_splice_into_a_full_socket_is_cut_short,
     a_pipe_carries_bytes => check_a_pipe_carries_bytes,
     a_length_past_the_buffer_is_refused => check_a_length_past_the_buffer_is_refused,
-    zero_byte_more_recv_cancels_armed_queue_slot => check_zero_byte_more_recv_cancels_armed_queue_slot,
-    zero_byte_more_recv_defers_cancel_behind_open_chain => check_zero_byte_more_recv_defers_cancel_behind_open_chain,
 }

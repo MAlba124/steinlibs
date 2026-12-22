@@ -682,3 +682,68 @@ fn gzip(plain: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&(plain.len() as u32).to_le_bytes());
     out
 }
+
+/// Run `hosts` as lookups one after another. Whether each finished in time.
+fn lookups_finish(fetch: &mut Fetch<'_>, hosts: &[&str]) -> Vec<bool> {
+    hosts
+        .iter()
+        .map(|host| {
+            fetch.lookup(host);
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(1) {
+                fetch.poll(Some(Duration::from_millis(10))).expect("poll");
+                if let Some(found) = fetch.next_lookup() {
+                    assert!(matches!(found.result, Err(FetchError::NoSuchHost)));
+                    return true;
+                }
+            }
+            false
+        })
+        .collect()
+}
+
+/// Answer `queries` with no such name, an empty datagram ahead of each.
+fn resolver(socket: std::net::UdpSocket, queries: usize) -> std::thread::JoinHandle<()> {
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("timeout");
+    std::thread::spawn(move || {
+        let mut query = [0u8; 512];
+        for _ in 0..queries {
+            let Ok((len, from)) = socket.recv_from(&mut query) else {
+                return;
+            };
+            socket.send_to(b"", from).expect("empty");
+            // The question back as a response, recursion available, NXDOMAIN.
+            (query[2], query[3]) = (0x81, 0x83);
+            socket.send_to(&query[..len], from).expect("answer");
+        }
+    })
+}
+
+#[test]
+fn lookups_go_on_after_an_empty_datagram() {
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+    let addr = socket.local_addr().expect("addr");
+    let server = resolver(socket, 3);
+    engine!(fetch, Config::default());
+    fetch = fetch.with_servers(vec![addr]);
+    let hosts = ["one.example", "two.example", "three.example"];
+    assert_eq!(lookups_finish(&mut fetch, &hosts), [true; 3]);
+    server.join().expect("resolver");
+}
+
+/// A resolver that is down refuses the query, which ends the shared receive with an error.
+#[test]
+fn lookups_go_on_once_a_refusing_resolver_is_back() {
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+    let addr = socket.local_addr().expect("addr");
+    drop(socket);
+    engine!(fetch, Config::default());
+    fetch = fetch.with_servers(vec![addr]);
+    assert_eq!(lookups_finish(&mut fetch, &["down.example"]), [false]);
+    let socket = std::net::UdpSocket::bind(addr).expect("bind again");
+    let server = resolver(socket, 1);
+    assert_eq!(lookups_finish(&mut fetch, &["up.example"]), [true]);
+    server.join().expect("resolver");
+}

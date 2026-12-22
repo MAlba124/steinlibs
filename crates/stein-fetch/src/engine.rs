@@ -1022,6 +1022,17 @@ impl<'a> Fetch<'a> {
             self.drop_buf(c.buf);
             return;
         }
+        let (fd, ended) = (c.fd, c.is_final());
+        self.on_datagram(c);
+        // An error, an ICMP refusal say, ended the receive every lookup shares. If it
+        // cannot be armed again the next lookup opens a fresh socket.
+        if ended && self.io.recv(fd, true).is_err() {
+            self.io.close(fd);
+            self.dns_fd = None;
+        }
+    }
+
+    fn on_datagram(&mut self, c: Completion) {
         // A reply fits a datagram; copied to the stack rather than the heap
         // so a resolver's answer costs no allocation.
         let mut bytes = [0u8; DNS_REPLY_MAX];

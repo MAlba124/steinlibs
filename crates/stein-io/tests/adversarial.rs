@@ -279,22 +279,19 @@ fn recv_multi_zero_byte_udp_datagram_does_not_leak_slots() {
             io.flush().unwrap();
             peer.send(b"").unwrap();
 
-            let eof = wait_for_op(&mut io, recv_id, backend);
-            assert_eq!(eof.kind, Kind::Recv);
-            assert_eq!(eof.result, Ok(0), "round {round} on {backend:?}");
-            assert!(eof.is_eof());
-            assert!(eof.is_final());
-            assert!(!io.is_live(recv_id));
-            if let Some(buf) = eof.buf {
+            let empty = wait_for_op(&mut io, recv_id, backend);
+            assert_eq!(empty.kind, Kind::Recv);
+            assert_eq!(empty.result, Ok(0), "round {round} on {backend:?}");
+            assert!(empty.more && !empty.is_eof());
+            assert!(io.is_live(recv_id));
+            if let Some(buf) = empty.buf {
                 io.release(buf);
             }
 
-            // A leaked RecvMulti would eat this datagram or exhaust queue slots.
+            // The same receive takes the next datagram.
             let payload = format!("msg-{round}");
             peer.send(payload.as_bytes()).unwrap();
-            let next_id = io.recv(rx_fd, false).unwrap();
-            let got = wait_for_op(&mut io, next_id, backend);
-            assert_eq!(got.kind, Kind::Recv);
+            let got = wait_for_op(&mut io, recv_id, backend);
             assert_eq!(
                 got.result,
                 Ok(payload.len() as u32),
@@ -307,6 +304,11 @@ fn recv_multi_zero_byte_udp_datagram_does_not_leak_slots() {
                 "round {round} on {backend:?}"
             );
             io.release(buf);
+
+            // A receive the cancel misses would exhaust the queue slots.
+            assert!(io.cancel(recv_id));
+            io.tick(Some(Duration::from_millis(1))).unwrap();
+            assert!(io.next_completion().is_none());
         }
 
         io.close(rx_fd);

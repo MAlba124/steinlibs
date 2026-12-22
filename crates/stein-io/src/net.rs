@@ -174,6 +174,12 @@ pub fn connect_result(fd: impl std::os::fd::AsFd) -> Result<(), Errno> {
     }
 }
 
+/// Whether a receive of zero bytes on `fd` was an empty datagram and more may follow. A
+/// datagram socket shut down for reading would block instead, so zero is never its end.
+pub(crate) fn is_datagram(fd: impl AsFd) -> bool {
+    matches!(net::sockopt::socket_type(fd), Ok(SocketType::DGRAM))
+}
+
 /// Datagram socket with a fixed peer. The kernel drops packets from other addresses.
 pub fn udp_connect(addr: SocketAddr) -> Result<OwnedFd, Errno> {
     let fd = socket(addr, SocketType::DGRAM)?;

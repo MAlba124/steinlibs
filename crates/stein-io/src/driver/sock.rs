@@ -120,7 +120,8 @@ impl Io {
         self.resubmit_failed(id, op, res);
     }
 
-    /// Driver supplies the buffer. `repeating` stays armed, multishot on the buffer ring.
+    /// Driver supplies the buffer. `repeating` stays armed until end of stream, multishot on
+    /// the buffer ring. An empty datagram does not end it.
     pub fn recv(&mut self, fd: RawFd, repeating: bool) -> Result<OpId, IoError> {
         self.call(|io| io.recv_in(fd, repeating))
     }
@@ -166,8 +167,7 @@ impl Io {
         };
         let count = cqe.res as u32;
         let buf = Some(self.landed(bid, count));
-        // EOF ends even a repeating receive.
-        if !op.multishot || count == 0 {
+        if !op.multishot || self.at_end(&op, count) {
             return self.retire(id, Ok(count), buf);
         }
         self.deliver_more(id, op, Ok(count), buf, None);
@@ -185,25 +185,20 @@ impl Io {
         }
         let count = cqe.res as u32;
         let buf = self.hold(cqe.buffer(), count);
-        if count == 0 {
-            // EOF ends a multishot even if F_MORE is set (0-byte datagrams).
-            let armed_key = cqe.more().then(|| self.ops.in_flight_key(id)).flatten();
-            self.retire(id, Ok(0), buf);
-            if let Some(key) = armed_key
-                && self.q.cancel(key)
-                && self.q.backend() == Backend::Uring
-                && !self.q.chain_pending()
-            {
-                let _ = self.q.submit();
-            }
-            return;
+        if self.at_end(&op, count) {
+            return self.retire(id, Ok(0), buf);
         }
         self.deliver_more(id, op, Ok(count), buf, None);
         if !cqe.more() && !self.stopped(id, stopping) {
-            // Kernel ended the multishot, usually ring dry. Rearm.
+            // Kernel ended the multishot, ring dry or an empty datagram. Rearm.
             let res = self.arm_recv(id, op.fd, true);
             self.resubmit_failed(id, op, res);
         }
+    }
+
+    /// Zero bytes end a repeating receive, unless they were an empty datagram.
+    fn at_end(&self, op: &Op, count: u32) -> bool {
+        count == 0 && !borrow(&self.owned, op.fd).is_some_and(net::is_datagram)
     }
 
     fn selected_failed(&mut self, id: OpId, stopping: bool, cqe: &Cqe) {

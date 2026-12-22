@@ -153,7 +153,8 @@ pub struct Completion {
     pub kind: Kind,
     /// The descriptor, or `-1` for a timeout.
     pub fd: RawFd,
-    /// Bytes transferred. `Ok(0)` from a [`Kind::Recv`] is end of stream.
+    /// Bytes transferred. A final `Ok(0)` from a [`Kind::Recv`] is end of stream, one with
+    /// `more` an empty datagram.
     pub result: Result<u32, rustix::io::Errno>,
     /// The filled buffer, for a receive. The caller must release it.
     pub buf: Option<Buf>,
@@ -164,9 +165,10 @@ pub struct Completion {
 }
 
 impl Completion {
-    /// End of stream, for a receive or a file read.
+    /// End of stream, for a receive or a file read. A one-shot [`Kind::Recv`] of an empty
+    /// datagram looks the same.
     pub fn is_eof(&self) -> bool {
-        matches!(self.kind, Kind::Recv | Kind::Read) && matches!(self.result, Ok(0))
+        !self.more && matches!(self.kind, Kind::Recv | Kind::Read) && matches!(self.result, Ok(0))
     }
 
     /// The operation ended and its slot is gone.
