@@ -181,16 +181,14 @@ impl Io {
     }
 
     pub(super) fn done_recv(&mut self, id: OpId, op: Op, stopping: bool, cqe: &Cqe) {
-        if self.ops.arena_buf(id).is_none() {
+        let Some(bid) = self.ops.take_arena_buf(id) else {
             // Kernel picked from the ring.
             return self.done_selected(id, op, stopping, cqe);
-        }
+        };
         if cqe.res < 0 {
+            self.free_buf(bid);
             return self.retire(id, Err(Errno::from_raw_os_error(-cqe.res)), None);
         }
-        let Some(bid) = self.ops.take_arena_buf(id) else {
-            return;
-        };
         let count = cqe.res as u32;
         let buf = Some(self.landed(bid, count));
         if !op.multishot || self.at_end(&op, count) {

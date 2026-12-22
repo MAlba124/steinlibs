@@ -99,11 +99,16 @@ impl SmallPayload {
         matches!(self, SmallPayload::None)
     }
 
-    pub(super) fn into_payload(self) -> Payload {
+    /// Read through the reference, a copy of the whole first would stall on narrow stores.
+    #[inline(always)]
+    pub(super) fn as_payload(&self) -> Payload {
         match self {
             SmallPayload::None => Payload::None,
-            SmallPayload::ArenaBuf { bid, extra } => Payload::ArenaBuf { bid, extra },
-            SmallPayload::Region(span) => Payload::Region(span),
+            SmallPayload::ArenaBuf { bid, extra } => Payload::ArenaBuf {
+                bid: *bid,
+                extra: *extra,
+            },
+            SmallPayload::Region(span) => Payload::Region(*span),
         }
     }
 }
@@ -127,10 +132,12 @@ pub(super) enum SlotState {
         stopping: bool,
         chained: bool,
     },
-    /// Receive waiting for arena or ring buffer capacity before submitting.
+    /// Receive waiting for arena or ring buffer capacity before submitting, linked to the
+    /// slots that began waiting before and after it.
     WaitingRearm {
         op: Op,
-        rearm_pos: u32,
+        prev: u32,
+        next: u32,
     },
     /// Stat waiting on an in-flight `Open` or `Open2`, never submitted to the queue.
     WaitingStat {
@@ -173,6 +180,18 @@ pub(super) struct CancelledInFlight {
     pub(super) waiting_stat: Option<OpId>,
 }
 
+/// What an op that ended still held, for the driver to give back.
+pub(super) struct Ended {
+    pub(super) kind: Kind,
+    /// Descriptors it was counted on, -1 for none.
+    pub(super) fds: [RawFd; 2],
+    pub(super) chained: bool,
+    pub(super) payload: Payload,
+}
+
+/// No slot, the end of the waiting list.
+const NO_SLOT: u32 = u32::MAX;
+
 /// One generational slot record, alone on a 64-byte cache line.
 #[repr(align(64))]
 pub(super) struct Slot {
@@ -198,6 +217,9 @@ pub(super) struct Table {
     retired_done: u32,
     /// Upper bound of slot indices ever allocated.
     high_water: u32,
+    /// Ends of the list through `WaitingRearm` slots, oldest first.
+    rearm_head: u32,
+    rearm_tail: u32,
 }
 
 impl Table {
@@ -229,6 +251,8 @@ impl Table {
             quarantined: 0,
             retired_done: 0,
             high_water: 0,
+            rearm_head: NO_SLOT,
+            rearm_tail: NO_SLOT,
         }
     }
 
@@ -251,60 +275,61 @@ impl Table {
     }
 
     /// Insert an op into a free slot as `InFlight` with `NO_KEY`. `None` when full.
+    ///
+    /// Inline so the fields are stored straight into the slot. Building the state elsewhere
+    /// and copying it over stalls on the narrow stores behind it (measured).
+    #[inline(always)]
     pub(super) fn insert_in_flight(&mut self, op: Op, payload: Payload) -> Option<OpId> {
-        let state = match payload {
-            Payload::None => SlotState::InFlight {
-                op,
-                key: queue::Key(NO_KEY),
-                payload: SmallPayload::None,
-                stopping: false,
-                chained: false,
-            },
-            Payload::ArenaBuf { bid, extra } => SlotState::InFlight {
-                op,
-                key: queue::Key(NO_KEY),
-                payload: SmallPayload::ArenaBuf { bid, extra },
-                stopping: false,
-                chained: false,
-            },
-            Payload::Region(span) => SlotState::InFlight {
-                op,
-                key: queue::Key(NO_KEY),
-                payload: SmallPayload::Region(span),
-                stopping: false,
-                chained: false,
-            },
-            Payload::Shared(held) => SlotState::InFlightShared {
-                op,
-                key: queue::Key(NO_KEY),
-                held,
-                stopping: false,
-                chained: false,
-            },
+        let payload = match payload {
+            Payload::None => SmallPayload::None,
+            Payload::ArenaBuf { bid, extra } => SmallPayload::ArenaBuf { bid, extra },
+            Payload::Region(span) => SmallPayload::Region(span),
+            Payload::Shared(held) => return self.insert_shared(op, held),
         };
-        self.insert_state(state)
+        let (handle, state) = self.claim()?;
+        *state = SlotState::InFlight {
+            op,
+            key: queue::Key(NO_KEY),
+            payload,
+            stopping: false,
+            chained: false,
+        };
+        Some(handle)
+    }
+
+    fn insert_shared(&mut self, op: Op, held: Held) -> Option<OpId> {
+        let (handle, state) = self.claim()?;
+        *state = SlotState::InFlightShared {
+            op,
+            key: queue::Key(NO_KEY),
+            held,
+            stopping: false,
+            chained: false,
+        };
+        Some(handle)
     }
 
     /// Insert a waiting stat op. `None` when full.
     pub(super) fn insert_waiting_stat(&mut self, bid: u16) -> Option<OpId> {
-        self.insert_state(SlotState::WaitingStat { bid })
+        let (handle, state) = self.claim()?;
+        *state = SlotState::WaitingStat { bid };
+        Some(handle)
     }
 
-    fn insert_state(&mut self, state: SlotState) -> Option<OpId> {
+    /// Take a free slot, its state for the caller to write.
+    #[inline(always)]
+    fn claim(&mut self) -> Option<(OpId, &mut SlotState)> {
         if self.active >= self.max_live || self.free_len == 0 {
             return None;
         }
         self.free_len -= 1;
-        let slot_index = self.free[self.free_len as usize] as usize;
-        let slot = &mut self.slots[slot_index];
+        let slot_index = self.free[self.free_len as usize];
+        let slot = &mut self.slots[slot_index as usize];
         // Odd is active.
         slot.generation = slot.generation.wrapping_add(1);
-        slot.state = state;
         self.active += 1;
-        if slot_index as u32 >= self.high_water {
-            self.high_water = slot_index as u32 + 1;
-        }
-        Some(id(slot_index, slot.generation))
+        self.high_water = self.high_water.max(slot_index + 1);
+        Some((id(slot_index as usize, slot.generation), &mut slot.state))
     }
 
     fn contains(&self, handle: OpId) -> bool {
@@ -485,49 +510,86 @@ impl Table {
         })
     }
 
-    /// Transition `InFlight` to `WaitingRearm` at `rearm_pos`.
-    pub(super) fn park_rearm(&mut self, handle: OpId, rearm_pos: u32) -> bool {
+    /// Transition `InFlight` to `WaitingRearm` at the end of the waiting list.
+    pub(super) fn park_rearm(&mut self, handle: OpId) -> bool {
+        let tail = self.rearm_tail;
         let Some(state) = self.get_mut(handle) else {
             return false;
         };
-        match core::mem::replace(state, SlotState::Free) {
-            SlotState::InFlight { op, payload, .. } => {
-                debug_assert!(payload.is_none());
-                *state = SlotState::WaitingRearm { op, rearm_pos };
-                true
-            }
-            other => {
-                *state = other;
-                false
-            }
+        let SlotState::InFlight { op, payload, .. } = state else {
+            return false;
+        };
+        debug_assert!(payload.is_none());
+        *state = SlotState::WaitingRearm {
+            op: *op,
+            prev: tail,
+            next: NO_SLOT,
+        };
+        match self.rearm_links(tail) {
+            Some((_, next)) => *next = handle.slot(),
+            None => self.rearm_head = handle.slot(),
         }
+        self.rearm_tail = handle.slot();
+        true
     }
 
-    /// Transition `WaitingRearm` back to `InFlight` with `NO_KEY`, returning `(op, rearm_pos)`.
-    pub(super) fn unpark_rearm(&mut self, handle: OpId) -> Option<(Op, u32)> {
+    /// Transition `WaitingRearm` back to `InFlight` with `NO_KEY`, returning the op.
+    pub(super) fn unpark_rearm(&mut self, handle: OpId) -> Option<Op> {
         let state = self.get_mut(handle)?;
-        match core::mem::replace(state, SlotState::Free) {
-            SlotState::WaitingRearm { op, rearm_pos } => {
-                *state = SlotState::InFlight {
-                    op,
-                    key: queue::Key(NO_KEY),
-                    payload: SmallPayload::None,
-                    stopping: false,
-                    chained: false,
-                };
-                Some((op, rearm_pos))
-            }
-            other => {
-                *state = other;
-                None
-            }
+        let SlotState::WaitingRearm { op, prev, next } = *state else {
+            return None;
+        };
+        *state = SlotState::InFlight {
+            op,
+            key: queue::Key(NO_KEY),
+            payload: SmallPayload::None,
+            stopping: false,
+            chained: false,
+        };
+        self.unlink_rearm(prev, next);
+        Some(op)
+    }
+
+    /// The links of the waiting slot at `slot_index`.
+    fn rearm_links(&mut self, slot_index: u32) -> Option<(&mut u32, &mut u32)> {
+        match &mut self.slots.get_mut(slot_index as usize)?.state {
+            SlotState::WaitingRearm { prev, next, .. } => Some((prev, next)),
+            _ => None,
         }
     }
 
-    /// Update `rearm_pos` on a `WaitingRearm` slot after a swap-remove in `rearm`.
-    pub(super) fn set_rearm_pos(&mut self, handle: OpId, pos: u32) {
-        if let Some(SlotState::WaitingRearm { rearm_pos, .. }) = self.get_mut(handle) {
-            *rearm_pos = pos;
+    /// Join the neighbours of a slot that left the waiting list.
+    fn unlink_rearm(&mut self, prev: u32, next: u32) {
+        match self.rearm_links(prev) {
+            Some((_, after)) => *after = next,
+            None => self.rearm_head = next,
+        }
+        match self.rearm_links(next) {
+            Some((before, _)) => *before = prev,
+            None => self.rearm_tail = prev,
+        }
+    }
+
+    fn waiting_at(&self, slot_index: u32) -> Option<OpId> {
+        let slot = self.slots.get(slot_index as usize)?;
+        Some(id(slot_index as usize, slot.generation))
+    }
+
+    /// The op that waited longest for a buffer.
+    pub(super) fn first_rearm(&self) -> Option<OpId> {
+        self.waiting_at(self.rearm_head)
+    }
+
+    /// The op that began to wait last.
+    pub(super) fn last_rearm(&self) -> Option<OpId> {
+        self.waiting_at(self.rearm_tail)
+    }
+
+    /// The op that began to wait after `handle`. `None` once `handle` waits no more.
+    pub(super) fn next_rearm(&self, handle: OpId) -> Option<OpId> {
+        match self.get(handle)? {
+            SlotState::WaitingRearm { next, .. } => self.waiting_at(*next),
+            _ => None,
         }
     }
 
@@ -626,45 +688,116 @@ impl Table {
         Some(*key)
     }
 
-    /// Transition a live slot to `Retired`. Returns the previous `SlotState` for unified cleanup.
-    pub(super) fn retire_slot(&mut self, handle: OpId) -> Option<SlotState> {
-        if !self.contains(handle) {
-            return None;
+    /// Transition a live slot to `Retired`, returning what it held.
+    pub(super) fn retire_slot(&mut self, handle: OpId) -> Option<Ended> {
+        match self.retire_plain(handle) {
+            Some(ended) => Some(ended),
+            None => self.retire_other(handle),
         }
-        let slot = &mut self.slots[handle.slot() as usize];
-        let (kind, fd, aux) = match &slot.state {
-            SlotState::InFlight { op, .. }
-            | SlotState::InFlightShared { op, .. }
-            | SlotState::WaitingRearm { op, .. } => (op.kind, op.fd, op.aux),
-            SlotState::WaitingStat { .. } => (Kind::Stat, -1, STAT_WAITS),
-            SlotState::Retired { .. } | SlotState::Free | SlotState::Quarantined { .. } => {
-                return None;
-            }
-        };
-        let previous = core::mem::replace(&mut slot.state, SlotState::Retired { kind, fd, aux });
-        self.retired_done += 1;
-        Some(previous)
     }
 
-    /// Remove any active slot and return its index to `free` unless its generation wrapped to 0.
-    pub(super) fn free_active(&mut self, handle: OpId) -> Option<SlotState> {
+    /// [`Table::retire_slot`] of an `InFlight` slot, `None` for any other.
+    ///
+    /// Inline and field by field for the reason [`Table::insert_in_flight`] is.
+    #[inline(always)]
+    pub(super) fn retire_plain(&mut self, handle: OpId) -> Option<Ended> {
+        let state = self.get_mut(handle)?;
+        let SlotState::InFlight {
+            op,
+            payload,
+            chained,
+            ..
+        } = state
+        else {
+            return None;
+        };
+        let ended = Ended {
+            kind: op.kind,
+            fds: fds_of(op),
+            chained: *chained,
+            payload: payload.as_payload(),
+        };
+        *state = SlotState::Retired {
+            kind: op.kind,
+            fd: op.fd,
+            aux: op.aux,
+        };
+        self.retired_done += 1;
+        Some(ended)
+    }
+
+    /// [`Table::retire_slot`] of any slot but an `InFlight` one.
+    #[inline(never)]
+    pub(super) fn retire_other(&mut self, handle: OpId) -> Option<Ended> {
         if !self.contains(handle) {
             return None;
         }
-        let slot_index = handle.slot() as usize;
-        let slot = &mut self.slots[slot_index];
-        let previous = core::mem::replace(&mut slot.state, SlotState::Free);
-        if matches!(previous, SlotState::Retired { .. }) {
-            self.retired_done -= 1;
+        let state = &mut self.slots[handle.slot() as usize].state;
+        let (kind, fd, aux) = match state {
+            SlotState::InFlightShared { op, .. } | SlotState::WaitingRearm { op, .. } => {
+                (op.kind, op.fd, op.aux)
+            }
+            SlotState::WaitingStat { .. } => (Kind::Stat, -1, STAT_WAITS),
+            _ => return None,
+        };
+        let ended = match core::mem::replace(state, SlotState::Retired { kind, fd, aux }) {
+            SlotState::InFlightShared {
+                op, held, chained, ..
+            } => Ended {
+                kind,
+                fds: fds_of(&op),
+                chained,
+                payload: Payload::Shared(held),
+            },
+            SlotState::WaitingRearm { op, prev, next } => {
+                self.unlink_rearm(prev, next);
+                Ended {
+                    kind,
+                    fds: fds_of(&op),
+                    chained: false,
+                    payload: Payload::None,
+                }
+            }
+            SlotState::WaitingStat { bid } => Ended {
+                kind,
+                fds: [-1, -1],
+                chained: false,
+                payload: Payload::ArenaBuf { bid, extra: 0 },
+            },
+            _ => return None,
+        };
+        self.retired_done += 1;
+        Some(ended)
+    }
+
+    /// Free a `Retired` slot. False for any other.
+    pub(super) fn free_retired(&mut self, handle: OpId) -> bool {
+        if !self.is_retired(handle) {
+            return false;
         }
+        self.slots[handle.slot() as usize].state = SlotState::Free;
+        self.retired_done -= 1;
+        self.end_active(handle.slot());
+        true
+    }
+
+    /// Free a live slot, returning what it held.
+    pub(super) fn free_active(&mut self, handle: OpId) -> Option<Ended> {
+        let ended = self.retire_slot(handle)?;
+        self.free_retired(handle);
+        Some(ended)
+    }
+
+    /// Return a slot that was active to `free`, unless its generation wrapped to 0.
+    fn end_active(&mut self, slot_index: u32) {
         self.active -= 1;
+        let slot = &mut self.slots[slot_index as usize];
         // Even is free. Wrapping to 0 retires the slot permanently to prevent ABA.
         slot.generation = slot.generation.wrapping_add(1);
         if slot.generation != 0 {
-            self.free[self.free_len as usize] = slot_index as u32;
+            self.free[self.free_len as usize] = slot_index;
             self.free_len += 1;
         }
-        Some(previous)
     }
 
     /// Atomically cancel an active `InFlight` or `InFlightShared` slot, moving it to
@@ -690,7 +823,7 @@ impl Table {
                 payload,
                 chained,
                 ..
-            } => (op, key, payload.into_payload(), chained),
+            } => (op, key, payload.as_payload(), chained),
             SlotState::InFlightShared {
                 op,
                 key,

@@ -284,19 +284,18 @@ fn waiting_rearm_waiting_stat_and_retired_transitions() {
         .insert_in_flight(Op::new(Kind::Recv, 10), Payload::None)
         .expect("recv");
     table.mark_submitted(recv, queue::Key(42), false);
-    assert!(table.park_rearm(recv, 0));
+    assert!(table.park_rearm(recv));
     assert!(table.is_live(recv));
     assert_eq!(table.op_fd(recv), Some(10));
-    table.set_rearm_pos(recv, 3);
-    let (unparked_op, pos) = table.unpark_rearm(recv).expect("unpark");
+    let unparked_op = table.unpark_rearm(recv).expect("unpark");
     assert_eq!(unparked_op.fd, 10);
-    assert_eq!(pos, 3);
+    assert_eq!(table.first_rearm(), None);
     assert!(table.retire_slot(recv).is_some());
     assert!(!table.is_live(recv));
     assert!(table.is_retired(recv));
     assert_eq!(table.op_fd(recv), Some(10));
     assert_eq!(table.in_flight(), 0);
-    assert!(table.free_active(recv).is_some());
+    assert!(table.free_retired(recv));
     assert_invariants(&table);
 
     // Open + WaitingStat attachment, cancel open returns waiting_stat and quarantines open.
@@ -318,7 +317,7 @@ fn waiting_rearm_waiting_stat_and_retired_transitions() {
     assert_eq!(table.in_flight(), 1);
     assert!(table.retire_slot(stat).is_some());
     assert_eq!(table.in_flight(), 0);
-    assert!(table.free_active(stat).is_some());
+    assert!(table.free_retired(stat));
     assert!(table.reap_quarantined(open.to_user_data()).is_some());
     assert_invariants(&table);
 
@@ -338,7 +337,7 @@ fn waiting_rearm_waiting_stat_and_retired_transitions() {
     table.attach_stat(landed_open, late_stat);
     assert_eq!(table.open_for_stat(landed_open), None);
     assert!(table.free_active(late_stat).is_some());
-    assert!(table.free_active(landed_open).is_some());
+    assert!(table.free_retired(landed_open));
     assert_invariants(&table);
 }
 
@@ -403,12 +402,21 @@ fn insert_random_op(table: &mut Table, rng: &mut u64, step: u32) -> Option<OpId>
     inserted
 }
 
+fn rearm_order(table: &Table) -> Vec<OpId> {
+    let order: Vec<OpId> =
+        std::iter::successors(table.first_rearm(), |id| table.next_rearm(*id)).collect();
+    assert_eq!(order.last().copied(), table.last_rearm());
+    order
+}
+
 #[test]
 fn randomized_state_machine_transitions_preserve_all_invariants() {
     let mut table = Table::with_quarantine(8, 16);
     let mut live_ids: Vec<OpId> = Vec::new();
     let mut retired_ids: Vec<OpId> = Vec::new();
     let mut quarantined_users: HashMap<u64, Kind> = HashMap::new();
+    // Slots waiting for a buffer, in the order they began to.
+    let mut waiting: Vec<OpId> = Vec::new();
     let mut rng = 0x9e37_79b9_7f4a_7c15u64;
 
     let steps = if cfg!(miri) { 100 } else { 2000 };
@@ -427,10 +435,12 @@ fn randomized_state_machine_transitions_preserve_all_invariants() {
                 let handle = live_ids[idx];
                 match table.get(handle) {
                     Some(SlotState::InFlight { payload, .. }) if payload.is_none() => {
-                        assert!(table.park_rearm(handle, 0));
+                        assert!(table.park_rearm(handle));
+                        waiting.push(handle);
                     }
                     Some(SlotState::WaitingRearm { .. }) => {
                         assert!(table.unpark_rearm(handle).is_some());
+                        waiting.retain(|other| *other != handle);
                     }
                     _ => {}
                 }
@@ -463,7 +473,11 @@ fn randomized_state_machine_transitions_preserve_all_invariants() {
                 let idx = (next_rand(&mut rng) as usize) % retired_ids.len();
                 let handle = retired_ids.swap_remove(idx);
                 assert!(table.is_retired(handle));
-                assert!(table.free_active(handle).is_some());
+                assert!(
+                    table.free_active(handle).is_none(),
+                    "a retired slot holds nothing"
+                );
+                assert!(table.free_retired(handle));
             }
             _ if !quarantined_users.is_empty() => {
                 let (&user, &expected_kind) = quarantined_users.iter().next().unwrap();
@@ -473,6 +487,8 @@ fn randomized_state_machine_transitions_preserve_all_invariants() {
             }
             _ => {}
         }
+        waiting.retain(|handle| table.is_live(*handle));
+        assert_eq!(rearm_order(&table), waiting, "step {step}");
         assert_invariants(&table);
     }
 
@@ -480,7 +496,7 @@ fn randomized_state_machine_transitions_preserve_all_invariants() {
         assert!(table.free_active(handle).is_some());
     }
     for handle in retired_ids.drain(..) {
-        assert!(table.free_active(handle).is_some());
+        assert!(table.free_retired(handle));
     }
     for user in quarantined_users.keys().copied() {
         assert!(table.reap_quarantined(user).is_some());

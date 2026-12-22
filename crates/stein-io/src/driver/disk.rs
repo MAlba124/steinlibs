@@ -628,6 +628,7 @@ impl Io {
     }
 
     /// Frees `bid` if there is no slot.
+    #[inline(always)]
     fn insert_lent(&mut self, op: Op, bid: u16) -> Result<OpId, IoError> {
         self.insert_with(op, Payload::ArenaBuf { bid, extra: 0 })
             .inspect_err(|_| {

@@ -16,7 +16,7 @@ use crate::pinned::Pinned;
 use crate::queue::{self, Cqe, Fd, Mem, Queue, Setup, Want};
 pub use crate::queue::{Backend, CWD, RingFlags};
 pub use mail::Waker;
-use table::{Held, OpenForStat, Payload, SlotState, Span, Table};
+use table::{Ended, Held, OpenForStat, Payload, SlotState, Span, Table};
 
 /// Memory a [`Io::send_shared`] reads from. The driver holds a reference until the send's
 /// last completion, so the caller may drop its own at once.
@@ -87,8 +87,6 @@ pub struct Io {
     /// Adopted mailboxes. A post goes only to one of these, and a ring one, which a ring
     /// close refuses, closes here.
     peers: Vec<Peer>,
-    /// Compact index of `WaitingRearm` ops waiting on buffer capacity.
-    rearm: Vec<OpId>,
     /// Owned descriptors indexed by number.
     owned: Vec<Option<OwnedFd>>,
     done: VecDeque<Completion>,
@@ -190,7 +188,6 @@ impl Io {
             ring_free: 0,
             ring_close: false,
             peers: Vec::new(),
-            rearm: Vec::with_capacity(cap),
             owned: Vec::with_capacity(FD_ROOM),
             done: VecDeque::with_capacity(cap * 2),
             fd_counts: vec![FdCounts::default(); FD_ROOM],
@@ -391,20 +388,10 @@ impl Io {
             return false;
         };
         match state {
-            SlotState::Retired { .. } => {
-                self.ops.free_active(id);
-                true
-            }
-            SlotState::WaitingStat { .. } => {
-                if let Some(SlotState::WaitingStat { bid }) = self.ops.free_active(id) {
-                    self.free_buf(bid);
-                }
-                true
-            }
-            SlotState::WaitingRearm { .. } => {
-                if let Some(SlotState::WaitingRearm { op, rearm_pos }) = self.ops.free_active(id) {
-                    self.remove_rearm_at(rearm_pos);
-                    self.count_fds(&op, false);
+            SlotState::Retired { .. } => self.ops.free_retired(id),
+            SlotState::WaitingStat { .. } | SlotState::WaitingRearm { .. } => {
+                if let Some(ended) = self.ops.free_active(id) {
+                    self.give_up_on(ended);
                 }
                 true
             }
@@ -613,9 +600,8 @@ impl Io {
     pub fn next_completion(&mut self) -> Option<Completion> {
         // Read in place, popped once straight to the caller.
         let front = self.done.front()?;
-        let (last, id) = (front.is_final(), front.op);
-        if last && self.ops.is_retired(id) {
-            self.ops.free_active(id);
+        if front.is_final() {
+            self.ops.free_retired(front.op);
         }
         self.done.pop_front()
     }
@@ -702,39 +688,24 @@ impl Io {
     }
 
     fn abort_push(&mut self, id: OpId) {
-        let Some(previous) = self.ops.free_active(id) else {
-            return;
-        };
-        match previous {
-            SlotState::InFlight {
-                op,
-                payload,
-                chained,
-                ..
-            } => {
-                self.count_fds(&op, false);
-                self.release_payload(payload.into_payload());
-                if chained {
-                    self.release_chained(fds_of(&op));
-                }
-            }
-            SlotState::InFlightShared {
-                op, held, chained, ..
-            } => {
-                self.count_fds(&op, false);
-                self.release_payload(Payload::Shared(held));
-                if chained {
-                    self.release_chained(fds_of(&op));
-                }
-            }
-            SlotState::WaitingRearm { op, rearm_pos } => {
-                self.remove_rearm_at(rearm_pos);
-                self.count_fds(&op, false);
-            }
-            SlotState::WaitingStat { bid } => {
-                self.free_buf(bid);
-            }
-            SlotState::Free | SlotState::Quarantined { .. } | SlotState::Retired { .. } => {}
+        if let Some(ended) = self.ops.free_active(id) {
+            self.give_up_on(ended);
+        }
+    }
+
+    /// Give back everything an op that ended still held.
+    fn give_up_on(&mut self, ended: Ended) {
+        self.release_payload(ended.payload);
+        self.let_go(ended.fds, ended.chained);
+    }
+
+    /// Uncount an ended op's descriptors, last since a parked close may run here.
+    fn let_go(&mut self, fds: [RawFd; 2], chained: bool) {
+        for fd in fds {
+            self.count_on(fd, false);
+        }
+        if chained {
+            self.release_chained(fds);
         }
     }
 
@@ -807,7 +778,11 @@ impl Io {
         if pos >= self.span_slots.len() {
             return;
         }
-        self.span_slots.swap_remove(pos);
+        let slot_index = self.span_slots.swap_remove(pos);
+        debug_assert!(
+            self.ops.slot_span(slot_index).is_none(),
+            "slot {slot_index} still holds the span dropped at {pos}"
+        );
         if let Some(&moved_slot) = self.span_slots.get(pos) {
             self.ops.set_span_pos(moved_slot, pos as u32);
         }
@@ -878,52 +853,44 @@ impl Io {
         buf: Option<Buf>,
         addr: Option<SocketAddr>,
     ) {
-        let Some(previous) = self.ops.retire_slot(id) else {
-            return;
-        };
-        let (kind, fd) = match previous {
-            SlotState::InFlight {
-                op,
-                payload,
-                chained,
-                ..
-            } => {
-                self.count_fds(&op, false);
-                self.release_payload(payload.into_payload());
-                if chained {
-                    self.release_chained(fds_of(&op));
-                }
-                (op.kind, op.fd)
-            }
-            SlotState::InFlightShared {
-                op, held, chained, ..
-            } => {
-                self.count_fds(&op, false);
-                self.release_payload(Payload::Shared(held));
-                if chained {
-                    self.release_chained(fds_of(&op));
-                }
-                (op.kind, op.fd)
-            }
-            SlotState::WaitingRearm { op, rearm_pos } => {
-                self.remove_rearm_at(rearm_pos);
-                self.count_fds(&op, false);
-                (op.kind, op.fd)
-            }
-            SlotState::WaitingStat { bid } => {
-                if buf.is_none() {
-                    self.free_buf(bid);
-                }
-                (Kind::Stat, -1)
-            }
-            SlotState::Free | SlotState::Quarantined { .. } | SlotState::Retired { .. } => {
-                return;
-            }
-        };
+        match self.ops.retire_plain(id) {
+            Some(ended) => self.retired(id, ended, result, buf, addr),
+            None => self.retire_other(id, result, buf, addr),
+        }
+    }
+
+    /// [`Io::retire_with`] of a shared send or an op the queue does not hold.
+    #[inline(never)]
+    fn retire_other(
+        &mut self,
+        id: OpId,
+        result: Result<u32, Errno>,
+        buf: Option<Buf>,
+        addr: Option<SocketAddr>,
+    ) {
+        if let Some(ended) = self.ops.retire_other(id) {
+            self.retired(id, ended, result, buf, addr);
+        }
+    }
+
+    #[inline(always)]
+    fn retired(
+        &mut self,
+        id: OpId,
+        ended: Ended,
+        result: Result<u32, Errno>,
+        buf: Option<Buf>,
+        addr: Option<SocketAddr>,
+    ) {
+        // A buffer handed to the caller is no longer the op's.
+        if buf.is_none() {
+            self.release_payload(ended.payload);
+        }
+        self.let_go(ended.fds, ended.chained);
         self.done.push_back(Completion {
             op: id,
-            kind,
-            fd,
+            kind: ended.kind,
+            fd: ended.fds[0],
             result,
             buf,
             addr,
@@ -1014,6 +981,7 @@ impl Io {
         self.insert_with(op, Payload::None)
     }
 
+    #[inline(always)]
     fn insert_with(&mut self, op: Op, payload: Payload) -> Result<OpId, IoError> {
         let id = self
             .ops
@@ -1105,46 +1073,29 @@ impl Io {
         self.owned[index] = Some(fd);
     }
 
-    /// Move an `InFlight` receive into `WaitingRearm` and index it in `rearm`.
+    /// Let a receive wait for a buffer, behind those that already do.
     pub(super) fn park_for_rearm(&mut self, id: OpId) {
-        let pos = self.rearm.len() as u32;
-        if self.ops.park_rearm(id, pos) {
-            self.rearm.push(id);
-        }
+        self.ops.park_rearm(id);
     }
 
-    /// O(1) swap-remove from `rearm`, updating the moved op's `rearm_pos`.
-    fn remove_rearm_at(&mut self, pos: u32) {
-        let index = pos as usize;
-        if index >= self.rearm.len() {
-            return;
-        }
-        self.rearm.swap_remove(index);
-        if let Some(&moved_id) = self.rearm.get(index) {
-            self.ops.set_rearm_pos(moved_id, pos);
-        }
-    }
-
-    /// Arm receives that had no buffer at submission, plus deferred own polls.
+    /// Arm receives that had no buffer at submission, oldest first, plus deferred own polls.
     fn retry_rearms(&mut self) {
         self.retry_own_rearms();
-        if self.rearm.is_empty() || (self.bufs.is_empty() && self.ring_free == 0) {
-            return;
-        }
-        let mut cursor = 0;
-        let mut remaining = self.rearm.len();
-        while remaining > 0 && cursor < self.rearm.len() {
-            remaining -= 1;
-            let id = self.rearm[cursor];
-            if !self.can_rearm(id) {
-                cursor += 1;
-                continue;
+        // One that waits again joins the end, so the walk stops at the last one here now.
+        let last = self.ops.last_rearm();
+        let mut waiting = self.ops.first_rearm();
+        while let Some(id) = waiting {
+            if self.bufs.is_empty() && self.ring_free == 0 {
+                return;
             }
-            if let Some((op, rearm_pos)) = self.ops.unpark_rearm(id) {
-                self.remove_rearm_at(rearm_pos);
+            waiting = match last == Some(id) {
+                true => None,
+                false => self.ops.next_rearm(id),
+            };
+            if self.can_rearm(id)
+                && let Some(op) = self.ops.unpark_rearm(id)
+            {
                 self.retry_one(id, op);
-            } else {
-                self.remove_rearm_at(cursor as u32);
             }
         }
     }

@@ -67,8 +67,17 @@ impl Io {
             return true;
         }
         // Bufferless receives rearm on tick once a buffer of their kind frees.
-        let rearms = self.rearm.iter().any(|id| self.can_rearm(*id));
-        rearms || self.q.pending()
+        let mut waiting = self.ops.first_rearm();
+        if self.bufs.is_empty() && self.ring_free == 0 {
+            waiting = None;
+        }
+        while let Some(id) = waiting {
+            if self.can_rearm(id) {
+                return true;
+            }
+            waiting = self.ops.next_rearm(id);
+        }
+        self.q.pending()
     }
 
     /// A receive waiting for a buffer finds one. A multishot one on the provided ring
