@@ -25,7 +25,7 @@
           default = pkgs.mkShell {
             packages = [
               (pkgs.rust-bin.nightly.latest.minimal.override {
-                extensions = [ "clippy" "rustfmt" ];
+                extensions = [ "clippy" "rustfmt" "miri" "rust-src" ];
               })
               pkgs.cargo-fuzz
               pkgs.cargo-nextest

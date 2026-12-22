@@ -70,7 +70,8 @@ fn it_matches_a_plain_list() {
     for entries in [1u16, 2, 8, 64] {
         let mut h = holds(entries);
         let mut model: Vec<u16> = Vec::new();
-        for _ in 0..20_000 {
+        let rounds = if cfg!(miri) { 200 } else { 20_000 };
+        for _ in 0..rounds {
             let r = next();
             // Bids clustered so they collide in the table.
             let bid = ((r >> 8) % 96) as u16 * 64;

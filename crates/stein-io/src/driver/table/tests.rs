@@ -410,7 +410,8 @@ fn randomized_state_machine_transitions_preserve_all_invariants() {
     let mut quarantined_users: HashMap<u64, Kind> = HashMap::new();
     let mut rng = 0x9e37_79b9_7f4a_7c15u64;
 
-    for step in 0..2000u32 {
+    let steps = if cfg!(miri) { 100 } else { 2000 };
+    for step in 0..steps {
         let roll = (next_rand(&mut rng) % 100) as u32;
         match roll {
             0..=34 => {
