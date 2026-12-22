@@ -1778,8 +1778,13 @@ impl Queue {
         }
         let mut uncancelled = self.live > 0 && self.cancel_all();
         while self.live > 0 && start.elapsed() < limit {
-            if self.tick(Some(Duration::from_millis(5))).is_err() {
-                break;
+            match self.tick(Some(Duration::from_millis(5))) {
+                Ok(()) => {}
+                // The kernel is short of memory for now.
+                Err(IoError::Kernel(Errno::BUSY | Errno::AGAIN)) => {
+                    std::thread::sleep(DRAIN_PAUSE);
+                }
+                Err(_) => break,
             }
             while self.reap(&mut sink) > 0 {}
             if uncancelled && self.live > 0 {
@@ -1887,6 +1892,8 @@ impl Drop for Queue {
 }
 
 const DRAIN: Duration = Duration::from_secs(2);
+/// Wait in a drain before asking a kernel that refused for lack of memory again.
+const DRAIN_PAUSE: Duration = Duration::from_millis(1);
 
 #[cfg(uring)]
 fn start(setup: &Setup, slots: u32) -> Result<Engine, IoError> {

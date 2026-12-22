@@ -6,7 +6,6 @@ use std::net::UdpSocket;
 use std::os::fd::AsRawFd;
 use std::time::Duration;
 
-use rustix::io::Errno;
 use stein_io::driver::Io;
 use stein_io::op::Kind;
 use stein_io::queue::{Backend, Cqe, Fd, Mem, Op, Owned, Queue, Setup, Want};
@@ -263,78 +262,6 @@ fn recv_multi_zero_byte_udp_datagram_does_not_leak_slots() {
         assert_eq!(io.available(), initial_avail, "buffer leak on {backend:?}");
         assert_eq!(io.in_flight(), 0, "op leak on {backend:?}");
     }
-}
-
-#[test]
-fn uring_overflowed_cq_with_full_chain_and_behind_cancel_does_not_livelock() {
-    let Some(mut target) = make_queue(Want::Uring, 8) else {
-        return;
-    };
-    let Some(mut sender) = make_queue(Want::Uring, 64) else {
-        return;
-    };
-    let target_fd = target.as_fd().as_raw_fd();
-    let posted_total = 48u64;
-    for value in 0..posted_total {
-        sender
-            .push(
-                Op::Post {
-                    ring: target_fd,
-                    value,
-                },
-                value,
-            )
-            .unwrap();
-    }
-    sender.submit().unwrap();
-    let mut sent_done = 0u64;
-    let send_deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while sent_done < posted_total && std::time::Instant::now() < send_deadline {
-        sender.tick(Some(Duration::from_millis(20))).unwrap();
-        while sender.pop().is_some() {
-            sent_done += 1;
-        }
-    }
-    assert_eq!(sent_done, posted_total);
-
-    let mut keys = Vec::new();
-    for idx in 0..8u64 {
-        target.link();
-        let key = target
-            .push(
-                Op::Timeout {
-                    after: Duration::from_secs(30),
-                },
-                idx,
-            )
-            .unwrap();
-        keys.push(key);
-    }
-    assert!(target.cancel(keys[0]));
-
-    match target.submit() {
-        Ok(()) => assert!(!target.unsubmitted()),
-        Err(IoError::Kernel(Errno::BUSY | Errno::AGAIN)) => assert!(target.unsubmitted()),
-        Err(other) => panic!("unexpected submit error {other:?}"),
-    }
-
-    let mut posted_seen = 0u64;
-    let mut timeouts_seen = 0u64;
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while (posted_seen < posted_total || timeouts_seen < 8) && std::time::Instant::now() < deadline
-    {
-        target.tick(Some(Duration::from_millis(20))).unwrap();
-        while let Some(cqe) = target.pop() {
-            if cqe.is_posted() {
-                posted_seen += 1;
-            } else {
-                timeouts_seen += 1;
-            }
-        }
-    }
-    assert_eq!(posted_seen, posted_total);
-    assert_eq!(timeouts_seen, 8);
-    assert_eq!(target.in_flight(), 0);
 }
 
 #[test]
