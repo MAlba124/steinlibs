@@ -322,7 +322,7 @@ pub(super) mod sys {
     }
 
     /// No `RWF_NOWAIT`, the caller polls first.
-    pub(in crate::queue) fn nowait(_fd: RawFd, _m: Mem, _write: bool) -> i32 {
+    pub(in crate::queue) fn nowait(_fd: RawFd, _m: Mem, _at: u64, _write: bool) -> i32 {
         -libc::EOPNOTSUPP
     }
 

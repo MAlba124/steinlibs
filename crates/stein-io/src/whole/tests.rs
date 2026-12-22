@@ -245,7 +245,29 @@ fn a_file_memory_cannot_hold_is_too_large() {
 fn a_region_past_memory_is_refused() {
     assert_eq!(&*zeroed(3).expect("three bytes"), &[0, 0, 0]);
     assert!(zeroed(0).expect("empty").is_empty());
-    for size in [1u64 << 60, u64::MAX] {
+    // Miri aborts on resource exhaustion rather than returning null from alloc_zeroed.
+    #[cfg(not(miri))]
+    assert!(matches!(
+        zeroed(1u64 << 60),
+        Err(WholeError::TooLarge { size: refused }) if refused == 1u64 << 60
+    ));
+    assert!(matches!(
+        zeroed(u64::MAX),
+        Err(WholeError::TooLarge { size: refused }) if refused == u64::MAX
+    ));
+}
+
+#[test]
+fn pure_zeroed_allocates_and_rejects_overflow() {
+    assert!(zeroed(0).expect("empty").is_empty());
+    let single = zeroed(1).expect("one byte");
+    assert_eq!(&*single, &[0]);
+    let page = zeroed(4096).expect("page");
+    assert_eq!(page.len(), 4096);
+    assert!(page.iter().all(|byte| *byte == 0));
+
+    let past_isize = (isize::MAX as u64).saturating_add(1);
+    for size in [past_isize, u64::MAX] {
         assert!(
             matches!(zeroed(size), Err(WholeError::TooLarge { size: refused }) if refused == size),
             "{size} bytes"

@@ -110,8 +110,7 @@ pub(super) struct Slot {
     pub(super) behind: Behind,
     /// Cancelled before it went out, so a nop goes in its place and it ends with `ECANCELED`.
     pub(super) void: bool,
-    /// Submission mode requested by the caller, ring only.
-    #[cfg_attr(not(uring), allow(dead_code))]
+    /// Submission mode requested by the caller.
     pub(super) mode: PushMode,
 }
 

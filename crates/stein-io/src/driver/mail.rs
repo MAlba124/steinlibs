@@ -71,6 +71,8 @@ impl Io {
         }
         if self.mail.is_none() {
             self.start_mail()?;
+        } else if self.mail_rearm {
+            self.ensure_mail_armed()?;
         }
         let Some((_, tx)) = &self.mail else {
             return Err(IoError::Kernel(Errno::BADF));
@@ -83,11 +85,13 @@ impl Io {
         let (rx, tx) = fds::pipe(true).map_err(IoError::Kernel)?;
         let fd = rx.as_raw_fd();
         self.mail = Some((rx, tx));
+        self.mail_rearm = false;
         self.arm_mail(fd).inspect_err(|_| self.drop_mail())
     }
 
     /// Stop polling the mailbox pipe. The next [`Io::mailbox`] starts a new one.
     fn drop_mail(&mut self) {
+        self.mail_rearm = false;
         if let Some((rx, _)) = self.mail.take() {
             // Readiness backend watches by number, which gets reused.
             self.q.forget(rx.as_raw_fd());
@@ -96,6 +100,7 @@ impl Io {
 
     /// Stop polling the wake descriptor. The next [`Io::waker`] starts a new one.
     fn drop_wake(&mut self) {
+        self.wake_rearm = false;
         if let Some(fd) = self.wake.take() {
             self.q.forget(fd.as_raw_fd());
         }
@@ -117,12 +122,74 @@ impl Io {
             let fd = fds::waker().map_err(IoError::Kernel)?;
             self.arm_wake(fd.as_raw_fd())?;
             self.wake = Some(fd);
+            self.wake_rearm = false;
+        } else if self.wake_rearm {
+            self.ensure_wake_armed()?;
         }
         let Some(fd) = &self.wake else {
             return Err(IoError::Kernel(Errno::BADF));
         };
         let theirs = rustix::io::fcntl_dupfd_cloexec(fd, 0).map_err(IoError::Kernel)?;
         Ok(Waker(Arc::new(theirs)))
+    }
+
+    fn ensure_wake_armed(&mut self) -> Result<(), IoError> {
+        let Some(fd) = self.wake.as_ref().map(AsRawFd::as_raw_fd) else {
+            self.wake_rearm = false;
+            return Ok(());
+        };
+        if let Err(err) = self.arm_wake(fd) {
+            if !is_transient_arm_error(&err) {
+                self.drop_wake();
+            }
+            return Err(err);
+        }
+        self.wake_rearm = false;
+        Ok(())
+    }
+
+    fn ensure_mail_armed(&mut self) -> Result<(), IoError> {
+        let Some(fd) = self.mail.as_ref().map(|(rx, _)| rx.as_raw_fd()) else {
+            self.mail_rearm = false;
+            return Ok(());
+        };
+        if let Err(err) = self.arm_mail(fd) {
+            if !is_transient_arm_error(&err) {
+                self.drop_mail();
+            }
+            return Err(err);
+        }
+        self.mail_rearm = false;
+        Ok(())
+    }
+
+    /// Rearm wake or mailbox polls deferred by a full queue.
+    pub(super) fn retry_own_rearms(&mut self) {
+        if self.wake_rearm
+            && let Err(err) = self.ensure_wake_armed()
+            && !is_transient_arm_error(&err)
+        {
+            self.deliver_wake(Err(errno_of(err)));
+        }
+        if self.mail_rearm
+            && let Err(err) = self.ensure_mail_armed()
+            && !is_transient_arm_error(&err)
+        {
+            self.deliver_mail(MAIL, Err(errno_of(err)));
+        }
+    }
+
+    fn deliver_wake(&mut self, result: Result<u32, Errno>) {
+        // Marked `more` so nothing looks up its fake op id.
+        self.done.push_back(Completion {
+            op: OpId::from_user_data(WAKE),
+            kind: Kind::Wake,
+            fd: -1,
+            result,
+            buf: None,
+            addr: None,
+            more: true,
+        });
     }
 
     pub(super) fn arm_wake(&mut self, fd: RawFd) -> Result<(), IoError> {
@@ -135,35 +202,30 @@ impl Io {
     }
 
     /// Drains the wake descriptor, delivers one [`Kind::Wake`] and polls again. A failed
-    /// poll, or a poll that cannot be pushed again, is delivered as the error and the
-    /// descriptor goes, so no later wake is lost unseen. The next [`Io::waker`] starts over.
+    /// poll tears down the descriptor, while a transiently full queue defers rearming so
+    /// existing [`Waker`] clones stay usable once room returns.
     fn woken(&mut self, res: i32) {
-        let Some(f) = &self.wake else {
+        let Some(wake_fd) = &self.wake else {
             return;
         };
-        let fd = f.as_raw_fd();
-        let mut result = if res < 0 {
-            Err(Errno::from_raw_os_error(-res))
-        } else {
-            fds::drain(f.as_fd());
-            Ok(0)
-        };
-        if result.is_ok() {
-            result = self.arm_wake(fd).map(|()| 0).map_err(errno_of);
-        }
-        if result.is_err() {
+        let raw_fd = wake_fd.as_raw_fd();
+        if res < 0 {
             self.drop_wake();
+            return self.deliver_wake(Err(Errno::from_raw_os_error(-res)));
         }
-        // Marked `more` so nothing looks up its fake op id.
-        self.done.push_back(Completion {
-            op: OpId::from_user_data(WAKE),
-            kind: Kind::Wake,
-            fd: -1,
-            result,
-            buf: None,
-            addr: None,
-            more: true,
-        });
+        fds::drain(wake_fd.as_fd());
+        let result = match self.arm_wake(raw_fd) {
+            Ok(()) => Ok(0),
+            Err(err) => {
+                if is_transient_arm_error(&err) {
+                    self.wake_rearm = true;
+                } else {
+                    self.drop_wake();
+                }
+                Err(errno_of(err))
+            }
+        };
+        self.deliver_wake(result);
     }
 
     /// Adopt a mailbox. Close with [`Io::close`] on [`Peer::fd`].
@@ -240,10 +302,13 @@ impl Io {
         let Some(fd) = self.mail.as_ref().map(|(rx, _)| rx.as_raw_fd()) else {
             return;
         };
-        if let Err(e) = self.arm_mail(fd) {
-            // Values sent from here on would wait unseen, so the mailbox goes.
-            self.drop_mail();
-            self.deliver_mail(MAIL, Err(errno_of(e)));
+        if let Err(err) = self.arm_mail(fd) {
+            if is_transient_arm_error(&err) {
+                self.mail_rearm = true;
+            } else {
+                self.drop_mail();
+            }
+            self.deliver_mail(MAIL, Err(errno_of(err)));
         }
     }
 
@@ -254,10 +319,14 @@ impl Io {
         let Some((rx, _)) = &self.mail else {
             return;
         };
-        let Ok(n) = rustix::io::read(rx, &mut raw[..room * 8]) else {
-            return;
+        let read_bytes = loop {
+            match rustix::io::read(rx, &mut raw[..room * 8]) {
+                Ok(count) => break count,
+                Err(Errno::INTR) => continue,
+                Err(_) => return,
+            }
         };
-        for word in raw[..n].as_chunks::<8>().0 {
+        for word in raw[..read_bytes].as_chunks::<8>().0 {
             self.deliver_msg(u64::from_ne_bytes(*word));
         }
     }
@@ -271,6 +340,14 @@ impl Io {
     pub fn cq_backlog(&mut self) -> bool {
         self.q.backlog()
     }
+}
+
+/// Transient queue pressure errors that leave the underlying descriptor healthy.
+fn is_transient_arm_error(error: &IoError) -> bool {
+    matches!(
+        error,
+        IoError::OpsFull | IoError::Kernel(Errno::AGAIN | Errno::BUSY | Errno::INTR)
+    )
 }
 
 /// The errno a failed push reports, `ENOBUFS` for a full queue.

@@ -76,6 +76,10 @@ required-features = ["driver"]
 name = "differential"
 required-features = ["driver"]
 
+[[test]]
+name = "mail_stress"
+required-features = ["driver"]
+
 [[bench]]
 name = "overhead"
 harness = false

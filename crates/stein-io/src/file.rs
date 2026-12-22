@@ -166,7 +166,8 @@ pub fn from_statx(sx: &Statx) -> FileMeta {
 }
 
 fn take<const N: usize>(bytes: &[u8], at: usize) -> Option<[u8; N]> {
-    bytes.get(at..at + N)?.try_into().ok()
+    let end = at.checked_add(N)?;
+    bytes.get(at..end)?.try_into().ok()
 }
 
 /// Write a statx in the layout [`meta`] reads. Zeroes the rest of the head.
@@ -192,7 +193,10 @@ pub fn encode(m: &FileMeta, out: &mut [u8]) {
 }
 
 fn put(out: &mut [u8], at: usize, bytes: &[u8]) {
-    if let Some(slot) = out.get_mut(at..at + bytes.len()) {
+    if let Some(slot) = at
+        .checked_add(bytes.len())
+        .and_then(|end| out.get_mut(at..end))
+    {
         slot.copy_from_slice(bytes);
     }
 }

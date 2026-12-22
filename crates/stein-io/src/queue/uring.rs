@@ -171,7 +171,13 @@ impl Ring {
     #[inline(never)]
     fn queue_full(&mut self, e: &squeue::Entry) -> Result<(), IoError> {
         if self.chained == 0 {
-            self.ring.submit().map_err(errno_of)?;
+            loop {
+                match self.ring.submit() {
+                    Ok(_) => break,
+                    Err(err) if err.raw_os_error() == Some(libc::EINTR) => continue,
+                    Err(err) => return Err(errno_of(err)),
+                }
+            }
         } else {
             self.submit_before_chain()?;
         }
@@ -182,20 +188,28 @@ impl Ring {
     /// Submit the entries ahead of the open chain. [`IoError::OpsFull`] when the chain alone
     /// fills the SQ, so its next member is refused rather than cut off.
     fn submit_before_chain(&mut self) -> Result<(), IoError> {
-        let queued = self.ring.submission().len();
-        // The kernel takes from the head and the chain is the tail.
-        let ahead = queued.saturating_sub(self.chained as usize);
-        if ahead == 0 {
-            return Err(IoError::OpsFull);
+        loop {
+            let queued = self.ring.submission().len();
+            // The kernel takes from the head and the chain is the tail.
+            let ahead = queued.saturating_sub(self.chained as usize);
+            if ahead == 0 {
+                if self.ring.submission().is_full() {
+                    return Err(IoError::OpsFull);
+                }
+                return Ok(());
+            }
+            // SAFETY: a submit of `ahead` queued entries, no wait, no flags and no argument.
+            let res = unsafe {
+                self.ring
+                    .submitter()
+                    .enter::<libc::sigset_t>(ahead as u32, 0, 0, None)
+            };
+            match res {
+                Ok(_) => return Ok(()),
+                Err(err) if err.raw_os_error() == Some(libc::EINTR) => continue,
+                Err(err) => return Err(errno_of(err)),
+            }
         }
-        // SAFETY: a submit of `ahead` queued entries, no wait, no flags and no argument.
-        unsafe {
-            self.ring
-                .submitter()
-                .enter::<libc::sigset_t>(ahead as u32, 0, 0, None)
-        }
-        .map_err(errno_of)?;
-        Ok(())
     }
 
     /// Submit, and again if deferred task work is pending.

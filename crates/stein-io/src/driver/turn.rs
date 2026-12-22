@@ -93,6 +93,9 @@ impl Io {
         if !self.done.is_empty() {
             return true;
         }
+        if (self.wake_rearm || self.mail_rearm) && self.q.room() > 0 {
+            return true;
+        }
         // Bufferless receives rearm on tick once a buffer of their kind frees.
         let rearms = self.rearm.iter().any(|id| self.can_rearm(*id));
         rearms || self.q.pending()

@@ -266,11 +266,10 @@ pub(super) mod sys {
         retry(|| unsafe { libc::fallocate64(fd, 0, at, len) } as isize)
     }
 
-    /// `preadv2` or `pwritev2` at the position with `RWF_NOWAIT`, so a blocking pipe or
-    /// socket gives `EAGAIN` rather than blocking. `EOPNOTSUPP` for a file without a
-    /// non-blocking path.
+    /// `preadv2` or `pwritev2` at `at` (or position for [`crate::queue::POSITION`]) with
+    /// `RWF_NOWAIT`. `EOPNOTSUPP` for a file without a non-blocking path.
     #[cfg(target_os = "linux")]
-    pub(in crate::queue) fn nowait(fd: RawFd, m: Mem, write: bool) -> i32 {
+    pub(in crate::queue) fn nowait(fd: RawFd, m: Mem, at: u64, write: bool) -> i32 {
         let iov = libc::iovec {
             iov_base: m.ptr().cast(),
             iov_len: m.len(),
@@ -280,10 +279,17 @@ pub(super) mod sys {
         } else {
             libc::SYS_preadv2
         };
-        // Offset -1 in both halves is the position, on 32 and 64 bit alike.
-        let at: libc::c_long = -1;
+        let (pos_lo, pos_hi) = if at == crate::queue::POSITION {
+            (-1 as libc::c_long, -1 as libc::c_long)
+        } else if cfg!(target_pointer_width = "64") {
+            (at as libc::c_long, 0)
+        } else {
+            (at as u32 as libc::c_long, (at >> 32) as u32 as libc::c_long)
+        };
         let iov: *const libc::iovec = &iov;
-        retry(|| unsafe { libc::syscall(nr, fd, iov, 1, at, at, libc::RWF_NOWAIT) } as isize)
+        retry(
+            || unsafe { libc::syscall(nr, fd, iov, 1, pos_lo, pos_hi, libc::RWF_NOWAIT) } as isize,
+        )
     }
 
     pub(in crate::queue) fn accept(
@@ -344,7 +350,7 @@ pub(super) mod sys {
 
     /// No `preadv2` before Android 13, the caller polls instead.
     #[cfg(target_os = "android")]
-    pub(in crate::queue) fn nowait(_fd: RawFd, _m: Mem, _write: bool) -> i32 {
+    pub(in crate::queue) fn nowait(_fd: RawFd, _m: Mem, _at: u64, _write: bool) -> i32 {
         -libc::EOPNOTSUPP
     }
 

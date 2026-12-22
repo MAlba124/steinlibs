@@ -62,35 +62,44 @@ pub fn pack(fd: BorrowedFd<'_>, out: &mut [u8]) -> Result<usize, Errno> {
     let mut raw = [MaybeUninit::<u8>::uninit(); 4096];
     // A cookie names the entry after the one carrying it, so this trails by one.
     let mut keep = tell(fd)?;
-    let mut n = 0;
+    let mut used = 0usize;
     let mut full = false;
     let mut dir = RawDir::new(fd, &mut raw);
     while let Some(entry) = dir.next() {
-        let e = entry?;
-        let name = e.file_name().to_bytes();
-        let dots = name == b"." || name == b"..";
-        let end = n + PACK_HEAD + name.len();
-        if !dots && end > out.len() {
+        let entry = entry?;
+        let name = entry.file_name().to_bytes();
+        if name == b"." || name == b".." {
+            keep = entry.next_entry_cookie();
+            continue;
+        }
+        let Some(end) = used
+            .checked_add(PACK_HEAD)
+            .and_then(|body| body.checked_add(name.len()))
+        else {
+            full = true;
+            break;
+        };
+        if end > out.len() {
             full = true;
             break;
         }
-        keep = e.next_entry_cookie();
-        if dots {
-            continue;
-        }
-        out[n..n + 2].copy_from_slice(&(name.len() as u16).to_ne_bytes());
-        out[n + 2] = type_code(e.file_type());
-        out[n + PACK_HEAD..end].copy_from_slice(name);
-        n = end;
+        let Ok(name_len) = u16::try_from(name.len()) else {
+            return Err(Errno::OVERFLOW);
+        };
+        keep = entry.next_entry_cookie();
+        out[used..used + 2].copy_from_slice(&name_len.to_ne_bytes());
+        out[used + 2] = type_code(entry.file_type());
+        out[used + PACK_HEAD..end].copy_from_slice(name);
+        used = end;
     }
     if !full {
-        return Ok(n);
+        return Ok(used);
     }
     seek(fd, SeekFrom::Start(keep))?;
-    if n == 0 {
+    if used == 0 {
         return Err(Errno::INVAL);
     }
-    Ok(n)
+    Ok(used)
 }
 
 /// Call `f` for every entry of the directory behind `fd`. Advances the
@@ -124,56 +133,77 @@ pub fn list(
 #[cfg(target_vendor = "apple")]
 pub fn pack(fd: BorrowedFd<'_>, out: &mut [u8]) -> Result<usize, Errno> {
     let mut raw = [MaybeUninit::<u8>::uninit(); 4096];
-    let mut n = 0;
+    let mut used = 0usize;
     loop {
-        let room = (out.len() - n).min(raw.len());
+        let room = out.len().saturating_sub(used).min(raw.len());
         let got = match bulk::read(fd, raw.as_mut_ptr().cast(), room) {
             Ok(got) if got.count > 0 => got,
-            Ok(_) => return Ok(n),
-            Err(Errno::RANGE) if n > 0 => return Ok(n),
+            Ok(_) => return Ok(used),
+            Err(Errno::RANGE) if used > 0 => return Ok(used),
             Err(Errno::RANGE) => return Err(Errno::INVAL),
-            Err(e) => return Err(e),
+            Err(err) => return Err(err),
         };
         // SAFETY: the kernel wrote `got.len` bytes from the start.
         let bytes = unsafe { core::slice::from_raw_parts(raw.as_ptr().cast::<u8>(), got.len) };
-        for e in bulk::records(bytes, got.count) {
-            let end = n + PACK_HEAD + e.name.len();
-            let Some(at) = out.get_mut(n..end) else {
+        for entry in bulk::records(bytes, got.count) {
+            let Ok(name_len) = u16::try_from(entry.name.len()) else {
+                return Err(Errno::OVERFLOW);
+            };
+            let Some(end) = used
+                .checked_add(PACK_HEAD)
+                .and_then(|body| body.checked_add(entry.name.len()))
+            else {
+                return Err(Errno::OVERFLOW);
+            };
+            let Some(slot) = out.get_mut(used..end) else {
                 // Unreachable by the sizes above, refused rather than cut.
                 return Err(Errno::OVERFLOW);
             };
-            at[..2].copy_from_slice(&(e.name.len() as u16).to_ne_bytes());
-            at[2] = type_code(e.kind);
-            at[PACK_HEAD..].copy_from_slice(e.name);
-            n = end;
+            slot[..2].copy_from_slice(&name_len.to_ne_bytes());
+            slot[2] = type_code(entry.kind);
+            slot[PACK_HEAD..].copy_from_slice(entry.name);
+            used = end;
         }
     }
 }
 
 /// `getattrlistbulk(2)` asking each entry's name and type.
-#[cfg(target_vendor = "apple")]
+#[cfg(any(target_vendor = "apple", test))]
 mod bulk {
+    #[cfg(target_vendor = "apple")]
     use std::os::fd::{AsRawFd, BorrowedFd};
 
     use rustix::fs::FileType;
+    #[cfg(target_vendor = "apple")]
     use rustix::io::Errno;
 
     use super::DirEntry;
 
     /// Entries returned and the bytes they take.
+    #[cfg(target_vendor = "apple")]
     pub(super) struct Got {
         pub(super) count: usize,
         pub(super) len: usize,
     }
 
     /// Record head, length then the returned attribute set.
-    const LEN: usize = 4;
-    const RETURNED: usize = size_of::<libc::attribute_set_t>();
+    pub(super) const LEN: usize = 4;
+    const RETURNED: usize = 20;
+    const ATTR_REF: usize = 8;
     /// Name reference, offset from itself and length with the NUL.
-    const NAME_AT: usize = LEN + RETURNED;
-    const TYPE_AT: usize = NAME_AT + size_of::<libc::attrreference_t>();
+    pub(super) const NAME_AT: usize = LEN + RETURNED;
+    pub(super) const TYPE_AT: usize = NAME_AT + ATTR_REF;
+    pub(super) const ATTR_CMN_OBJTYPE: u32 = 0x0000_0008;
+
+    #[cfg(target_vendor = "apple")]
+    const _: () = {
+        assert!(RETURNED == size_of::<libc::attribute_set_t>());
+        assert!(ATTR_REF == size_of::<libc::attrreference_t>());
+        assert!(ATTR_CMN_OBJTYPE == libc::ATTR_CMN_OBJTYPE);
+    };
 
     /// Fill up to `len` bytes at `buf`. `ERANGE` when the next entry does not fit.
+    #[cfg(target_vendor = "apple")]
     pub(super) fn read(fd: BorrowedFd<'_>, buf: *mut u8, len: usize) -> Result<Got, Errno> {
         let mut attrs = libc::attrlist {
             bitmapcount: libc::ATTR_BIT_MAP_COUNT,
@@ -189,50 +219,58 @@ mod bulk {
         let attrs_ptr: *mut libc::attrlist = &mut attrs;
         loop {
             // SAFETY: `buf` holds `len` writable bytes, the attribute list is a local.
-            let r = unsafe {
+            let res = unsafe {
                 libc::getattrlistbulk(fd.as_raw_fd(), attrs_ptr.cast(), buf.cast(), len, 0)
             };
-            if r >= 0 {
+            if res >= 0 {
                 return Ok(Got {
-                    count: r as usize,
-                    len: written(buf, len, r as usize),
+                    count: res as usize,
+                    len: written(buf, len, res as usize),
                 });
             }
-            let e = Errno::from_io_error(&std::io::Error::last_os_error()).unwrap_or(Errno::IO);
-            if e != Errno::INTR {
-                return Err(e);
+            let err = Errno::from_io_error(&std::io::Error::last_os_error()).unwrap_or(Errno::IO);
+            if err != Errno::INTR {
+                return Err(err);
             }
         }
     }
 
     /// Bytes `count` whole records take from `buf`, stepping by their lengths. Reads only
     /// length words the kernel wrote, each inside the records before it ends.
-    fn written(buf: *const u8, len: usize, count: usize) -> usize {
-        let mut used = 0;
+    pub(super) fn written(buf: *const u8, len: usize, count: usize) -> usize {
+        let mut used = 0usize;
         for _ in 0..count {
-            if used + LEN > len {
+            let Some(head_end) = used.checked_add(LEN) else {
+                break;
+            };
+            if head_end > len {
                 break;
             }
             // SAFETY: inside `buf`, at the head of a record the kernel wrote.
             let size = unsafe { buf.add(used).cast::<u32>().read_unaligned() } as usize;
-            if size < LEN || used + size > len {
+            let Some(next) = used.checked_add(size) else {
+                break;
+            };
+            if size < LEN || next > len {
                 break;
             }
-            used += size;
+            used = next;
         }
         used
     }
 
     /// Offset and length of each of `count` records, stopping at a malformed one.
-    fn walk(bytes: &[u8], count: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
-        let mut at = 0;
+    pub(super) fn walk(bytes: &[u8], count: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let mut at = 0usize;
         (0..count).map_while(move |_| {
-            let size = u32::from_ne_bytes(bytes.get(at..at + LEN)?.try_into().ok()?) as usize;
-            if size < TYPE_AT || at + size > bytes.len() {
+            let head_end = at.checked_add(LEN)?;
+            let size = u32::from_ne_bytes(bytes.get(at..head_end)?.try_into().ok()?) as usize;
+            let next = at.checked_add(size)?;
+            if size < TYPE_AT || next > bytes.len() {
                 return None;
             }
             let here = at;
-            at += size;
+            at = next;
             Some((here, size))
         })
     }
@@ -240,15 +278,24 @@ mod bulk {
     /// The entries of `count` records, `.` and `..` left out.
     pub(super) fn records(bytes: &[u8], count: usize) -> impl Iterator<Item = DirEntry<'_>> {
         walk(bytes, count).filter_map(|(at, size)| {
-            let rec = &bytes[at..at + size];
-            let word = |i: usize| Some(u32::from_ne_bytes(rec.get(i..i + 4)?.try_into().ok()?));
+            let rec_end = at.checked_add(size)?;
+            let rec = bytes.get(at..rec_end)?;
+            let word = |pos: usize| {
+                let end = pos.checked_add(4)?;
+                Some(u32::from_ne_bytes(rec.get(pos..end)?.try_into().ok()?))
+            };
             let returned = word(LEN)?;
             let offset = word(NAME_AT)? as i32;
-            let len = word(NAME_AT + 4)? as usize;
-            let start = (NAME_AT as i64 + offset as i64) as usize;
+            let name_len = word(NAME_AT + 4)? as usize;
+            let start = i64::try_from(NAME_AT)
+                .ok()?
+                .checked_add(i64::from(offset))
+                .and_then(|pos| usize::try_from(pos).ok())?;
+            let body_len = name_len.checked_sub(1)?;
+            let raw_end = start.checked_add(name_len)?;
             // Without the NUL.
-            let name = rec.get(start..start + len.checked_sub(1)?)?;
-            let kind = match returned & libc::ATTR_CMN_OBJTYPE {
+            let name = rec.get(start..raw_end)?.get(..body_len)?;
+            let kind = match returned & ATTR_CMN_OBJTYPE {
                 0 => FileType::Unknown,
                 _ => kind_of(word(TYPE_AT)?),
             };
@@ -257,7 +304,7 @@ mod bulk {
     }
 
     /// `enum vtype` from `<sys/vnode.h>`.
-    fn kind_of(vtype: u32) -> FileType {
+    pub(super) fn kind_of(vtype: u32) -> FileType {
         match vtype {
             1 => FileType::RegularFile,
             2 => FileType::Directory,
@@ -285,10 +332,11 @@ impl<'a> Iterator for Entries<'a> {
     type Item = DirEntry<'a>;
 
     fn next(&mut self) -> Option<DirEntry<'a>> {
-        let len = u16::from_ne_bytes(self.bytes.get(..2)?.try_into().ok()?) as usize;
+        let name_len = u16::from_ne_bytes(self.bytes.get(..2)?.try_into().ok()?) as usize;
         let kind = type_of(*self.bytes.get(2)?);
-        let name = self.bytes.get(PACK_HEAD..PACK_HEAD + len)?;
-        self.bytes = &self.bytes[PACK_HEAD + len..];
+        let end = PACK_HEAD.checked_add(name_len)?;
+        let name = self.bytes.get(PACK_HEAD..end)?;
+        self.bytes = self.bytes.get(end..)?;
         Some(DirEntry { name, kind })
     }
 }

@@ -137,3 +137,39 @@ fn encode_and_meta_agree_on_every_field() {
     assert_eq!(meta(&out), Some(none));
     assert!(meta(&out[..META_LEN as usize - 1]).is_none());
 }
+
+#[test]
+fn pure_serialize_and_from_statx_round_trip() {
+    let expected = FileMeta {
+        mode: 0o100755,
+        size: 123_456,
+        mtime_sec: -42,
+        mtime_nsec: 987_654_321,
+        ino: 777_888,
+        dev: makedev(DEV.0, DEV.1),
+        mnt_id: Some(99),
+    };
+    let mut raw = [0u8; crate::queue::STATX_LEN];
+    encode(&expected, &mut raw);
+    let statx = crate::queue::statx_of(&raw).expect("statx");
+    assert_eq!(from_statx(&statx), expected);
+
+    let mut out = [0xeeu8; META_LEN as usize + 8];
+    serialize(&statx, &mut out);
+    assert_eq!(meta(&out), Some(expected));
+    assert_eq!(&out[META_LEN as usize..], &[0xee; 8]);
+}
+
+#[test]
+fn pure_encode_short_buffers_do_not_panic() {
+    let sample = FileMeta {
+        mode: 0o100644,
+        size: 10,
+        ..FileMeta::default()
+    };
+    for len in [0usize, 1, 4, 28, 30, META_LEN as usize - 1] {
+        let mut buf = vec![0x55u8; len];
+        encode(&sample, &mut buf);
+        assert!(meta(&buf).is_none());
+    }
+}

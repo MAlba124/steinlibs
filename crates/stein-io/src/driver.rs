@@ -117,6 +117,8 @@ pub struct Io {
     spans: Vec<Span>,
     /// Epoll mailbox pipe. Read end is polled, write end is duped for senders.
     mail: Option<(OwnedFd, OwnedFd)>,
+    /// Mailbox pipe poll needs rearming once a queue slot frees.
+    mail_rearm: bool,
     /// Reentrancy guard for [`Io::harvest`].
     harvesting: bool,
     /// Queue key per slot for cancel, written once when the op's entry goes out. Separate
@@ -128,6 +130,8 @@ pub struct Io {
     held_quarantine: Vec<(u64, Shared)>,
     /// The descriptor [`Waker`]s wake, polled under [`WAKE`].
     wake: Option<OwnedFd>,
+    /// Wake descriptor poll needs rearming once a queue slot frees.
+    wake_rearm: bool,
     /// How long the drop waits for the queue to drain.
     drain: Duration,
     /// Harvest scratch, kept so a harvest writes no fresh array.
@@ -222,11 +226,13 @@ impl Io {
             regions: Vec::with_capacity(REGIONS),
             spans: Vec::with_capacity(slots),
             mail: None,
+            mail_rearm: false,
             harvesting: false,
             keys: vec![Keyed::NONE; cap],
             held: (0..cap).map(|_| None).collect(),
             held_quarantine: Vec::with_capacity(cap),
             wake: None,
+            wake_rearm: false,
             drain: DRAIN,
             scratch: vec![Cqe::EMPTY; HARVEST].into_boxed_slice(),
             chain_fds: Vec::with_capacity(cap * 2),
@@ -602,6 +608,7 @@ impl Io {
     /// Submit queued work without waiting.
     /// Required before waiting on [`Io::as_fd`] yourself, or the wait hangs on unsubmitted work.
     pub fn flush(&mut self) -> Result<(), IoError> {
+        self.retry_own_rearms();
         self.q.submit()
     }
 
@@ -1037,8 +1044,9 @@ impl Io {
         self.owned[i] = Some(fd);
     }
 
-    /// Arm receives that had no buffer at submission.
+    /// Arm receives that had no buffer at submission, plus deferred own polls.
     fn retry_rearms(&mut self) {
+        self.retry_own_rearms();
         if self.rearm.is_empty() || (self.bufs.is_empty() && self.ring_free == 0) {
             return;
         }

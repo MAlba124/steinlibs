@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use rustix::io::Errno;
 
 use super::poller::sys as os;
-use super::slot::{Blocks, List, State, Watch};
+use super::slot::{Blocks, List, PushMode, State, Watch};
 use super::{Cqe, F_BUFFER, F_MORE, FOREVER, Fd, Mem, NONE, Op, POSITION, Queue, ring_entry};
 use crate::error::IoError;
 
@@ -89,7 +89,25 @@ impl Queue {
             Op::FutexWait { .. } | Op::Post { .. } => {
                 self.finish(i, -Errno::OPNOTSUPP.raw_os_error(), 0, true)
             }
-            Op::Read { fd, at, .. } | Op::Write { fd, at, .. } if at != POSITION => {
+            Op::Read { fd, mem, at } if at != POSITION => {
+                let r = if self.slots[i as usize].mode == PushMode::Nowait {
+                    let try_nowait = os::nowait(raw(fd), mem, at, false);
+                    let unsupported = try_nowait == -Errno::OPNOTSUPP.raw_os_error()
+                        || try_nowait == -Errno::NOSYS.raw_os_error();
+                    if unsupported {
+                        sys::pread(raw(fd), mem, at)
+                    } else {
+                        try_nowait
+                    }
+                } else {
+                    sys::pread(raw(fd), mem, at)
+                };
+                if r == -Errno::SPIPE.raw_os_error() {
+                    return self.unseekable(i, fd, at);
+                }
+                self.finish(i, r, 0, true)
+            }
+            Op::Write { fd, at, .. } if at != POSITION => {
                 let r = file(&self.slots[i as usize].op);
                 if r == -Errno::SPIPE.raw_os_error() {
                     return self.unseekable(i, fd, at);
@@ -137,9 +155,14 @@ impl Queue {
         let Some(fd) = self.watched(i, fd) else {
             return;
         };
+        let nowait_read = self.slots[i as usize].mode == PushMode::Nowait
+            && matches!(self.slots[i as usize].op, Op::Read { .. });
         // A poll keeps no order with other polls, so it is tried at once.
         if on == Wait::Poll || self.list(fd, on).is_empty() {
             match self.attempt(i) {
+                Try::Again if nowait_read => {
+                    return self.finish(i, -Errno::AGAIN.raw_os_error(), 0, true);
+                }
                 Try::Again => {}
                 Try::Done(r, f) => return self.finish(i, r, f, true),
                 // Still waits, see `rearm`. If the poller refuses the fd, deliver as final.
@@ -150,6 +173,8 @@ impl Queue {
                     self.finish(i, r, f | F_MORE, false);
                 }
             }
+        } else if nowait_read {
+            return self.finish(i, -Errno::AGAIN.raw_os_error(), 0, true);
         }
         self.wait(i, fd, on);
     }
@@ -385,23 +410,31 @@ impl Queue {
         while n < out.len() && self.done.head != NONE {
             let i = self.done.head;
             let s = &self.slots[i as usize];
+            let op = s.op;
+            let flags = s.flags;
+            let state = s.state;
+            let res = s.res;
+            let user = s.user;
             self.done.head = s.next;
             if self.done.head == NONE {
                 self.done.tail = NONE;
             }
+            if flags & F_BUFFER != 0 {
+                self.groups.handed_back(&op, (flags >> 16) as u16);
+            }
             // SAFETY: no kernel holds a side on readiness, syscalls use it only while they run.
             let side = unsafe { &*self.sides.at(i as usize) };
             out[n] = Cqe {
-                user: s.user,
-                res: s.res,
-                flags: s.flags,
-                addr: super::slot::peer(&s.op, side, s.res),
+                user,
+                res,
+                flags,
+                addr: super::slot::peer(&op, side, res),
             };
             n += 1;
             if self.draining {
-                super::orphan(&s.op, s.res);
+                super::orphan(&op, res);
             }
-            match s.state {
+            match state {
                 State::Done => self.release(i),
                 _ => self.rearm(i),
             }
@@ -618,8 +651,11 @@ impl Queue {
                 name,
                 control,
             } => self.recvmsg_group(raw(fd), group.0 as usize, name, control),
-            Op::Read { fd, mem, .. } => self.at_position(raw(fd), mem, false),
-            Op::Write { fd, mem, .. } => self.at_position(raw(fd), mem, true),
+            Op::Read { fd, mem, .. } => {
+                let nowait = self.slots[i as usize].mode == PushMode::Nowait;
+                self.at_position(raw(fd), mem, false, nowait)
+            }
+            Op::Write { fd, mem, .. } => self.at_position(raw(fd), mem, true, false),
             Op::Accept { fd, .. } if !self.acceptable(raw(fd)) => Try::Again,
             Op::Accept { fd, multi: true } => repeat(os::accept(raw(fd), None), true, 0),
             Op::Accept { fd, multi: false } => {
@@ -652,11 +688,14 @@ impl Queue {
     /// the poller cannot wait on, blocks as a file op. Without `RWF_NOWAIT` support the try
     /// runs once the descriptor polls ready, a write at most `PIPE_BUF` long so a pipe
     /// with room takes all of it.
-    fn at_position(&mut self, fd: RawFd, mem: Mem, write: bool) -> Try {
-        let r = os::nowait(fd, mem, write);
+    fn at_position(&mut self, fd: RawFd, mem: Mem, write: bool, nowait: bool) -> Try {
+        let r = os::nowait(fd, mem, POSITION, write);
         let unsupported =
             r == -Errno::OPNOTSUPP.raw_os_error() || r == -Errno::NOSYS.raw_os_error();
         if r != -Errno::AGAIN.raw_os_error() && !unsupported {
+            return Try::Done(r, 0);
+        }
+        if nowait && !write && r == -Errno::AGAIN.raw_os_error() {
             return Try::Done(r, 0);
         }
         // Added to the poller means pollable, so no stat is needed past the first wait.
@@ -735,13 +774,10 @@ impl Queue {
         }
     }
 
-    /// The group's next buffer was filled, so it is taken and handed back with the result.
-    fn take_buffer(&mut self, group: usize, bid: u16) {
+    /// Advance the group ring head once a buffer is filled. Its hold clears on reap.
+    fn take_buffer(&mut self, group: usize) {
         if let Some(Some(g)) = self.groups.entry.get_mut(group) {
             g.head = g.head.wrapping_add(1);
-        }
-        if let Some(h) = self.groups.holds.get_mut(group) {
-            h.remove(bid);
         }
     }
 
@@ -755,7 +791,7 @@ impl Queue {
             r if r == -Errno::AGAIN.raw_os_error() => Try::Again,
             r if r < 0 => Try::Done(r, 0),
             r => {
-                self.take_buffer(group, bid);
+                self.take_buffer(group);
                 let flags = F_BUFFER | (bid as u32) << 16;
                 if sys::payload_of(mem) == 0 {
                     Try::Done(r, flags)
@@ -777,7 +813,7 @@ impl Queue {
             0 => Try::Done(0, 0),
             r if r < 0 => Try::Done(r, 0),
             r => {
-                self.take_buffer(group, bid);
+                self.take_buffer(group);
                 Try::More(r, F_BUFFER | (bid as u32) << 16)
             }
         }
@@ -1069,7 +1105,9 @@ pub(super) mod sys {
         let mut hdr: libc::msghdr = unsafe { core::mem::zeroed() };
         (hdr.msg_iov, hdr.msg_iovlen) = (&mut iov, 1);
         let room = m.ptr().wrapping_add(16);
-        (hdr.msg_name, hdr.msg_namelen) = (room.cast(), name_room as libc::socklen_t);
+        if name_room > 0 {
+            (hdr.msg_name, hdr.msg_namelen) = (room.cast(), name_room as libc::socklen_t);
+        }
         if control > 0 {
             (hdr.msg_control, hdr.msg_controllen) =
                 (room.wrapping_add(name_room).cast(), control as _);

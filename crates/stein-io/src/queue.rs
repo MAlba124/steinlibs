@@ -239,8 +239,10 @@ impl Cqe {
     /// `res` as a count or descriptor, or its error.
     pub fn result(&self) -> Result<u32, Errno> {
         match self.res {
-            r if r < 0 => Err(Errno::from_raw_os_error(-r)),
-            r => Ok(r as u32),
+            raw if raw < 0 => Err(raw
+                .checked_neg()
+                .map_or(Errno::IO, Errno::from_raw_os_error)),
+            raw => Ok(raw as u32),
         }
     }
 }
@@ -910,7 +912,7 @@ impl Queue {
 
     /// [`Queue::push`] of a non-blocking read (`RWF_NOWAIT`), completing inline when pages
     /// are resident or failing with `EAGAIN` instead of blocking or punting to a worker.
-    /// Joins a [`Queue::link`] chain as a push does. No effect on non-read ops or readiness.
+    /// Joins a [`Queue::link`] chain as a push does. No effect on non-read ops.
     pub fn push_nowait(&mut self, op: Op, user: u64) -> Result<Key, IoError> {
         self.push_with(op, user, None, false, PushMode::Nowait)
     }
@@ -2067,8 +2069,7 @@ impl Groups {
     }
 
     /// A completion of `op` handed buffer `bid` back.
-    #[cfg(uring)]
-    fn handed_back(&mut self, op: &Op, bid: u16) {
+    pub(super) fn handed_back(&mut self, op: &Op, bid: u16) {
         if let Some(h) = group_of(op).and_then(|g| self.holds.get_mut(g)) {
             h.remove(bid);
         }
@@ -2130,9 +2131,11 @@ const PAGE: usize = 4096;
 /// `struct io_uring_buf` size.
 const RING_ENTRY: usize = 16;
 
+const _: () = assert!(PAGE.is_multiple_of(RING_ENTRY));
+
 /// Pages a provided ring of `entries` buffers takes, see [`Owned::with_rings`].
 pub const fn ring_pages(entries: usize) -> usize {
-    (entries * RING_ENTRY).div_ceil(PAGE)
+    entries.div_ceil(PAGE / RING_ENTRY)
 }
 
 /// Room a [`Op::Statx`] needs, including the kernel's reserve.
