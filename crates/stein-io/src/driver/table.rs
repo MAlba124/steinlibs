@@ -173,14 +173,15 @@ pub(super) struct CancelledInFlight {
     pub(super) waiting_stat: Option<OpId>,
 }
 
-/// One generational slot record. Sized to a single 64-byte cache line.
+/// One generational slot record, alone on a 64-byte cache line.
+#[repr(align(64))]
 pub(super) struct Slot {
     pub(super) generation: u32,
     pub(super) state: SlotState,
 }
 
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(core::mem::size_of::<Slot>() == 64);
+const _: () = assert!(size_of::<Slot>() == 64 && align_of::<Slot>() == 64);
 
 pub(super) struct Table {
     slots: Box<[Slot]>,
