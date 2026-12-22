@@ -389,7 +389,13 @@ impl Queue {
             _ if slot_state == State::Flying => {
                 // `finish` takes it off the retry list too.
                 self.unlink(slot_idx);
-                self.finish(slot_idx, -Errno::CANCELED.raw_os_error(), 0, true);
+                // Bytes a half done receive or send moved are gone from the stream, so it
+                // ends with their count, as on the ring.
+                let res = match self.slots[slot_idx as usize].progress {
+                    0 => -Errno::CANCELED.raw_os_error(),
+                    moved => moved as i32,
+                };
+                self.finish(slot_idx, res, 0, true);
             }
             // A delivery is queued. `rearm` ends it.
             _ => {}
