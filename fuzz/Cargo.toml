@@ -16,6 +16,7 @@ stein-http.workspace = true
 stein-dns.workspace = true
 stein-core.workspace = true
 stein-arena.workspace = true
+stein-io.workspace = true
 stein-dbus.workspace = true
 # with the byte at a time parser it is checked against
 stein-json = { workspace = true, features = ["oracle"] }
@@ -148,6 +149,13 @@ bench = false
 [[bin]]
 name = "dbus_sig"
 path = "fuzz_targets/dbus_sig.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stein_io"
+path = "fuzz_targets/stein_io.rs"
 test = false
 doc = false
 bench = false

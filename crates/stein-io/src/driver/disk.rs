@@ -254,6 +254,11 @@ impl Io {
     }
 
     fn stat_fd_in(&mut self, fd: RawFd) -> Result<OpId, IoError> {
+        let max = self.bufs.size() as usize;
+        let len = STATX_ROOM as usize;
+        if max < len {
+            return Err(IoError::TooLong { len, max });
+        }
         let bid = self.bufs.take().map_err(|_| IoError::BuffersFull)?;
         let (id, bid) = self.insert_path(Op::new(Kind::Stat, fd), bid)?;
         let out = self.buffer(bid, 0, STATX_ROOM);

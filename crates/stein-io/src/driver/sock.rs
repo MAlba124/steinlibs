@@ -268,6 +268,10 @@ impl Io {
             self.free_buf(bid);
             return self.retire(id, Ok(sent), None);
         }
+        if op.stopping {
+            self.free_buf(bid);
+            return self.retire(id, Err(Errno::CANCELED), None);
+        }
         // Short write, submit the rest under the same id.
         if let Some(slot) = self.ops.get_mut(id) {
             slot.sent = sent;
@@ -345,6 +349,10 @@ impl Io {
         if sent >= op.len || res == 0 {
             self.take_held(id);
             return self.retire(id, Ok(sent), None);
+        }
+        if op.stopping {
+            self.take_held(id);
+            return self.retire(id, Err(Errno::CANCELED), None);
         }
         // Short write, the rest under the same id from the same memory.
         let Some(Some(held)) = self.held.get(id.slot() as usize) else {
@@ -692,6 +700,9 @@ impl Io {
             return self.selected_failed(id, op, c);
         }
         let Some(buf) = self.hold(c.buffer(), c.res as u32) else {
+            if !c.more() {
+                self.retire(id, Ok(0), None);
+            }
             return;
         };
         let head = if op.aux == 1 {

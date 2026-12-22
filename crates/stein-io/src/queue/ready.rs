@@ -142,8 +142,13 @@ impl Queue {
             match self.attempt(i) {
                 Try::Again => {}
                 Try::Done(r, f) => return self.finish(i, r, f, true),
-                // Still waits, see `rearm`.
-                Try::More(r, f) => self.finish(i, r, f | F_MORE, false),
+                // Still waits, see `rearm`. If the poller refuses the fd, deliver as final.
+                Try::More(r, f) => {
+                    if self.add(fd).is_err() {
+                        return self.finish(i, r, f, true);
+                    }
+                    self.finish(i, r, f | F_MORE, false);
+                }
             }
         }
         self.wait(i, fd, on);

@@ -1168,13 +1168,23 @@ impl Queue {
     }
 
     /// A submit or tick ends a chain left open with a nop and drops a pending link, so
-    /// what waits behind it goes out.
-    fn close_chain(&mut self) {
+    /// what waits behind it goes out. If the chain alone filled the SQ, submitting it ends
+    /// it in the kernel and frees room for what waited behind it.
+    fn close_chain(&mut self) -> Result<(), IoError> {
         if self.chain == Chain::Closed && !self.link && self.behind == 0 {
-            return;
+            return Ok(());
         }
         self.break_chain();
+        #[cfg(uring)]
+        if self.chain == Chain::Broken
+            && let Engine::Uring(ring) = &mut self.engine
+        {
+            ring.submit()?;
+            ring.chain_closed();
+            self.chain = Chain::Closed;
+        }
         self.flush_behind();
+        Ok(())
     }
 
     /// A [`Queue::link`] is pending or a chain is open or broken, so a call that pushes
@@ -1352,18 +1362,39 @@ impl Queue {
     /// Submit without waiting, ending a [`Queue::link`] chain left open. On `epoll` a
     /// zero-timeout poll.
     pub fn submit(&mut self) -> Result<(), IoError> {
-        self.close_chain();
+        self.close_chain()?;
         match &mut self.engine {
             #[cfg(uring)]
-            Engine::Uring(r) => r.submit(),
+            Engine::Uring(_) => self.submit_all_uring(),
             Engine::Ready(_) => self.tick_ready(Some(Duration::ZERO)),
+        }
+    }
+
+    /// Submit every queued entry on the ring, flushing any entries still waiting behind.
+    #[cfg(uring)]
+    fn submit_all_uring(&mut self) -> Result<(), IoError> {
+        loop {
+            if let Engine::Uring(ring) = &mut self.engine {
+                ring.submit()?;
+            }
+            if self.behind == 0 {
+                return Ok(());
+            }
+            self.flush_behind();
         }
     }
 
     /// Submit and wait for one completion or `timeout`. Signals and timeouts are not errors.
     /// Ends a [`Queue::link`] chain left open.
     pub fn tick(&mut self, timeout: Option<Duration>) -> Result<(), IoError> {
-        self.close_chain();
+        self.close_chain()?;
+        #[cfg(uring)]
+        while self.behind > 0 && matches!(self.engine, Engine::Uring(_)) {
+            if let Engine::Uring(ring) = &mut self.engine {
+                ring.submit()?;
+            }
+            self.flush_behind();
+        }
         match &mut self.engine {
             #[cfg(uring)]
             Engine::Uring(r) => r.wait(timeout),
