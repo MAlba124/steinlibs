@@ -1562,6 +1562,7 @@ mod chain_room;
 mod large_open;
 mod long_wait;
 mod open2;
+mod poll_edges;
 mod quiesce_unread;
 mod review;
 mod review2;

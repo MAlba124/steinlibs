@@ -568,6 +568,9 @@ impl Queue {
             let next = self.slots[i as usize].wait_next;
             if self.slots[i as usize].state == State::Queued {
                 // Last delivery not yet taken.
+                if on == Wait::Poll {
+                    self.widen(i);
+                }
                 (prev, i) = (i, next);
                 continue;
             }
@@ -584,6 +587,15 @@ impl Queue {
                 }
             }
             i = next;
+        }
+    }
+
+    /// Add what `i`'s descriptor is ready for now to the poll result still waiting to be
+    /// taken, as this edge comes only once.
+    fn widen(&mut self, i: u32) {
+        let slot = &mut self.slots[i as usize];
+        if let Op::Poll { fd, events, .. } = slot.op {
+            slot.res |= sys::poll(raw(fd), events).max(0);
         }
     }
 
