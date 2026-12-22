@@ -16,11 +16,11 @@ use std::time::Instant;
 use stein_ui::Input;
 use stein_ui::draw::{Damage, Quad};
 
+use crate::gpu::GpuCtx;
 use crate::layer::Layer;
 use crate::paint::{Backdrop, Images};
-use crate::video::VideoLayer;
-use crate::gpu::GpuCtx;
 use crate::scene::{Clip, Cursor, Flavour, Scene};
+use crate::video::VideoLayer;
 
 /// An output the compositor has named.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

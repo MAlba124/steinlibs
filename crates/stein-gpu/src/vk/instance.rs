@@ -41,7 +41,11 @@ impl Inst {
     pub(super) fn new(validation: bool, driver: &[PathBuf]) -> Result<Inst, GpuError> {
         let entry = ash::Entry::linked();
         let validation = validation && has_layer(&entry, VALIDATION);
-        let loaded = if loader_has_direct(&entry) { load_driver(driver) } else { None };
+        let loaded = if loader_has_direct(&entry) {
+            load_driver(driver)
+        } else {
+            None
+        };
         let gipa = loaded.as_ref().map(|(_, f)| *f);
         // Listing instance extensions makes the loader open every driver to
         // ask for theirs, the very cost direct loading avoids. With one
@@ -146,7 +150,12 @@ impl Drop for Inst {
 }
 
 /// Create the instance, with only `gipa`'s driver when given one.
-fn create(entry: &ash::Entry, validation: bool, gipa: Option<GetInstanceProcAddr>, wsi: bool) -> Result<ash::Instance, vk::Result> {
+fn create(
+    entry: &ash::Entry,
+    validation: bool,
+    gipa: Option<GetInstanceProcAddr>,
+    wsi: bool,
+) -> Result<ash::Instance, vk::Result> {
     let mut exts = Vec::with_capacity(4);
     if gipa.is_some() {
         exts.push(ash::lunarg::direct_driver_loading::NAME.as_ptr());
@@ -185,15 +194,22 @@ fn create(entry: &ash::Entry, validation: bool, gipa: Option<GetInstanceProcAddr
 fn loader_has_direct(entry: &ash::Entry) -> bool {
     // SAFETY: a plain query on a loaded entry.
     let v = unsafe { entry.try_enumerate_instance_version() };
-    v.ok().flatten().is_some_and(|v| v >= vk::make_api_version(0, 1, 3, 238))
+    v.ok()
+        .flatten()
+        .is_some_and(|v| v >= vk::make_api_version(0, 1, 3, 238))
 }
 
 /// Whether the loader and its drivers offer Wayland surfaces. This opens
 /// every driver, so it is only asked when they are all loaded anyway.
 fn has_wsi(entry: &ash::Entry) -> bool {
     // SAFETY: a plain query on a loaded entry.
-    let available = unsafe { entry.enumerate_instance_extension_properties(None) }.unwrap_or_default();
-    let has = |n: &CStr| available.iter().any(|e| e.extension_name_as_c_str() == Ok(n));
+    let available =
+        unsafe { entry.enumerate_instance_extension_properties(None) }.unwrap_or_default();
+    let has = |n: &CStr| {
+        available
+            .iter()
+            .any(|e| e.extension_name_as_c_str() == Ok(n))
+    };
     has(ash::khr::surface::NAME) && has(ash::khr::wayland_surface::NAME)
 }
 
@@ -204,12 +220,15 @@ fn load_driver(candidates: &[PathBuf]) -> Option<(libloading::Library, GetInstan
         // as the loader relies on when it dlopens the same file.
         let lib = unsafe { libloading::Library::new(path) }.ok()?;
         // SAFETY: the loader driver interface fixes this symbol's signature.
-        let f = unsafe { lib.get::<GetInstanceProcAddr>(b"vk_icdGetInstanceProcAddr\0") }.ok().map(|s| *s)?;
+        let f = unsafe { lib.get::<GetInstanceProcAddr>(b"vk_icdGetInstanceProcAddr\0") }
+            .ok()
+            .map(|s| *s)?;
         Some((lib, f))
     })
 }
 
-type GetInstanceProcAddr = unsafe extern "system" fn(vk::Instance, *const core::ffi::c_char) -> vk::PFN_vkVoidFunction;
+type GetInstanceProcAddr =
+    unsafe extern "system" fn(vk::Instance, *const core::ffi::c_char) -> vk::PFN_vkVoidFunction;
 
 fn has_layer(entry: &ash::Entry, name: &CStr) -> bool {
     // SAFETY: a plain query on a loaded entry.
@@ -350,10 +369,15 @@ fn probe(inst: &Inst, pdev: vk::PhysicalDevice) -> Result<Picked, GpuError> {
     };
     let swapchain = inst.wsi.is_some() && has(ash::khr::swapchain::NAME);
     let incremental = swapchain && has(ash::khr::incremental_present::NAME);
-    let caps = Caps { present: swapchain, ..caps };
+    let caps = Caps {
+        present: swapchain,
+        ..caps
+    };
     // SAFETY: a plain query.
     let fams = unsafe { i.get_physical_device_queue_family_properties(pdev) };
-    let stamp_bits = fams.get(family as usize).map_or(0, |f| f.timestamp_valid_bits);
+    let stamp_bits = fams
+        .get(family as usize)
+        .map_or(0, |f| f.timestamp_valid_bits);
     let stamps = p.limits.timestamp_compute_and_graphics == vk::TRUE;
     Ok(Picked {
         pdev,
@@ -362,7 +386,11 @@ fn probe(inst: &Inst, pdev: vk::PhysicalDevice) -> Result<Picked, GpuError> {
         max_slots,
         swapchain,
         incremental,
-        stamp_period: if stamps { p.limits.timestamp_period } else { 0.0 },
+        stamp_period: if stamps {
+            p.limits.timestamp_period
+        } else {
+            0.0
+        },
         stamp_bits,
     })
 }

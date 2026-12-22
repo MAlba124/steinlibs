@@ -955,9 +955,7 @@ fn configured(shell: &mut Shell, key: u32) {
     s.phase = next_phase_on_configure(s.phase, s.suspended, resized);
     trace!(
         "surface {key} configured {}x{} suspended={}",
-        size[0],
-        size[1],
-        s.suspended
+        size[0], size[1], s.suspended
     );
 }
 

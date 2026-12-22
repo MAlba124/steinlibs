@@ -23,8 +23,12 @@ use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_buffer_params_v1
 use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_feedback_v1::{
     self, ZwpLinuxDmabufFeedbackV1,
 };
-use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::{self, ZwpLinuxDmabufV1};
-use wayland_protocols::wp::viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter};
+use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::{
+    self, ZwpLinuxDmabufV1,
+};
+use wayland_protocols::wp::viewporter::client::{
+    wp_viewport::WpViewport, wp_viewporter::WpViewporter,
+};
 
 use crate::scale;
 use crate::shell::{Shell, ShellError};
@@ -101,15 +105,16 @@ pub(crate) fn sync(shell: &mut Shell, i: usize, qh: &QueueHandle<Shell>) {
         }
         return;
     };
-    let (Some(compositor), Some(subs)) = (shell.compositor.as_ref(), shell.subcompositor.as_ref()) else {
+    let (Some(compositor), Some(subs)) = (shell.compositor.as_ref(), shell.subcompositor.as_ref())
+    else {
         return;
     };
     let s = &mut shell.surfs[i];
     // The scene placed it in buffer pixels, the subsurface lives in surface units.
     let rect = scale::rect_to_surface(want.rect, s.scale);
-    let layer = s.video.get_or_insert_with(|| {
-        make(compositor, subs, shell.viewporter.as_ref(), &s.wl, key, qh)
-    });
+    let layer = s
+        .video
+        .get_or_insert_with(|| make(compositor, subs, shell.viewporter.as_ref(), &s.wl, key, qh));
     let mut commit = false;
     let mut moved = false;
     if rect != layer.rect {
@@ -196,7 +201,13 @@ fn make(
 }
 
 /// Import `frame` as a wl_buffer and attach it, cropped and scaled.
-fn attach(layer: &mut Layer, dmabuf: &ZwpLinuxDmabufV1, frame: &Dmabuf<'_>, key: u32, qh: &QueueHandle<Shell>) {
+fn attach(
+    layer: &mut Layer,
+    dmabuf: &ZwpLinuxDmabufV1,
+    frame: &Dmabuf<'_>,
+    key: u32,
+    qh: &QueueHandle<Shell>,
+) {
     let params = dmabuf.create_params(qh, ());
     let (hi, lo) = ((frame.modifier >> 32) as u32, frame.modifier as u32);
     for (at, plane) in frame.planes.iter().map_while(|p| p.as_ref()).enumerate() {
@@ -218,7 +229,11 @@ fn attach(layer: &mut Layer, dmabuf: &ZwpLinuxDmabufV1, frame: &Dmabuf<'_>, key:
     }
     layer.wl.attach(Some(&buffer), 0, 0);
     layer.wl.damage_buffer(0, 0, i32::MAX, i32::MAX);
-    trace!("surface {key} video frame {} attached, {} held", frame.id, layer.held.len() + 1);
+    trace!(
+        "surface {key} video frame {} attached, {} held",
+        frame.id,
+        layer.held.len() + 1
+    );
     layer.held.push((buffer, frame.id));
     layer.showing = true;
 }
@@ -233,7 +248,13 @@ fn hide(shell: &mut Shell, key: u32, layer: Layer) {
 
 /// Destroy a layer, children first, and the ids of the frames it held.
 pub(crate) fn destroy(layer: Layer) -> impl Iterator<Item = u64> {
-    let Layer { wl, sub, viewport, held, .. } = layer;
+    let Layer {
+        wl,
+        sub,
+        viewport,
+        held,
+        ..
+    } = layer;
     if let Some(v) = viewport {
         v.destroy();
     }
@@ -259,7 +280,12 @@ impl Dispatch<wl_buffer::WlBuffer, VideoBuf> for Shell {
         }
         trace!("surface {} video frame {} released", data.key, data.id);
         buffer.destroy();
-        if let Some(layer) = shell.surfs.iter_mut().find(|s| s.key == data.key).and_then(|s| s.video.as_mut()) {
+        if let Some(layer) = shell
+            .surfs
+            .iter_mut()
+            .find(|s| s.key == data.key)
+            .and_then(|s| s.video.as_mut())
+        {
             layer.held.retain(|(b, _)| b != buffer);
         }
         shell.scene.video_released(data.key, data.id);
@@ -284,7 +310,14 @@ impl Dispatch<ZwpLinuxBufferParamsV1, ()> for Shell {
 }
 
 impl Dispatch<ZwpLinuxDmabufV1, ()> for Shell {
-    fn event(_: &mut Self, _: &ZwpLinuxDmabufV1, _: zwp_linux_dmabuf_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+    fn event(
+        _: &mut Self,
+        _: &ZwpLinuxDmabufV1,
+        _: zwp_linux_dmabuf_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
         // Bound at version 4, which sends nothing here.
     }
 }
@@ -315,7 +348,9 @@ pub fn dmabuf_formats_on(conn: &Connection) -> Result<Vec<(u32, u64)>, ShellErro
     let registry = conn.display().get_registry(&qh, ());
     let mut probe = FormatProbe::default();
     queue.roundtrip(&mut probe).map_err(ShellError::Dispatch)?;
-    let (name, version) = probe.global.ok_or(ShellError::MissingGlobal("zwp_linux_dmabuf_v1"))?;
+    let (name, version) = probe
+        .global
+        .ok_or(ShellError::MissingGlobal("zwp_linux_dmabuf_v1"))?;
     let dmabuf: ZwpLinuxDmabufV1 = registry.bind(name, version.min(4), &qh, ());
     let feedback = (version >= 4).then(|| dmabuf.get_default_feedback(&qh, ()));
     // One roundtrip normally carries everything, a few more cover a
@@ -375,7 +410,11 @@ impl Dispatch<wayland_client::protocol::wl_registry::WlRegistry, ()> for FormatP
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wayland_client::protocol::wl_registry::Event::Global { name, interface, version } = event
+        if let wayland_client::protocol::wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
             && interface == ZwpLinuxDmabufV1::interface().name
             && version >= 3
         {
@@ -393,8 +432,19 @@ impl Dispatch<ZwpLinuxDmabufV1, ()> for FormatProbe {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let zwp_linux_dmabuf_v1::Event::Modifier { format, modifier_hi, modifier_lo } = event {
-            push_pair(&mut probe.pairs, (format, (u64::from(modifier_hi) << 32) | u64::from(modifier_lo)));
+        if let zwp_linux_dmabuf_v1::Event::Modifier {
+            format,
+            modifier_hi,
+            modifier_lo,
+        } = event
+        {
+            push_pair(
+                &mut probe.pairs,
+                (
+                    format,
+                    (u64::from(modifier_hi) << 32) | u64::from(modifier_lo),
+                ),
+            );
         }
     }
 }
@@ -415,7 +465,8 @@ impl Dispatch<ZwpLinuxDmabufFeedbackV1, ()> for FormatProbe {
                 // SAFETY: the compositor's table is read only and sealed
                 // against shrinking, the protocol requires it, and the map
                 // is only read.
-                probe.table = unsafe { memmap2::MmapOptions::new().len(size as usize).map(&file) }.ok();
+                probe.table =
+                    unsafe { memmap2::MmapOptions::new().len(size as usize).map(&file) }.ok();
             }
             Event::TrancheFormats { indices } => {
                 if let Some(table) = probe.table.as_ref() {

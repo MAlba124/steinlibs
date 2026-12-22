@@ -379,7 +379,11 @@ fn quads_render_clipped_blended_and_textured() {
         };
         let list = r.push(&[
             quad([8.0, 8.0, 24.0, 24.0], ALL, 0xFFFF_0000),
-            quad([30.0, 0.0, 60.0, 40.0], [40.0, 10.0, 50.0, 20.0], 0xFF00_FF00),
+            quad(
+                [30.0, 0.0, 60.0, 40.0],
+                [40.0, 10.0, 50.0, 20.0],
+                0xFF00_FF00,
+            ),
             quad([16.0, 16.0, 24.0, 24.0], ALL, 0x8000_00FF),
             glyph,
             picture,
@@ -591,7 +595,9 @@ fn a_frost_quad_shows_the_blurred_frame_behind() {
         .map(|size| r.texture(&TextureDesc::d2(*size, Format::Bgra8Unorm, usage)))
         .collect();
     for (index, level) in levels.iter().enumerate() {
-        r.gpu.set_slot(TextureSlot(10 + index as u32), *level).unwrap();
+        r.gpu
+            .set_slot(TextureSlot(10 + index as u32), *level)
+            .unwrap();
     }
     let img = render(&mut r, [64, 64], |r, c, t| {
         let stripes: Vec<GpuQuad> = (0..8)
@@ -604,10 +610,23 @@ fn a_frost_quad_shows_the_blurred_frame_behind() {
         c.begin_pass(pass(levels[0], [64, 64], Load::Clear([0.0, 0.0, 0.0, 1.0])));
         quads.record(c, stripes, [64, 64], QuadAtlas::NONE);
         c.end_pass();
-        let steps = [(0, 1, Step::Down), (1, 2, Step::Down), (2, 3, Step::Down), (3, 2, Step::Up), (2, 1, Step::Up)];
+        let steps = [
+            (0, 1, Step::Down),
+            (1, 2, Step::Down),
+            (2, 3, Step::Down),
+            (3, 2, Step::Up),
+            (2, 1, Step::Up),
+        ];
         for (from, to, step) in steps {
             c.barrier(Stage::COLOR_OUT, Stage::FRAGMENT, Hazard::NONE);
-            blur.record(c, TextureSlot(10 + from), levels[to as usize], sizes[to as usize], step, 1.0);
+            blur.record(
+                c,
+                TextureSlot(10 + from),
+                levels[to as usize],
+                sizes[to as usize],
+                step,
+                1.0,
+            );
         }
         c.barrier(Stage::COLOR_OUT, Stage::FRAGMENT, Hazard::NONE);
         let copy = GpuQuad {
@@ -627,14 +646,25 @@ fn a_frost_quad_shows_the_blurred_frame_behind() {
         c.end_pass();
     });
     for x in 0..32 {
-        let want = if x % 8 < 4 { [255, 255, 255, 255] } else { [0, 0, 0, 255] };
-        assert!(near(px(&img, 64, x, 30), want), "copied stripe at {x}: {:?}", px(&img, 64, x, 30));
+        let want = if x % 8 < 4 {
+            [255, 255, 255, 255]
+        } else {
+            [0, 0, 0, 255]
+        };
+        assert!(
+            near(px(&img, 64, x, 30), want),
+            "copied stripe at {x}: {:?}",
+            px(&img, 64, x, 30)
+        );
     }
     for y in [8, 30, 56] {
         // Short of the right edge, where the clamped taps see more of the last black stripe
         for x in 36..48 {
             let got = px(&img, 64, x, y);
-            assert!(got[..3].iter().all(|channel| channel.abs_diff(128) <= 3), "frosted at {x},{y}: {got:?}");
+            assert!(
+                got[..3].iter().all(|channel| channel.abs_diff(128) <= 3),
+                "frosted at {x},{y}: {got:?}"
+            );
         }
     }
     r.finish();
@@ -798,7 +828,11 @@ fn resources_are_freed_after_their_point() {
 #[test]
 fn a_drm_node_loads_only_its_driver() {
     let open = |adapter| {
-        let desc = GpuDesc { adapter, validation: true, ..GpuDesc::default() };
+        let desc = GpuDesc {
+            adapter,
+            validation: true,
+            ..GpuDesc::default()
+        };
         Gpu::open(&desc)
     };
     let Ok(any) = open(Adapter::Auto) else { return };
@@ -872,7 +906,12 @@ fn volume_texels() -> Vec<[u8; 4]> {
         let inside = (0..3).all(|a| (BOX[a]..BOX[a] + 2).contains(&[x, y, z][a]));
         *t = match inside {
             true => [200; 4],
-            false => [(x * 60) as u8, (y * 60) as u8, (z * 60) as u8, 255 - i as u8],
+            false => [
+                (x * 60) as u8,
+                (y * 60) as u8,
+                (z * 60) as u8,
+                255 - i as u8,
+            ],
         };
     }
     texels
@@ -893,15 +932,28 @@ const POINTS: [[f32; 4]; 6] = [
 
 /// Upload `vol` whole from what the box leaves, then the box itself,
 /// read it back and sample it at `POINTS` through `slot`.
-fn record_volume(r: &mut Rig, c: &mut Commands, vol: Texture, slot: u32) -> stein_gpu::Slice<[f32; 4]> {
+fn record_volume(
+    r: &mut Rig,
+    c: &mut Commands,
+    vol: Texture,
+    slot: u32,
+) -> stein_gpu::Slice<[f32; 4]> {
     let words = spirv_words(include_bytes!("../shaders/spv/volume.comp.spv")).unwrap();
-    let shader = Spirv { words: &words, entry: "main" };
+    let shader = Spirv {
+        words: &words,
+        entry: "main",
+    };
     let kernel = r.gpu.create_compute(&ComputeDesc { shader }).unwrap();
     let n = VOL as u32;
     let mut whole = volume_texels();
     for (i, t) in whole.iter_mut().enumerate() {
         let (x, y, z) = (i % VOL, i / VOL % VOL, i / (VOL * VOL));
-        *t = [(x * 60) as u8, (y * 60) as u8, (z * 60) as u8, 255 - i as u8];
+        *t = [
+            (x * 60) as u8,
+            (y * 60) as u8,
+            (z * 60) as u8,
+            255 - i as u8,
+        ];
     }
     let words: Vec<u32> = whole.iter().map(|t| u32::from_le_bytes(*t)).collect();
     let src = r.push(&words);
@@ -911,12 +963,32 @@ fn record_volume(r: &mut Rig, c: &mut Commands, vol: Texture, slot: u32) -> stei
     c.barrier(Stage::COMPUTE, Stage::TRANSFER, Hazard::NONE);
     c.upload(src.range(), vol, Region::d3([0, 0, 0], [n, n, n]));
     c.barrier(Stage::TRANSFER, Stage::TRANSFER, Hazard::NONE);
-    c.upload(patch.range(), vol, Region::d3(BOX.map(|v| v as u32), [2, 2, 2]));
-    c.barrier(Stage::TRANSFER, Stage::COMPUTE | Stage::TRANSFER, Hazard::NONE);
+    c.upload(
+        patch.range(),
+        vol,
+        Region::d3(BOX.map(|v| v as u32), [2, 2, 2]),
+    );
+    c.barrier(
+        Stage::TRANSFER,
+        Stage::COMPUTE | Stage::TRANSFER,
+        Hazard::NONE,
+    );
     let bytes = u64::from(n * n * n * 4);
-    c.download(vol, Region::d3([0, 0, 0], [n, n, n]), GpuRange { ptr: r.readback_base, bytes });
+    c.download(
+        vol,
+        Region::d3([0, 0, 0], [n, n, n]),
+        GpuRange {
+            ptr: r.readback_base,
+            bytes,
+        },
+    );
     c.set_pipeline(kernel);
-    let root = VolumeRoot { points: pts.gpu, values: out.gpu, slot, count: POINTS.len() as u32 };
+    let root = VolumeRoot {
+        points: pts.gpu,
+        values: out.gpu,
+        slot,
+        count: POINTS.len() as u32,
+    };
     c.dispatch(&root, [1, 1, 1]);
     c.barrier(Stage::COMPUTE | Stage::TRANSFER, Stage::HOST, Hazard::NONE);
     out
@@ -964,12 +1036,18 @@ fn a_volume_needs_depth_and_one_layer() {
     let Some(r) = rig() else { return };
     let usage = Usage::SAMPLED;
     let flat = TextureDesc::d3([4, 4, 0], Format::Rgba8Unorm, usage);
-    assert!(matches!(r.gpu.texture_footprint(&flat), Err(GpuError::BadDesc(_))));
+    assert!(matches!(
+        r.gpu.texture_footprint(&flat),
+        Err(GpuError::BadDesc(_))
+    ));
     let layered = TextureDesc {
         layers: 2,
         ..TextureDesc::d3([4, 4, 4], Format::Rgba8Unorm, usage)
     };
-    assert!(matches!(r.gpu.texture_footprint(&layered), Err(GpuError::BadDesc(_))));
+    assert!(matches!(
+        r.gpu.texture_footprint(&layered),
+        Err(GpuError::BadDesc(_))
+    ));
     let (deep, _) = r
         .gpu
         .texture_footprint(&TextureDesc::d3([4, 4, 8], Format::Rgba8Unorm, usage))
@@ -978,7 +1056,10 @@ fn a_volume_needs_depth_and_one_layer() {
         .gpu
         .texture_footprint(&TextureDesc::d3([4, 4, 1], Format::Rgba8Unorm, usage))
         .unwrap();
-    assert!(deep >= 4 * 4 * 8 * 4 && deep > shallow, "{deep} against {shallow}");
+    assert!(
+        deep >= 4 * 4 * 8 * 4 && deep > shallow,
+        "{deep} against {shallow}"
+    );
     r.finish();
 }
 
@@ -988,18 +1069,28 @@ fn a_volume_needs_depth_and_one_layer() {
 fn timestamps_bracket_a_dispatch() {
     let Some(mut r) = rig() else { return };
     let words = spirv_words(include_bytes!("../shaders/spv/fill.comp.spv")).unwrap();
-    let shader = Spirv { words: &words, entry: "main" };
+    let shader = Spirv {
+        words: &words,
+        entry: "main",
+    };
     let fill = r.gpu.create_compute(&ComputeDesc { shader }).unwrap();
     let f = r.frame();
     let out = r.push(&[0u32; 4096]);
-    let params = r.push(&[Params { out: out.gpu, count: 4096, add: 1 }]);
+    let params = r.push(&[Params {
+        out: out.gpu,
+        count: 4096,
+        add: 1,
+    }]);
     let mut c = Commands::default();
     c.timestamp(7);
     c.set_pipeline(fill);
     c.dispatch(&params.gpu, [64, 1, 1]);
     c.timestamp(9);
     r.run(f, &c);
-    assert!(r.gpu.timestamps().is_empty(), "stamps before any frame retired");
+    assert!(
+        r.gpu.timestamps().is_empty(),
+        "stamps before any frame retired"
+    );
     let f = r.frame();
     let stamps = r.gpu.timestamps().to_vec();
     r.run(f, &Commands::default());

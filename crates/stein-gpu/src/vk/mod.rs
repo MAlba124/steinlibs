@@ -276,7 +276,10 @@ impl Vk {
     /// The slot of `frame` if it is the one recording.
     fn check_recording(&self, frame: Frame) -> Result<usize, GpuError> {
         let slot = frame.slot as usize;
-        let ok = self.slots.get(slot).is_some_and(|s| s.state == SlotState::Recording);
+        let ok = self
+            .slots
+            .get(slot)
+            .is_some_and(|s| s.state == SlotState::Recording);
         if !ok || frame.point.0 != self.last_point {
             return Err(GpuError::State("a frame that is not the one recording"));
         }
@@ -286,21 +289,30 @@ impl Vk {
     /// Replay `lists` into the frame's command buffer and submit it,
     /// signalling the frame's point. On a replay error nothing is submitted
     /// and the frame stays recording, so the caller may fix and resubmit.
-    pub(crate) fn submit(&mut self, frame: Frame, lists: &[&Commands]) -> Result<TimelinePoint, GpuError> {
+    pub(crate) fn submit(
+        &mut self,
+        frame: Frame,
+        lists: &[&Commands],
+    ) -> Result<TimelinePoint, GpuError> {
         let slot = self.check_recording(frame)?;
         let swap = self.swap_use(frame.slot)?;
         let (pool, cb) = (self.slots[slot].pool, self.slots[slot].cb);
         // SAFETY: the slot's previous submit retired before begin_frame
         // handed it out, so its pool is idle.
         unsafe {
-            self.device.reset_command_pool(pool, vk::CommandPoolResetFlags::empty()).map_err(err)?;
-            let begin = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            self.device
+                .reset_command_pool(pool, vk::CommandPoolResetFlags::empty())
+                .map_err(err)?;
+            let begin = vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
             self.device.begin_command_buffer(cb, &begin).map_err(err)?;
         }
         self.prologue(cb, swap.as_ref());
         let mut stamps = core::mem::take(&mut self.slots[slot].stamps);
         stamps.reset(&self.device, cb);
-        let replayed = lists.iter().try_for_each(|c| replay::replay(self, cb, c, &mut stamps));
+        let replayed = lists
+            .iter()
+            .try_for_each(|c| replay::replay(self, cb, c, &mut stamps));
         if replayed.is_err() {
             stamps.ids.clear();
         }
@@ -340,8 +352,12 @@ impl Vk {
         // SAFETY: cb is recording; the set and layout live as long as the
         // device, the images are live and not yet used by any submit.
         unsafe {
-            for bind in [vk::PipelineBindPoint::GRAPHICS, vk::PipelineBindPoint::COMPUTE] {
-                self.device.cmd_bind_descriptor_sets(cb, bind, self.g.layout, 0, &sets, &[]);
+            for bind in [
+                vk::PipelineBindPoint::GRAPHICS,
+                vk::PipelineBindPoint::COMPUTE,
+            ] {
+                self.device
+                    .cmd_bind_descriptor_sets(cb, bind, self.g.layout, 0, &sets, &[]);
             }
             if !inits.is_empty() {
                 let dep = vk::DependencyInfo::default().image_memory_barriers(&inits);
@@ -360,7 +376,12 @@ impl Vk {
         unsafe { self.device.cmd_pipeline_barrier2(cb, &dep) };
     }
 
-    fn queue_submit(&self, cb: vk::CommandBuffer, point: u64, swap: Option<&SwapUse>) -> Result<(), GpuError> {
+    fn queue_submit(
+        &self,
+        cb: vk::CommandBuffer,
+        point: u64,
+        swap: Option<&SwapUse>,
+    ) -> Result<(), GpuError> {
         let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
         let timeline = vk::SemaphoreSubmitInfo::default()
             .semaphore(self.timeline)
@@ -384,7 +405,11 @@ impl Vk {
             .signal_semaphore_infos(&signal[..signals])];
         // SAFETY: cb is executable and only this queue uses it; the
         // acquire semaphore was signalled by this frame's acquire.
-        unsafe { self.device.queue_submit2(self.queue, &submit, vk::Fence::null()) }.map_err(err)
+        unsafe {
+            self.device
+                .queue_submit2(self.queue, &submit, vk::Fence::null())
+        }
+        .map_err(err)
     }
 
     /// Destroy what the GPU has finished with.

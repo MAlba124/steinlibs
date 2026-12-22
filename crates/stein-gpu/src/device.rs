@@ -20,11 +20,11 @@ use crate::cmd::Commands;
 use crate::memory::{GpuPtr, Heap, HeapDesc};
 use crate::pipeline::{ComputeDesc, Pipeline, RasterDesc};
 use crate::surface::{Acquired, Surface, SurfaceDesc};
-use wayland_client::Connection;
-use wayland_client::protocol::wl_surface::WlSurface;
 use crate::sync::TimelinePoint;
 use crate::texture::{Texture, TextureDesc, TextureSlot};
 use crate::vk::Vk;
+use wayland_client::Connection;
+use wayland_client::protocol::wl_surface::WlSurface;
 
 /// Which physical device to open.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -326,7 +326,12 @@ impl Gpu {
 impl Gpu {
     /// A swapchain on `surface`. Needs [`Caps::present`] and a queue that
     /// can present to it. Keeps clones of `conn` and `surface` alive.
-    pub fn create_surface(&mut self, conn: &Connection, surface: &WlSurface, desc: &SurfaceDesc) -> Result<Surface, GpuError> {
+    pub fn create_surface(
+        &mut self,
+        conn: &Connection,
+        surface: &WlSurface,
+        desc: &SurfaceDesc,
+    ) -> Result<Surface, GpuError> {
         self.vk.create_surface(conn, surface, desc)
     }
 
@@ -338,7 +343,10 @@ impl Gpu {
 
     /// Whether the swapchain needs [`Gpu::resize_surface`] before the next
     /// acquire, and the size it was made at.
-    pub fn surface_state(&self, surface: Surface) -> Result<(crate::SwapState, [u32; 2]), GpuError> {
+    pub fn surface_state(
+        &self,
+        surface: Surface,
+    ) -> Result<(crate::SwapState, [u32; 2]), GpuError> {
         self.vk.surface_state(surface)
     }
 

@@ -15,7 +15,10 @@ pub(crate) fn verbose() -> bool {
 pub(crate) fn since() -> f64 {
     use std::sync::OnceLock;
     static T: OnceLock<std::time::Instant> = OnceLock::new();
-    T.get_or_init(std::time::Instant::now).elapsed().as_secs_f64() * 1e3
+    T.get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs_f64()
+        * 1e3
 }
 
 macro_rules! trace {

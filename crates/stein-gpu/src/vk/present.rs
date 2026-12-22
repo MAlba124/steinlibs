@@ -524,7 +524,10 @@ fn composite(supported: vk::CompositeAlphaFlagsKHR, alpha: bool) -> vk::Composit
         false => [C::OPAQUE, C::INHERIT, C::PRE_MULTIPLIED, C::POST_MULTIPLIED],
         true => [C::PRE_MULTIPLIED, C::INHERIT, C::POST_MULTIPLIED, C::OPAQUE],
     };
-    order.into_iter().find(|c| supported.contains(*c)).unwrap_or(C::OPAQUE)
+    order
+        .into_iter()
+        .find(|c| supported.contains(*c))
+        .unwrap_or(C::OPAQUE)
 }
 
 /// Damage rects clipped to the image, empty ones dropped, at most

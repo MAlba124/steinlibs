@@ -172,8 +172,8 @@ pub(super) fn global(d: &ash::Device, slots: u32, g: &mut Global) -> Result<(), 
             .descriptor_count(slots)
             .stage_flags(vk::ShaderStageFlags::ALL),
     ];
-    let table = vk::DescriptorBindingFlags::PARTIALLY_BOUND
-        | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND;
+    let table =
+        vk::DescriptorBindingFlags::PARTIALLY_BOUND | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND;
     let flags = [vk::DescriptorBindingFlags::empty(), table, table];
     let mut bf = vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags);
     let info = vk::DescriptorSetLayoutCreateInfo::default()
