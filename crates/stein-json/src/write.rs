@@ -151,14 +151,15 @@ fn emit(out: &mut [u8], at: usize, b: &[u8]) -> Result<usize, Full> {
 
 /// An array of strings, `["a","b"]`.
 pub fn string_array(out: &mut [u8], at: usize, items: &[&str]) -> Result<usize, Full> {
-    let mut n = put(out, at, b"[")?;
-    for (i, s) in items.iter().enumerate() {
-        if i > 0 {
-            n = put(out, n, b",")?;
+    let level = crate::simd_level();
+    let mut pos = put(out, at, b"[")?;
+    for (idx, item) in items.iter().enumerate() {
+        if idx > 0 {
+            pos = put(out, pos, b",")?;
         }
-        n = string(out, n, s)?;
+        pos = string_at(level, out, pos, item)?;
     }
-    put(out, n, b"]")
+    put(out, pos, b"]")
 }
 
 #[cfg(test)]

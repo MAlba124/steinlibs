@@ -103,7 +103,19 @@ impl<'a> Doc<'a> {
     /// written, or `None` when `i` is not an array, an element is not a
     /// whole number that fits, or `out` is too short.
     pub fn u32s_into(&self, i: u32, out: &mut [u32]) -> Option<usize> {
-        self.decode_u32s(i, out).ok()
+        if self.kind(i) != Some(Kind::Array) {
+            return None;
+        }
+        let mut written = 0;
+        for child in self.children(i) {
+            let node = self.node(child)?;
+            if node.kind != Kind::Number {
+                return None;
+            }
+            *out.get_mut(written)? = digits(node.span.of(self.src))?;
+            written += 1;
+        }
+        Some(written)
     }
 
     /// [`Doc::u32s_into`] into a vector, which replaces its contents. On
@@ -111,37 +123,17 @@ impl<'a> Doc<'a> {
     #[cfg(feature = "alloc")]
     pub fn u32s(&self, i: u32, out: &mut alloc::vec::Vec<u32>) -> Option<usize> {
         out.clear();
-        let n = self.node(i)?;
-        if n.kind != Kind::Array {
+        if self.kind(i) != Some(Kind::Array) {
             return None;
         }
-        // Every element is one node when they are all numbers.
-        out.resize((n.end as usize).saturating_sub(i as usize + 1), 0);
-        let decoded = self.decode_u32s(i, out);
-        let (Ok(written) | Err(written)) = decoded;
-        out.truncate(written);
-        decoded.ok()
-    }
-
-    /// The elements of array `i` as `u32`s into `out`. `Ok` with how many,
-    /// or `Err` with how many were written before the element that was not
-    /// a whole number that fits, or did not fit `out`.
-    #[inline]
-    fn decode_u32s(&self, i: u32, out: &mut [u32]) -> Result<usize, usize> {
-        if self.kind(i) != Some(Kind::Array) {
-            return Err(0);
-        }
-        let mut written = 0;
         for child in self.children(i) {
-            let node = self.node(child).ok_or(written)?;
+            let node = self.node(child)?;
             if node.kind != Kind::Number {
-                return Err(written);
+                return None;
             }
-            *out.get_mut(written).ok_or(written)? =
-                digits(node.span.of(self.src)).ok_or(written)?;
-            written += 1;
+            out.push(digits(node.span.of(self.src))?);
         }
-        Ok(written)
+        Some(out.len())
     }
 
     /// The whole encoding of a value as written, a string with its quotes.

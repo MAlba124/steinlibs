@@ -51,25 +51,49 @@ fn short(src: &[u8], n: usize) {
 /// Every node through the readers that fit its kind.
 fn read(doc: &Doc<'_>) {
     let mut buf = Vec::new();
-    for i in 0..doc.nodes().len() as u32 {
-        let Some(node) = doc.node(i) else {
+    let mut u32_vec = Vec::new();
+    let mut raw_nodes = Vec::new();
+    for idx in 0..doc.nodes().len() as u32 {
+        let Some(node) = doc.node(idx) else {
             continue;
         };
+        let raw_slice = doc.raw(idx);
+        let reparsed = parse_vec(raw_slice, &mut raw_nodes);
+        assert!(reparsed.is_ok(), "node {idx} raw slice must reparse");
+        if let Ok(sub) = reparsed {
+            assert_eq!(sub.kind(0), Some(node.kind()));
+        }
         match node.kind() {
-            Kind::String => string(doc, i, &mut buf),
+            Kind::String => string(doc, idx, &mut buf),
             Kind::Number => {
-                assert!(doc.number(i).is_some(), "node {i} has its literal");
-                let (_, _, _) = (doc.i64(i), doc.u64(i), doc.f64(i));
+                assert!(doc.number(idx).is_some(), "node {idx} has its literal");
+                let (_, _, _) = (doc.i64(idx), doc.u64(idx), doc.f64(idx));
             }
-            Kind::Array => {
-                let len = doc.len(i);
-                assert_eq!(doc.children(i).count(), len);
-                assert!(doc.index(i, len.saturating_sub(1)).is_some() || len == 0);
-                assert!(doc.index(i, len).is_none());
+            Kind::Array => array(doc, idx, &mut u32_vec),
+            Kind::Object => object(doc, idx, &mut buf),
+            Kind::True | Kind::False => {
+                assert_eq!(doc.bool(idx), Some(node.kind() == Kind::True));
             }
-            Kind::Object => object(doc, i, &mut buf),
-            Kind::True | Kind::False => assert_eq!(doc.bool(i), Some(node.kind() == Kind::True)),
-            Kind::Null => assert!(doc.is_null(i)),
+            Kind::Null => assert!(doc.is_null(idx)),
+        }
+    }
+}
+
+/// Array readers and `u32s` / `u32s_into` parity.
+fn array(doc: &Doc<'_>, idx: u32, u32_vec: &mut Vec<u32>) {
+    let len = doc.len(idx);
+    assert_eq!(doc.children(idx).count(), len);
+    assert!(doc.index(idx, len.saturating_sub(1)).is_some() || len == 0);
+    assert!(doc.index(idx, len).is_none());
+    let vec_res = doc.u32s(idx, u32_vec);
+    let mut fixed = vec![0u32; len];
+    let slice_res = doc.u32s_into(idx, &mut fixed);
+    assert_eq!(vec_res, slice_res, "u32s and u32s_into must agree");
+    if let Some(written) = vec_res {
+        assert_eq!(written, len);
+        assert_eq!(u32_vec.as_slice(), fixed.as_slice());
+        if len > 0 {
+            assert_eq!(doc.u32s_into(idx, &mut fixed[..len - 1]), None);
         }
     }
 }
@@ -96,6 +120,10 @@ fn string(doc: &Doc<'_>, i: u32, buf: &mut Vec<u8>) {
     let Ok(end) = wrote else {
         return;
     };
+    let mut exact = vec![0u8; end];
+    assert_eq!(write::string(&mut exact, 0, s), Ok(end));
+    assert_eq!(&exact[..end], &out[..end]);
+    assert_eq!(write::string(&mut exact[..end - 1], 0, s), Err(write::Full));
     let mut nodes = [Node::EMPTY; 1];
     let back = parse(&out[..end], &mut nodes);
     assert!(back.is_ok(), "written {:?} does not parse", &out[..end]);

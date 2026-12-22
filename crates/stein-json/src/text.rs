@@ -98,9 +98,10 @@ impl Iterator for Chars<'_> {
             b'\\' => decode_escape(self.rest)?,
             _ => {
                 // Checked UTF-8, so the first char of the rest is whole.
-                let s = core::str::from_utf8(&self.rest[..utf8_len(self.rest[0])]).ok()?;
-                let c = s.chars().next()?;
-                (c, c.len_utf8())
+                let slice = self.rest.get(..utf8_len(self.rest[0]))?;
+                let text = core::str::from_utf8(slice).ok()?;
+                let ch = text.chars().next()?;
+                (ch, ch.len_utf8())
             }
         };
         self.rest = &self.rest[n..];
