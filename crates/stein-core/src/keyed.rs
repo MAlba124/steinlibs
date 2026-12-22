@@ -286,26 +286,30 @@ impl<'a, T> KeyedStore<'a, T> {
         budget: usize,
     ) -> (usize, usize) {
         let cap = self.keys.len();
-        if cap == 0 || budget == 0 {
-            return (0, cursor);
+        if cap == 0 {
+            return (0, 0);
         }
-        let mut i = cursor % cap;
+        let mask = cap - 1;
+        let mut slot = cursor & mask;
+        if budget == 0 {
+            return (0, slot);
+        }
         let mut evicted = 0;
         let mut left = budget;
         while left > 0 {
-            let stale =
-                self.values[i].is_some() && frame.saturating_sub(self.last_touched[i]) > max_age;
+            let stale = self.values[slot].is_some()
+                && frame.saturating_sub(self.last_touched[slot]) > max_age;
             if stale {
-                let (_, scanned) = self.remove_at(i);
+                let (_, scanned) = self.remove_at(slot);
                 evicted += 1;
                 left = left.saturating_sub(1 + scanned);
                 // Do not advance, as in `prune`.
                 continue;
             }
             left -= 1;
-            i = (i + 1) % cap;
+            slot = (slot + 1) & mask;
         }
-        (evicted, i)
+        (evicted, slot)
     }
 
     /// Live entries in slot order. Stable for a given table state, not insertion order.
@@ -863,23 +867,36 @@ mod tests {
     }
 
     #[test]
+    fn prune_from_zero_budget_normalizes_cursor() {
+        let (mut keys, mut values, mut touched) = store!(u32, 8);
+        let mut store =
+            KeyedStore::new(&mut keys, &mut values, &mut touched).expect("power of two");
+        store.get_or_insert_with(1, 0, || 10).expect("room");
+        assert_eq!(store.prune_from(100, 1, 13, 0), (0, 5));
+        assert_eq!(store.len(), 1);
+    }
+
+    #[test]
     fn random_insert_and_prune_cycles_never_lose_a_live_key() {
+        let seeds: u64 = if cfg!(miri) { 8 } else { 300 };
         let mut cov = Coverage::default();
-        for seed in 1..300u64 {
+        for seed in 1..seeds {
             run_cycle(seed, &mut cov);
         }
-        assert!(cov.inserts > 5_000, "only {} inserts", cov.inserts);
-        assert!(cov.refreshes > 5_000, "only {} refreshes", cov.refreshes);
-        assert!(cov.evicted > 5_000, "prune evicted only {}", cov.evicted);
-        assert!(
-            cov.refusals > 100,
-            "the ceiling was hit only {} times",
-            cov.refusals
-        );
-        assert!(
-            cov.collided > 10_000,
-            "only {} steps had a home-slot collision, chains were not exercised",
-            cov.collided
-        );
+        if !cfg!(miri) {
+            assert!(cov.inserts > 5_000, "only {} inserts", cov.inserts);
+            assert!(cov.refreshes > 5_000, "only {} refreshes", cov.refreshes);
+            assert!(cov.evicted > 5_000, "prune evicted only {}", cov.evicted);
+            assert!(
+                cov.refusals > 100,
+                "the ceiling was hit only {} times",
+                cov.refusals
+            );
+            assert!(
+                cov.collided > 10_000,
+                "only {} steps had a home-slot collision, chains were not exercised",
+                cov.collided
+            );
+        }
     }
 }

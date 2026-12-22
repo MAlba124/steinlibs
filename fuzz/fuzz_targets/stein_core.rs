@@ -135,22 +135,36 @@ fn pool(ops: &mut Ops<'_>) {
         walked.push(h);
     }
     assert_eq!(walked, want.iter().map(|(h, _)| *h).collect::<Vec<_>>());
+    check_pool_rebuild(&mut slots, &mut gens, &mut free, &live, &dead, retired, n);
+}
 
+fn check_pool_rebuild(
+    slots: &mut [Option<u32>],
+    gens: &mut [u32],
+    free: &mut [u32],
+    live: &[(Handle<u32>, u32)],
+    dead: &[Handle<u32>],
+    mut retired: usize,
+    cap: usize,
+) {
     // A rebuild on the same columns keeps every old handle dead, refilled or not.
-    let p = Pool::<u32>::new(&mut slots, &mut gens, &mut free);
-    let Ok(mut p) = p else {
+    let Ok(mut rebuilt) = Pool::<u32>::new(slots, gens, free) else {
         return;
     };
-    let old: Vec<Handle<u32>> = live.iter().map(|(h, _)| *h).chain(dead).collect();
+    let old: Vec<Handle<u32>> = live
+        .iter()
+        .map(|(handle, _)| *handle)
+        .chain(dead.iter().copied())
+        .collect();
     retired += live
         .iter()
-        .filter(|(h, _)| h.generation() == LAST_LIVE)
+        .filter(|(handle, _)| handle.generation() == LAST_LIVE)
         .count();
-    assert_eq!(p.retired(), retired);
-    while p.insert(0).is_ok() {}
-    assert_eq!(p.len() + retired, n);
-    for h in old {
-        assert!(!p.contains(h), "{h:?} outlived its pool");
+    assert_eq!(rebuilt.retired(), retired);
+    while rebuilt.insert(0).is_ok() {}
+    assert_eq!(rebuilt.len() + retired, cap);
+    for handle in old {
+        assert!(!rebuilt.contains(handle), "{handle:?} outlived its pool");
     }
 }
 
@@ -214,7 +228,7 @@ fn keyed(ops: &mut Ops<'_>) {
                 let age = u32::from(ops.u8() % 16);
                 let budget = usize::from(ops.u8() % 16);
                 let (evicted, next) = s.prune_from(frame, age, cursor, budget);
-                assert!(next < n || budget == 0);
+                assert!(next < n);
                 cursor = next;
                 let kept: HashMap<u64, u32> = s.iter().map(|(k, v)| (k, *v)).collect();
                 let gone: Vec<u64> = model
@@ -300,11 +314,12 @@ fn blocks(ops: &mut Ops<'_>) {
                 }
             }
             4 if !held.is_empty() => {
-                let i = usize::from(ops.u8()) % held.len();
-                let (id, model) = &mut held[i];
-                let n = usize::from(ops.u8()) % (model.len() + 1);
-                assert_eq!(p.consume(*id, n), Ok(()));
-                model.drain(..n);
+                let idx = usize::from(ops.u8()) % held.len();
+                let (id, model) = &mut held[idx];
+                let requested = usize::from(ops.u8() % 80);
+                assert_eq!(p.consume(*id, requested), Ok(()));
+                let drained = requested.min(model.len());
+                model.drain(..drained);
             }
             _ => {}
         }

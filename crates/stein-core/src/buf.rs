@@ -238,15 +238,15 @@ impl<'a> BlockPool<'a> {
     /// Return a held block. Refuses an id that does not hold it, so a double release or a
     /// stale copy cannot hand one block to two owners.
     pub fn release(&mut self, id: BlockId) -> Result<(), BlockError> {
-        let Some(m) = self.meta.get_mut(id.index as usize) else {
+        let Some(meta) = self.meta.get_mut(id.index as usize) else {
             return Err(BlockError::NotHeld(id));
         };
-        if m.generation != id.generation {
+        if id.generation & 1 == 0 || meta.generation != id.generation {
             return Err(BlockError::NotHeld(id));
         }
         // Held is odd and at most RETIRED - 1, so no overflow.
         let generation = id.generation + 1;
-        *m = BlockMeta {
+        *meta = BlockMeta {
             filled: 0,
             consumed: 0,
             generation,
@@ -263,6 +263,9 @@ impl<'a> BlockPool<'a> {
     /// Cursors of the block `id` names, while `id` holds it. `None` for a released,
     /// reacquired or out of range id, so no accessor reaches another owner's bytes.
     fn held(&self, id: BlockId) -> Option<BlockMeta> {
+        if id.generation & 1 == 0 {
+            return None;
+        }
         self.meta
             .get(id.index as usize)
             .copied()
@@ -321,6 +324,9 @@ impl<'a> BlockPool<'a> {
     /// Mark `count` bytes at the front as consumed, at most what is written.
     /// [`BlockError::NotHeld`] when `id` does not hold its block.
     pub fn consume(&mut self, id: BlockId, count: usize) -> Result<(), BlockError> {
+        if id.generation & 1 == 0 {
+            return Err(BlockError::NotHeld(id));
+        }
         let Some(meta) = self
             .meta
             .get_mut(id.index as usize)
@@ -329,7 +335,6 @@ impl<'a> BlockPool<'a> {
             return Err(BlockError::NotHeld(id));
         };
         let avail = (meta.filled - meta.consumed) as usize;
-        debug_assert!(count <= avail, "consumed {count} of {avail} available");
         meta.consumed += count.min(avail) as u32;
         if meta.consumed == meta.filled {
             meta.filled = 0;
@@ -693,6 +698,18 @@ mod tests {
             p.release(held).err().map(|error| error.to_string()),
             Some("block 0 is not held at generation 1".to_string())
         );
+    }
+
+    #[test]
+    fn consume_past_available_clamps_to_empty() {
+        let (mut storage, mut meta, mut free) = blocks!(8, 1);
+        let mut pool = BlockPool::new(&mut storage, &mut meta, &mut free).expect("valid storage");
+        let block = pool.acquire().expect("free");
+        pool.append(block, b"abc").expect("fits");
+        assert_eq!(pool.consume(block, 99), Ok(()));
+        assert_eq!(pool.is_empty(block), Some(true));
+        assert_eq!(pool.writable(block), Some(8));
+        assert_eq!(pool.consume(block, usize::MAX), Ok(()));
     }
 
     #[test]
