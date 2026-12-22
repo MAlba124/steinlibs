@@ -1,11 +1,12 @@
-//! Seeded stateful differential tests for `Queue` and `Io` across `Uring` and `Epoll`.
+//! Seeded races on `Queue` and `Io` across `Uring` and `Epoll`. No backend promises how a
+//! race ends, so these check what must hold however it does. `parity.rs` compares outcomes.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
 use stein_io::driver::Io;
@@ -52,7 +53,7 @@ struct QueueRig {
     recv_buf: [u8; 64],
     send_user: Option<u64>,
     recv_user: Option<u64>,
-    live_ops: HashMap<u64, Key>,
+    live_ops: Vec<(u64, Key)>,
     next_user: u64,
 }
 
@@ -78,7 +79,7 @@ impl QueueRig {
             recv_buf: [0u8; 64],
             send_user: None,
             recv_user: None,
-            live_ops: HashMap::new(),
+            live_ops: Vec::new(),
             next_user: 1,
         })
     }
@@ -92,7 +93,7 @@ impl QueueRig {
         };
         let key = res.ok()?;
         self.next_user += 1;
-        self.live_ops.insert(user, key);
+        self.live_ops.push((user, key));
         Some(user)
     }
 
@@ -106,11 +107,14 @@ impl QueueRig {
                 ring_free.push(bid);
             }
             if !cqe.more() {
-                assert!(
-                    self.live_ops.remove(&cqe.user).is_some(),
-                    "{want:?} seed {seed} step {step}: duplicate final cqe {}",
-                    cqe.user
-                );
+                let named = self.live_ops.iter().position(|(user, _)| *user == cqe.user);
+                let Some(named) = named else {
+                    panic!(
+                        "{want:?} seed {seed} step {step}: duplicate final cqe {}",
+                        cqe.user
+                    );
+                };
+                self.live_ops.swap_remove(named);
                 if self.send_user == Some(cqe.user) {
                     self.send_user = None;
                 }
@@ -171,10 +175,9 @@ impl QueueRig {
                 };
                 let _ = self.push_op(op, false);
             }
-            8 => {
-                if let Some((_, &key)) = self.live_ops.iter().next() {
-                    let _ = self.queue.cancel(key);
-                }
+            8 if !self.live_ops.is_empty() => {
+                let (_, key) = self.live_ops[rng.below(self.live_ops.len() as u64)];
+                let _ = self.queue.cancel(key);
             }
             9 => {
                 self.queue.submit().unwrap();
@@ -191,6 +194,7 @@ impl QueueRig {
 fn run_queue_seed(want: Want, seed: u64) {
     let cap = 8usize;
     let Some(mut rig) = QueueRig::new(want, cap) else {
+        eprintln!("skipped {want:?}, not available");
         return;
     };
     let mut rng = Rng(seed);
@@ -256,11 +260,18 @@ fn drain_driver(
     );
 }
 
+/// A stopped op ends exactly once, unless it is cancelled or its descriptor closed.
+#[derive(Default)]
+struct Stops {
+    pending: HashSet<OpId>,
+    ended: HashSet<OpId>,
+}
+
 fn harvest_driver(
     io: &mut Io,
     held_bufs: &mut Vec<BufId>,
     live_ops: &mut Vec<OpId>,
-    stopped: &mut HashSet<OpId>,
+    stops: &mut Stops,
     rng: &mut Rng,
 ) {
     let _ = io.tick(Some(Duration::from_millis(1)));
@@ -276,14 +287,45 @@ fn harvest_driver(
         }
         if is_final {
             live_ops.retain(|op| *op != op_id);
-            stopped.remove(&op_id);
+            assert!(stops.ended.insert(op_id), "{op_id:?} ended twice");
+            stops.pending.remove(&op_id);
         }
     }
+}
+
+/// Stop every live op and wait for each to say so. One stopped inside a chain ends after
+/// what is before it, so all are.
+fn end_by_stop(
+    io: &mut Io,
+    held_bufs: &mut Vec<BufId>,
+    live_ops: &mut Vec<OpId>,
+    stops: &mut Stops,
+    label: &str,
+) {
+    for &id in live_ops.iter() {
+        if io.stop(id) {
+            stops.pending.insert(id);
+        }
+    }
+    let mut rng = Rng(1);
+    let start = Instant::now();
+    while !stops.pending.is_empty() && start.elapsed() < Duration::from_secs(5) {
+        for buf in held_bufs.drain(..) {
+            assert!(io.release(buf));
+        }
+        harvest_driver(io, held_bufs, live_ops, stops, &mut rng);
+    }
+    assert!(
+        stops.pending.is_empty(),
+        "{label}: stopped ops never ended {:?}",
+        stops.pending
+    );
 }
 
 fn run_driver_seed(backend: Backend, seed: u64) {
     let total_bufs = 12usize;
     let Ok(mut io) = Io::with_backend(Storage::new(16, total_bufs), 512, backend) else {
+        eprintln!("skipped {backend:?}, not available");
         return;
     };
     let (sock_a_raw, sock_b_raw) = unix_pair();
@@ -292,7 +334,7 @@ fn run_driver_seed(backend: Backend, seed: u64) {
     let region = io.add_region(vec![0u8; 256].into_boxed_slice()).unwrap();
 
     let mut live_ops: Vec<OpId> = Vec::new();
-    let mut stopped: HashSet<OpId> = HashSet::new();
+    let mut stops = Stops::default();
     let mut held_bufs: Vec<BufId> = Vec::new();
     let mut rng = Rng(seed);
 
@@ -349,13 +391,13 @@ fn run_driver_seed(backend: Backend, seed: u64) {
                 let idx = rng.below(live_ops.len() as u64);
                 let id = live_ops.swap_remove(idx);
                 let _ = io.cancel(id);
-                stopped.remove(&id);
+                stops.pending.remove(&id);
             }
             9 if !live_ops.is_empty() => {
                 let idx = rng.below(live_ops.len() as u64);
                 let id = live_ops[idx];
                 if io.stop(id) {
-                    stopped.insert(id);
+                    stops.pending.insert(id);
                 }
             }
             10 => {
@@ -364,16 +406,12 @@ fn run_driver_seed(backend: Backend, seed: u64) {
                 }
             }
             11 => io.flush().unwrap(),
-            _ => harvest_driver(
-                &mut io,
-                &mut held_bufs,
-                &mut live_ops,
-                &mut stopped,
-                &mut rng,
-            ),
+            _ => harvest_driver(&mut io, &mut held_bufs, &mut live_ops, &mut stops, &mut rng),
         }
         assert!(io.available() <= total_bufs);
     }
+    let label = format!("{backend:?} seed {seed}");
+    end_by_stop(&mut io, &mut held_bufs, &mut live_ops, &mut stops, &label);
 
     let mut fds = vec![fd_a, fd_b];
     drain_driver(
@@ -382,7 +420,7 @@ fn run_driver_seed(backend: Backend, seed: u64) {
         &mut fds,
         &mut live_ops,
         total_bufs,
-        &format!("{backend:?} seed {seed}"),
+        &label,
     );
 }
 
@@ -406,7 +444,7 @@ fn run_driver_close_and_chain_seed(single_issuer: bool, backend: Backend, seed: 
     };
     let mut fds: Vec<RawFd> = Vec::new();
     let mut live_ops: Vec<OpId> = Vec::new();
-    let mut stopped: HashSet<OpId> = HashSet::new();
+    let mut stops = Stops::default();
     let mut held_bufs: Vec<BufId> = Vec::new();
     let mut rng = Rng(seed);
 
@@ -464,13 +502,7 @@ fn run_driver_close_and_chain_seed(single_issuer: bool, backend: Backend, seed: 
             8 => {
                 let _ = io.flush();
             }
-            _ => harvest_driver(
-                &mut io,
-                &mut held_bufs,
-                &mut live_ops,
-                &mut stopped,
-                &mut rng,
-            ),
+            _ => harvest_driver(&mut io, &mut held_bufs, &mut live_ops, &mut stops, &mut rng),
         }
     }
 
@@ -516,7 +548,7 @@ fn queue_group_remove_and_readd_under_load() {
             let mut send_live = false;
             let mut send_tag = 0u64;
             let mut next_tag = 1u64;
-            let mut live: HashMap<u64, Key> = HashMap::new();
+            let mut live: Vec<(u64, Key)> = Vec::new();
 
             for _ in 0..120 {
                 match rng.below(7) {
@@ -529,7 +561,7 @@ fn queue_group_remove_and_readd_under_load() {
                             };
                             if let Ok(key) = queue.push(op, tag) {
                                 next_tag += 1;
-                                live.insert(tag, key);
+                                live.push((tag, key));
                             }
                         }
                     }
@@ -547,7 +579,7 @@ fn queue_group_remove_and_readd_under_load() {
                             next_tag += 1;
                             send_live = true;
                             send_tag = tag;
-                            live.insert(tag, key);
+                            live.push((tag, key));
                         }
                     }
                     2 => {
@@ -565,8 +597,8 @@ fn queue_group_remove_and_readd_under_load() {
                         }
                     }
                     3 => {
-                        if let Some((_, &key)) = live.iter().next() {
-                            let _ = queue.cancel(key);
+                        if !live.is_empty() {
+                            let _ = queue.cancel(live[rng.below(live.len() as u64)].1);
                         }
                     }
                     _ => {
@@ -582,7 +614,7 @@ fn queue_group_remove_and_readd_under_load() {
                                 let _ = queue.provide(group, bid, mem);
                             }
                             if !cqe.more() {
-                                live.remove(&cqe.user);
+                                live.retain(|(tag, _)| *tag != cqe.user);
                                 if cqe.user == send_tag {
                                     send_live = false;
                                 }
