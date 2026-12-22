@@ -71,15 +71,21 @@ fn check_table_invariants(table: &Table) {
     );
 }
 
+/// Spelled out, as `==` on arrays goes byte by byte.
+fn same_fds(left: [RawFd; 2], right: [RawFd; 2]) -> bool {
+    left[0] == right[0] && left[1] == right[1]
+}
+
 #[kani::proof]
 #[kani::unwind(4)]
 fn table_lifecycle_cancel_quarantine_reap_invariants() {
     let mut table = Table::with_quarantine(2, 1);
     check_table_invariants(&table);
 
-    let kind_a = match kani::any::<u8>() % 3 {
+    let kind_a = match kani::any::<u8>() % 4 {
         0 => Kind::Timeout,
         1 => Kind::Read,
+        2 => Kind::Accept,
         _ => Kind::Open,
     };
     let payload_a = match kind_a {
@@ -92,13 +98,23 @@ fn table_lifecycle_cancel_quarantine_reap_invariants() {
     let handle_a = table.insert_in_flight(Op::new(kind_a, fd_a), payload_a);
     assert!(handle_a.is_some());
     let Some(handle_a) = handle_a else { return };
-    let _ = table.mark_submitted(handle_a, queue::Key(10), chained_a);
+    // Only a chained op that names a descriptor pins it.
+    let pins = chained_a && fd_a >= 0;
+    let pinned = table.mark_submitted(handle_a, queue::Key(10), chained_a);
+    assert!(pinned.is_some() == pins);
+    assert!(pinned.is_none_or(|fds| same_fds(fds, [fd_a, -1])));
     check_table_invariants(&table);
 
     let cancel_a: bool = kani::any();
     if cancel_a {
-        let before_q = table.quarantined;
-        assert!(table.cancel_in_flight(handle_a).is_some());
+        // What the kernel may still write, land in or look up stays until its last word.
+        let creates_fd = matches!(kind_a, Kind::Accept | Kind::Open);
+        let has_payload = matches!(kind_a, Kind::Read | Kind::Open);
+        let must_wait = has_payload || creates_fd || pins;
+        let cancelled = table.cancel_in_flight(handle_a);
+        assert!(cancelled.is_some_and(|hit| hit.key == queue::Key(10) && hit.op.kind == kind_a));
+        assert!(table.quarantined == u32::from(must_wait));
+        assert!(!table.is_live(handle_a));
         check_table_invariants(&table);
 
         // Second op can still be inserted while handle_a is quarantined or freed.
@@ -109,19 +125,28 @@ fn table_lifecycle_cancel_quarantine_reap_invariants() {
         assert!(handle_b.is_some());
         check_table_invariants(&table);
 
-        if table.quarantined > before_q {
-            assert!(table.reap_quarantined(handle_a.to_user_data()).is_some());
-            check_table_invariants(&table);
+        let reaped = table.reap_quarantined(handle_a.to_user_data());
+        assert!(reaped.is_some() == must_wait);
+        if let Some((kind, chained_fds, payload)) = reaped {
+            assert!(kind == kind_a);
+            let pinned_fd = if pins { fd_a } else { -1 };
+            assert!(same_fds(chained_fds, [pinned_fd, -1]));
+            assert!(payload.is_none() == !has_payload);
         }
+        check_table_invariants(&table);
         if let Some(handle_b) = handle_b {
             assert!(table.retire_slot(handle_b).is_some());
-            assert!(table.free_active(handle_b).is_some());
+            assert!(table.free_retired(handle_b));
             check_table_invariants(&table);
         }
     } else {
-        assert!(table.retire_slot(handle_a).is_some());
+        let ended = table.retire_slot(handle_a);
+        assert!(ended.is_some_and(|ended| ended.kind == kind_a && ended.chained == pins));
         check_table_invariants(&table);
-        assert!(table.free_active(handle_a).is_some());
+        assert!(table.retire_slot(handle_a).is_none());
+        assert!(table.free_active(handle_a).is_none());
+        assert!(table.free_retired(handle_a));
+        assert!(!table.free_retired(handle_a));
         check_table_invariants(&table);
     }
 }
@@ -135,24 +160,26 @@ fn table_rearm_and_waiting_stat_invariants() {
     let recv = table.insert_in_flight(Op::new(Kind::Recv, 4), Payload::None);
     assert!(recv.is_some());
     let Some(recv) = recv else { return };
-    assert!(table.park_rearm(recv, 0));
+    assert!(table.park_rearm(recv));
     check_table_invariants(&table);
 
     let mode: u8 = kani::any();
     match mode % 3 {
         0 => {
             assert!(table.unpark_rearm(recv).is_some());
+            assert!(table.first_rearm().is_none());
             assert!(table.retire_slot(recv).is_some());
-            assert!(table.free_active(recv).is_some());
+            assert!(table.free_retired(recv));
         }
         1 => {
             assert!(table.retire_slot(recv).is_some());
-            assert!(table.free_active(recv).is_some());
+            assert!(table.free_retired(recv));
         }
         _ => {
             assert!(table.free_active(recv).is_some());
         }
     }
+    assert!(table.first_rearm().is_none() && table.last_rearm().is_none());
     check_table_invariants(&table);
 
     // Open + WaitingStat attachment path.
@@ -176,14 +203,46 @@ fn table_rearm_and_waiting_stat_invariants() {
             assert!(cancelled.waiting_stat == Some(stat));
         }
         assert!(table.retire_slot(stat).is_some());
-        assert!(table.free_active(stat).is_some());
+        assert!(table.free_retired(stat));
         assert!(table.reap_quarantined(open.to_user_data()).is_some());
     } else {
         assert!(table.free_active(stat).is_some());
         assert!(table.retire_slot(open).is_some());
-        assert!(table.free_active(open).is_some());
+        assert!(table.free_retired(open));
     }
     check_table_invariants(&table);
+}
+
+/// Three waiting receives leave in any order, and the rest keep theirs.
+#[kani::proof]
+#[kani::unwind(5)]
+fn table_waiting_receives_stay_in_order() {
+    let mut table = Table::with_quarantine(3, 0);
+    let mut waiting = [None; 3];
+    for entry in &mut waiting {
+        let recv = table.insert_in_flight(Op::new(Kind::Recv, 4), Payload::None);
+        assert!(recv.is_some_and(|recv| table.park_rearm(recv)));
+        *entry = recv;
+    }
+    for _ in 0..2 {
+        let leaves: usize = kani::any();
+        kani::assume(leaves < 3);
+        if let Some(recv) = waiting[leaves].take() {
+            match kani::any() {
+                true => assert!(table.unpark_rearm(recv).is_some()),
+                false => assert!(table.free_active(recv).is_some()),
+            }
+        }
+        let mut at = table.first_rearm();
+        let mut last = None;
+        for recv in waiting.iter().flatten() {
+            assert!(at == Some(*recv));
+            last = at;
+            at = table.next_rearm(*recv);
+        }
+        assert!(at.is_none());
+        assert!(table.last_rearm() == last);
+    }
 }
 
 #[kani::proof]
