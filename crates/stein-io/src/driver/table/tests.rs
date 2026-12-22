@@ -363,8 +363,15 @@ fn leak_payloads_forgets_shared_in_flight_and_quarantined() {
     drop(table);
 
     // Both Arcs were intentionally leaked rather than freed while the kernel could read them.
-    assert!(live_weak.upgrade().is_some());
-    assert!(quar_weak.upgrade().is_some());
+    for weak in [live_weak, quar_weak] {
+        let leaked = Arc::into_raw(weak.upgrade().expect("leaked"));
+        // SAFETY: the table leaked one count and `upgrade` added one, both end here.
+        unsafe {
+            Arc::decrement_strong_count(leaked);
+            Arc::decrement_strong_count(leaked);
+        }
+        assert!(weak.upgrade().is_none());
+    }
 }
 
 fn next_rand(state: &mut u64) -> u64 {
