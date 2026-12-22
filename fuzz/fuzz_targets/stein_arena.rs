@@ -405,6 +405,8 @@ fn round(ops: &mut Ops<'_>, b: &Bump, base: usize) {
     }
 }
 
+/// `&Bump` as an allocator against an exact model of its cursor. Provenance is out of
+/// reach here, Miri runs over the crate's own tests cover it.
 fn allocator(ops: &mut Ops<'_>, cap: usize) {
     let Ok(mut bump) = Bump::reserve(cap) else {
         return;
@@ -419,43 +421,115 @@ fn allocator(ops: &mut Ops<'_>, cap: usize) {
     }
 }
 
+/// A vec on the bump, its plain twin and the offset its block starts at.
+struct Tracked<'a> {
+    vec: Vec<u32, &'a Bump>,
+    twin: Vec<u32>,
+    start: usize,
+}
+
+impl Tracked<'_> {
+    /// One past the block, `None` while the vec holds none.
+    fn end(&self) -> Option<usize> {
+        (self.vec.capacity() > 0).then(|| self.start + self.vec.capacity() * 4)
+    }
+}
+
+/// Reserve room for exactly `extra` more, and check the refusal, the place and the cursor.
+fn tracked_reserve(tracked: &mut Tracked<'_>, extra: usize, base: usize, cursor: &mut usize) {
+    let bump: &Bump = tracked.vec.allocator();
+    let need = tracked.vec.len() + extra;
+    if need <= tracked.vec.capacity() {
+        assert!(tracked.vec.try_reserve_exact(extra).is_ok());
+        return;
+    }
+    let in_place = tracked.end() == Some(*cursor);
+    let start = if in_place {
+        tracked.start
+    } else {
+        cursor.next_multiple_of(4)
+    };
+    let fits = start + need * 4 <= bump.capacity();
+    assert_eq!(
+        tracked.vec.try_reserve_exact(extra).is_ok(),
+        fits,
+        "room for {need} at {start}"
+    );
+    if fits {
+        assert_eq!(tracked.vec.as_ptr().addr() - base, start, "misplaced");
+        tracked.start = start;
+        *cursor = start + need * 4;
+    }
+}
+
 fn allocator_round(ops: &mut Ops<'_>, bump: &Bump) {
-    let mut vecs: [Vec<u32, &Bump>; 3] = core::array::from_fn(|_| Vec::new_in(bump));
-    let mut models: [Vec<u32>; 3] = core::array::from_fn(|_| Vec::new());
+    let Ok(first) = bump.alloc_raw(0, 1) else {
+        return;
+    };
+    let base = first.as_ptr().addr();
+    let mut cursor = 0;
+    let mut all: [Tracked<'_>; 3] = core::array::from_fn(|_| Tracked {
+        vec: Vec::new_in(bump),
+        twin: Vec::new(),
+        start: 0,
+    });
     let mut steps = 0;
     while ops.more() && steps < 256 {
         steps += 1;
         let which = usize::from(ops.u8() % 3);
-        match ops.u8() % 6 {
+        let tracked = &mut all[which];
+        let newest = tracked.end() == Some(cursor);
+        match ops.u8() % 8 {
             0 | 1 => {
+                let extra = 1 + usize::from(ops.u8() % 64);
+                tracked_reserve(tracked, extra, base, &mut cursor);
                 let val = u32::from(ops.u8());
-                if vecs[which].try_reserve(1).is_ok() {
-                    vecs[which].push(val);
-                    models[which].push(val);
+                while tracked.vec.len() < tracked.vec.capacity() {
+                    tracked.vec.push(val);
+                    tracked.twin.push(val);
                 }
             }
-            2 => {
-                assert_eq!(vecs[which].pop(), models[which].pop());
-            }
+            2 => assert_eq!(tracked.vec.pop(), tracked.twin.pop()),
             3 => {
-                let keep = usize::from(ops.u8()) % (models[which].len() + 1);
-                vecs[which].truncate(keep);
-                models[which].truncate(keep);
+                let keep = usize::from(ops.u8()) % (tracked.twin.len() + 1);
+                tracked.vec.truncate(keep);
+                tracked.twin.truncate(keep);
             }
             4 => {
-                if vecs[which].len() == vecs[which].capacity() {
-                    let old_vec = core::mem::replace(&mut vecs[which], Vec::new_in(bump));
-                    let boxed = old_vec.into_boxed_slice();
-                    vecs[which] = boxed.into_vec();
+                // Through a box, which shrinks to the length first.
+                let vec = core::mem::replace(&mut tracked.vec, Vec::new_in(bump));
+                tracked.vec = vec.into_boxed_slice().into_vec();
+                assert_eq!(tracked.vec.capacity(), tracked.vec.len());
+                if newest {
+                    cursor = tracked.start + tracked.vec.len() * 4;
+                }
+            }
+            5 => {
+                assert!(bump.alloc_raw(0, 1).is_ok(), "an empty region refused");
+            }
+            6 => {
+                // A fence of any length, so blocks stop being newest and start unaligned.
+                let len = usize::from(ops.u8());
+                match bump.alloc_bytes(len) {
+                    Ok(fence) => {
+                        assert!(fence.iter().all(|byte| *byte == 0), "a dirty fence");
+                        fence.fill(0xee);
+                        cursor += len;
+                    }
+                    Err(_) => assert!(cursor + len > bump.capacity()),
                 }
             }
             _ => {
-                // Dropping the newest vec exercises Allocator::deallocate -> free_last.
-                vecs[which] = Vec::new_in(bump);
-                models[which].clear();
+                tracked.vec = Vec::new_in(bump);
+                tracked.twin.clear();
+                if newest {
+                    cursor = tracked.start;
+                }
             }
         }
-        assert_eq!(vecs[which].as_slice(), models[which].as_slice());
-        assert!(bump.len() <= bump.capacity());
+        assert_eq!(bump.len(), cursor, "the cursor is off the model");
+        for tracked in &all {
+            assert_eq!(tracked.vec.as_slice(), tracked.twin.as_slice());
+        }
     }
 }
