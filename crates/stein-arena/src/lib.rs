@@ -15,6 +15,7 @@ compile_error!(
 );
 
 use core::fmt;
+#[cfg(not(miri))]
 use rustix::mm::{Advice, MapFlags, ProtFlags};
 
 /// Address space [`Arena::new`] reserves. 8 GiB on 64-bit, 256 MiB on 32-bit where the
@@ -57,6 +58,8 @@ pub enum ArenaError {
     BadCap(usize),
     /// A [`Grow`] of a zero sized type, which has no bytes to reserve.
     ZeroSized,
+    /// Alignment is not a power of two. Carries the requested alignment.
+    BadAlign(usize),
 }
 
 impl fmt::Display for ArenaError {
@@ -75,6 +78,7 @@ impl fmt::Display for ArenaError {
                 "unusable capacity {c}, zero or past isize::MAX once rounded to pages"
             ),
             Self::ZeroSized => write!(f, "zero sized element type"),
+            Self::BadAlign(align) => write!(f, "alignment {align} is not a power of two"),
         }
     }
 }
@@ -134,9 +138,13 @@ impl Arena {
     /// `align` applies to the offset. The base is page aligned, so the address is aligned
     /// too for any `align` up to the page size.
     pub fn alloc(&mut self, len: usize, align: usize) -> Result<Span, ArenaError> {
-        let at = round_up(self.len, align.max(1)).ok_or(ArenaError::Full {
+        let align = align.max(1);
+        if !align.is_power_of_two() {
+            return Err(ArenaError::BadAlign(align));
+        }
+        let at = round_up(self.len, align).ok_or(ArenaError::Full {
             asked: len,
-            left: 0,
+            left: self.cap - self.len,
         })?;
         let end = at.checked_add(len).ok_or(ArenaError::Full {
             asked: len,
@@ -200,8 +208,7 @@ impl Arena {
             return;
         }
         // SAFETY: page-aligned tail of our mapping, stays mapped.
-        let _ =
-            unsafe { rustix::mm::madvise(self.base.add(keep).cast(), self.cap - keep, DISPOSABLE) };
+        unsafe { discard_pages(self.base, keep, self.cap) };
         self.len = self.len.min(keep);
     }
 }
@@ -209,40 +216,51 @@ impl Arena {
 impl Drop for Arena {
     fn drop(&mut self) {
         // SAFETY: the mapping `reserve` created, unmapped once.
-        let _ = unsafe { rustix::mm::munmap(self.base.cast(), self.cap) };
+        unsafe { unmap(self.base, self.cap) };
     }
 }
 
 /// Released at once while mapped. Linux refills with zeroes on the next touch, the POSIX
 /// hint elsewhere keeps the bytes. Never a lazy free, which lets bytes behind a live
 /// `&[u8]` turn to zero without a write.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(all(not(miri), any(target_os = "linux", target_os = "android")))]
 const DISPOSABLE: Advice = Advice::LinuxDontNeed;
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(all(not(miri), not(any(target_os = "linux", target_os = "android"))))]
 const DISPOSABLE: Advice = Advice::DontNeed;
 
 /// NORESERVE keeps a big cap out of the commit charge. The targets listed are the ones
 /// rustix has no NORESERVE for.
-#[cfg(not(any(
-    target_os = "freebsd",
-    target_os = "dragonfly",
-    target_os = "aix",
-    target_os = "hurd",
-    target_os = "nto",
-    target_os = "redox",
-)))]
+#[cfg(all(
+    not(miri),
+    not(any(
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "aix",
+        target_os = "hurd",
+        target_os = "nto",
+        target_os = "redox",
+    ))
+))]
 const RESERVE: MapFlags = MapFlags::PRIVATE.union(MapFlags::NORESERVE);
-#[cfg(any(
-    target_os = "freebsd",
-    target_os = "dragonfly",
-    target_os = "aix",
-    target_os = "hurd",
-    target_os = "nto",
-    target_os = "redox",
+#[cfg(all(
+    not(miri),
+    any(
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "aix",
+        target_os = "hurd",
+        target_os = "nto",
+        target_os = "redox",
+    )
 ))]
 const RESERVE: MapFlags = MapFlags::PRIVATE;
 
+/// Miri cannot overcommit virtual address space, so cap heap-backed test mappings.
+#[cfg(miri)]
+const MIRI_MAX_MAP: usize = 16 << 20;
+
 /// A fresh anonymous mapping of `bytes`, page aligned, untouched.
+#[cfg(not(miri))]
 pub(crate) fn map(bytes: usize) -> Result<*mut u8, ArenaError> {
     // SAFETY: fresh anonymous mapping at a kernel-chosen address.
     let base = unsafe {
@@ -257,8 +275,62 @@ pub(crate) fn map(bytes: usize) -> Result<*mut u8, ArenaError> {
     Ok(base.cast())
 }
 
+/// Heap-backed stand-in under Miri so aliasing and provenance checks run on all types.
+#[cfg(miri)]
+pub(crate) fn map(bytes: usize) -> Result<*mut u8, ArenaError> {
+    const ENOMEM: i32 = 12;
+    if bytes > MIRI_MAX_MAP {
+        return Err(ArenaError::Map(ENOMEM));
+    }
+    let Ok(layout) = core::alloc::Layout::from_size_align(bytes, page()) else {
+        return Err(ArenaError::Map(ENOMEM));
+    };
+    // SAFETY: `bytes` is a positive page multiple.
+    let base = unsafe { std::alloc::alloc_zeroed(layout) };
+    if base.is_null() {
+        return Err(ArenaError::Map(ENOMEM));
+    }
+    Ok(base)
+}
+
+/// Release a mapping created by `map`.
+#[cfg(not(miri))]
+pub(crate) unsafe fn unmap(base: *mut u8, bytes: usize) {
+    // SAFETY: caller passes a live mapping from `map(bytes)`.
+    let _ = unsafe { rustix::mm::munmap(base.cast(), bytes) };
+}
+
+/// Release a Miri heap-backed stand-in created by `map`.
+#[cfg(miri)]
+pub(crate) unsafe fn unmap(base: *mut u8, bytes: usize) {
+    if let Ok(layout) = core::alloc::Layout::from_size_align(bytes, page()) {
+        // SAFETY: `base` came from `map(bytes)` with the same layout.
+        unsafe { std::alloc::dealloc(base, layout) };
+    }
+}
+
+/// Release pages in `keep..cap`, zeroing them on Linux/Miri semantics.
+#[cfg(not(miri))]
+unsafe fn discard_pages(base: *mut u8, keep: usize, cap: usize) {
+    // SAFETY: caller passes a page-aligned tail inside its own mapping.
+    let _ = unsafe { rustix::mm::madvise(base.add(keep).cast(), cap - keep, DISPOSABLE) };
+}
+
+/// Zero the discarded tail under Miri to match Linux `MADV_DONTNEED`.
+#[cfg(miri)]
+unsafe fn discard_pages(base: *mut u8, keep: usize, cap: usize) {
+    // SAFETY: caller passes a page-aligned tail inside its own allocation.
+    unsafe { base.add(keep).write_bytes(0, cap - keep) };
+}
+
+#[cfg(not(miri))]
 fn page() -> usize {
     rustix::param::page_size()
+}
+
+#[cfg(miri)]
+fn page() -> usize {
+    4096
 }
 
 /// `v` rounded up to a multiple of `to`, a power of two, `None` past `usize::MAX`.

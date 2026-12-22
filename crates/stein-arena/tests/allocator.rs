@@ -151,14 +151,18 @@ const VEC_COUNT: usize = 4;
 /// go back in every order.
 #[test]
 fn interleaved_vecs_on_one_bump_match_plain_vecs() {
-    for seed in 1..=64u64 {
-        let mut bump = Bump::reserve(1 << 20).unwrap();
+    #[cfg(not(miri))]
+    let (seed_count, step_count, cap) = (64u64, 2000u32, 1 << 20);
+    #[cfg(miri)]
+    let (seed_count, step_count, cap) = (2u64, 150u32, 1 << 16);
+    for seed in 1..=seed_count {
+        let mut bump = Bump::reserve(cap).unwrap();
         let mut rng = Rng::seeded(seed);
         {
             let mut vecs: [Vec<u32, &Bump>; VEC_COUNT] =
                 core::array::from_fn(|_| Vec::new_in(&bump));
             let mut models: [Vec<u32>; VEC_COUNT] = core::array::from_fn(|_| Vec::new());
-            for step in 0..2000u32 {
+            for step in 0..step_count {
                 let which = rng.below(VEC_COUNT as u64) as usize;
                 let (vec, model) = (&mut vecs[which], &mut models[which]);
                 match rng.below(8) {

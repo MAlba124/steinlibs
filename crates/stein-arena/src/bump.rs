@@ -37,6 +37,9 @@ pub struct Bump {
     /// Offset of the newest non-empty region, [`NO_LAST`] once unknown. Checks `free_last`.
     #[cfg(debug_assertions)]
     last: Cell<usize>,
+    /// Whether a zero-length allocation landed at the current cursor.
+    #[cfg(debug_assertions)]
+    zero_at_cursor: Cell<bool>,
 }
 
 #[cfg(debug_assertions)]
@@ -56,6 +59,8 @@ impl Bump {
             high: Cell::new(0),
             #[cfg(debug_assertions)]
             last: Cell::new(NO_LAST),
+            #[cfg(debug_assertions)]
+            zero_at_cursor: Cell::new(false),
         })
     }
 
@@ -78,14 +83,19 @@ impl Bump {
     pub fn reset(&mut self) {
         self.len.set(0);
         #[cfg(debug_assertions)]
-        self.last.set(NO_LAST);
+        {
+            self.last.set(NO_LAST);
+            self.zero_at_cursor.set(false);
+        }
     }
 
     /// `align` is a power of two, so the round up is a mask, not a divide. The address is
     /// aligned, not the offset, as the base is only page aligned.
     fn take(&self, len: usize, align: usize) -> Result<usize, ArenaError> {
         let align = align.max(1);
-        debug_assert!(align.is_power_of_two(), "align {align}");
+        if !align.is_power_of_two() {
+            return Err(ArenaError::BadAlign(align));
+        }
         let full = || ArenaError::Full {
             asked: len,
             left: self.cap - self.len.get(),
@@ -103,6 +113,9 @@ impl Bump {
         #[cfg(debug_assertions)]
         if len > 0 {
             self.last.set(at);
+            self.zero_at_cursor.set(false);
+        } else {
+            self.zero_at_cursor.set(true);
         }
         Ok(at)
     }
@@ -142,10 +155,41 @@ impl Bump {
             Some(e) if e <= self.cap => {
                 self.len.set(e);
                 self.high.set(self.high.get().max(e));
+                #[cfg(debug_assertions)]
+                if more > 0 && self.zero_at_cursor.replace(false) {
+                    self.last.set(NO_LAST);
+                }
                 true
             }
             _ => false,
         }
+    }
+
+    /// Extend the region `start..start + old_len` in place by `more` bytes, returning a pointer
+    /// derived from the arena base so its provenance covers the full grown length.
+    pub(crate) fn grow_last_from(
+        &self,
+        start: *const u8,
+        old_len: usize,
+        more: usize,
+    ) -> Option<NonNull<u8>> {
+        let offset = start.addr().checked_sub(self.base.addr())?;
+        let cursor = self.len.get();
+        if offset.checked_add(old_len) != Some(cursor) {
+            return None;
+        }
+        let next_cursor = cursor.checked_add(more)?;
+        if next_cursor > self.cap {
+            return None;
+        }
+        self.len.set(next_cursor);
+        self.high.set(self.high.get().max(next_cursor));
+        #[cfg(debug_assertions)]
+        if more > 0 && self.zero_at_cursor.replace(false) {
+            self.last.set(NO_LAST);
+        }
+        // SAFETY: `offset` is inside the mapping and `self.base` is never null.
+        Some(unsafe { NonNull::new_unchecked(self.base.add(offset)) })
     }
 
     /// Rewind the cursor to `start` if `start + len` is the cursor. False otherwise. Low
@@ -171,6 +215,7 @@ impl Bump {
         // An empty free rewinds nothing and leaves the newest region known.
         #[cfg(debug_assertions)]
         if len > 0 {
+            self.zero_at_cursor.set(false);
             let last = self.last.replace(NO_LAST);
             debug_assert!(
                 last == NO_LAST || last == at,
@@ -184,6 +229,12 @@ impl Bump {
     /// `n` copies of `init`.
     #[allow(clippy::mut_from_ref)]
     pub fn alloc_slice<T: Copy>(&self, n: usize, init: T) -> Result<&mut [T], ArenaError> {
+        if size_of::<T>() == 0 {
+            // SAFETY: `T` is zero-sized, so a non-null aligned dangling pointer is valid for any length.
+            return Ok(unsafe {
+                core::slice::from_raw_parts_mut(NonNull::<T>::dangling().as_ptr(), n)
+            });
+        }
         let bytes = n
             .checked_mul(size_of::<T>())
             .ok_or(ArenaError::Full { asked: n, left: 0 })?;
@@ -238,7 +289,7 @@ impl Bump {
 impl Drop for Bump {
     fn drop(&mut self) {
         // SAFETY: the mapping `reserve` created, unmapped once.
-        let _ = unsafe { rustix::mm::munmap(self.base.cast(), self.cap) };
+        unsafe { crate::unmap(self.base, self.cap) };
     }
 }
 
@@ -288,7 +339,11 @@ mod tests {
             let b = Bump::reserve(1 << 16).unwrap();
             let base = b.alloc_raw(0, 1).unwrap().as_ptr().addr();
             let whole = b.alloc_raw(1 << 16, 1 << 16);
-            assert_eq!(whole.is_ok(), base.is_multiple_of(1 << 16), "base {base:#x}");
+            assert_eq!(
+                whole.is_ok(),
+                base.is_multiple_of(1 << 16),
+                "base {base:#x}"
+            );
             if let Ok(p) = whole {
                 assert_eq!(p.as_ptr().addr(), base);
             }

@@ -45,12 +45,13 @@ fuzz_target!(|data: &[u8]| {
     };
     let mut ops = Ops(rest);
     let cap = 1 + usize::from(which >> 3) * 1000;
-    match which % 5 {
+    match which % 6 {
         0 => arena(&mut ops, cap),
         1 => grow(&mut ops, cap),
         2 => text(&mut ops, cap),
         3 => interner(&mut ops, cap),
-        _ => bump(&mut ops, cap),
+        4 => bump(&mut ops, cap),
+        _ => allocator(&mut ops, cap),
     }
 });
 
@@ -277,6 +278,51 @@ fn bump(ops: &mut Ops<'_>, cap: usize) {
     }
 }
 
+fn round_words<'a>(
+    ops: &mut Ops<'_>,
+    bump: &'a Bump,
+    base: usize,
+    before: usize,
+    zeroed: bool,
+    words: &mut Vec<(&'a mut [u64], u64)>,
+    cursor: &mut Option<usize>,
+) {
+    let count = usize::from(ops.u8() % 64);
+    let fill = if zeroed {
+        0x5555_5555_5555_5555
+    } else {
+        u64::from(ops.u8()) * 0x0101_0101_0101_0101
+    };
+    let result = if zeroed {
+        bump.zeroed::<u64>(count)
+    } else {
+        bump.alloc_slice(count, fill)
+    };
+    match result {
+        Ok(slice) => {
+            assert!(
+                slice.as_ptr().addr().is_multiple_of(8),
+                "a u64 slice unaligned"
+            );
+            if zeroed {
+                assert!(
+                    slice.iter().all(|word| *word == 0),
+                    "reused words not cleared"
+                );
+                slice.fill(fill);
+            } else {
+                assert!(slice.iter().all(|word| *word == fill));
+            }
+            *cursor = Some(slice.as_ptr_range().end.addr());
+            words.push((slice, fill));
+        }
+        Err(_) => {
+            let at = (base + before).next_multiple_of(8) - base;
+            assert!(at + count * 8 > bump.capacity());
+        }
+    }
+}
+
 /// Allocations held together until the round ends, each checked to be intact.
 /// Alignment is of the address, `base` plus the offset, so a page aligned base still
 /// needs padding for an alignment above the page.
@@ -289,7 +335,7 @@ fn round(ops: &mut Ops<'_>, b: &Bump, base: usize) {
     while ops.more() && steps < 256 {
         steps += 1;
         let before = b.len();
-        match ops.u8() % 6 {
+        match ops.u8() % 7 {
             0 | 1 => {
                 let src = ops.bytes(255);
                 match b.copy(src) {
@@ -313,23 +359,9 @@ fn round(ops: &mut Ops<'_>, b: &Bump, base: usize) {
                     Err(_) => assert!(before + n > b.capacity()),
                 }
             }
-            3 => {
-                let n = usize::from(ops.u8() % 64);
-                let init = u64::from(ops.u8()) * 0x0101_0101_0101_0101;
-                match b.alloc_slice(n, init) {
-                    Ok(d) => {
-                        assert!(d.as_ptr().addr().is_multiple_of(8), "a u64 slice unaligned");
-                        assert!(d.iter().all(|x| *x == init));
-                        cursor = Some(d.as_ptr_range().end.addr());
-                        words.push((d, init));
-                    }
-                    Err(_) => {
-                        let at = (base + before).next_multiple_of(8) - base;
-                        assert!(at + n * 8 > b.capacity());
-                    }
-                }
-            }
-            4 => {
+            3 => round_words(ops, b, base, before, false, &mut words, &mut cursor),
+            4 => round_words(ops, b, base, before, true, &mut words, &mut cursor),
+            5 => {
                 let n = usize::from(ops.u8());
                 // Up to 64 KiB, past the page size.
                 let align = 1usize << (ops.u8() % 17);
@@ -370,5 +402,60 @@ fn round(ops: &mut Ops<'_>, b: &Bump, base: usize) {
             w.iter().all(|x| x == init),
             "a slice changed under later allocations"
         );
+    }
+}
+
+fn allocator(ops: &mut Ops<'_>, cap: usize) {
+    let Ok(mut bump) = Bump::reserve(cap) else {
+        return;
+    };
+    for _ in 0..3 {
+        allocator_round(ops, &bump);
+        bump.reset();
+        assert!(bump.is_empty());
+        if !ops.more() {
+            break;
+        }
+    }
+}
+
+fn allocator_round(ops: &mut Ops<'_>, bump: &Bump) {
+    let mut vecs: [Vec<u32, &Bump>; 3] = core::array::from_fn(|_| Vec::new_in(bump));
+    let mut models: [Vec<u32>; 3] = core::array::from_fn(|_| Vec::new());
+    let mut steps = 0;
+    while ops.more() && steps < 256 {
+        steps += 1;
+        let which = usize::from(ops.u8() % 3);
+        match ops.u8() % 6 {
+            0 | 1 => {
+                let val = u32::from(ops.u8());
+                if vecs[which].try_reserve(1).is_ok() {
+                    vecs[which].push(val);
+                    models[which].push(val);
+                }
+            }
+            2 => {
+                assert_eq!(vecs[which].pop(), models[which].pop());
+            }
+            3 => {
+                let keep = usize::from(ops.u8()) % (models[which].len() + 1);
+                vecs[which].truncate(keep);
+                models[which].truncate(keep);
+            }
+            4 => {
+                if vecs[which].len() == vecs[which].capacity() {
+                    let old_vec = core::mem::replace(&mut vecs[which], Vec::new_in(bump));
+                    let boxed = old_vec.into_boxed_slice();
+                    vecs[which] = boxed.into_vec();
+                }
+            }
+            _ => {
+                // Dropping the newest vec exercises Allocator::deallocate -> free_last.
+                vecs[which] = Vec::new_in(bump);
+                models[which].clear();
+            }
+        }
+        assert_eq!(vecs[which].as_slice(), models[which].as_slice());
+        assert!(bump.len() <= bump.capacity());
     }
 }

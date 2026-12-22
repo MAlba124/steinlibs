@@ -44,12 +44,11 @@ unsafe impl Allocator for &Bump {
         old_layout: Layout,
         new_layout: Layout,
     ) -> Result<NonNull<[u8]>, AllocError> {
-        let end = ptr.as_ptr().wrapping_add(old_layout.size());
-        if old_layout.size() > 0
-            && new_layout.align() <= old_layout.align()
-            && self.grow_last(end, new_layout.size() - old_layout.size())
-        {
-            return Ok(NonNull::slice_from_raw_parts(ptr, new_layout.size()));
+        if old_layout.size() > 0 && new_layout.align() <= old_layout.align() {
+            let more = new_layout.size() - old_layout.size();
+            if let Some(grown) = self.grow_last_from(ptr.as_ptr(), old_layout.size(), more) {
+                return Ok(NonNull::slice_from_raw_parts(grown, new_layout.size()));
+            }
         }
         let fresh = self.allocate(new_layout)?;
         // SAFETY: `fresh` holds at least `old_layout.size()` bytes and overlaps no live block,

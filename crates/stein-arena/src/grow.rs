@@ -144,7 +144,7 @@ impl<T: Copy + core::fmt::Debug> core::fmt::Debug for Grow<T> {
 impl<T: Copy> Drop for Grow<T> {
     fn drop(&mut self) {
         // SAFETY: the mapping `reserve` created, unmapped once.
-        let _ = unsafe { rustix::mm::munmap(self.base.cast(), self.bytes) };
+        unsafe { crate::unmap(self.base.cast(), self.bytes) };
     }
 }
 

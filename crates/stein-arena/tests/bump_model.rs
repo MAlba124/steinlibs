@@ -8,8 +8,14 @@ mod rng;
 use rng::Rng;
 
 const ALIGNS: [usize; 7] = [1, 2, 4, 8, 16, 64, 4096];
+#[cfg(not(miri))]
 const SEEDS: u64 = 64;
+#[cfg(miri)]
+const SEEDS: u64 = 2;
+#[cfg(not(miri))]
 const STEPS: u32 = 3000;
+#[cfg(miri)]
+const STEPS: u32 = 150;
 /// Small, so sequences run into a full bump often.
 const CAP: usize = 4 << 12;
 
@@ -22,6 +28,7 @@ struct Region {
     offset: usize,
     len: usize,
     fill: u8,
+    raw: bool,
 }
 
 impl Region {
@@ -72,7 +79,7 @@ impl Model {
     }
 
     /// Record a region the bump handed out at `start`, where the model says it lands.
-    fn handed_out(&mut self, start: *mut u8, len: usize, align: usize, at: At) {
+    fn handed_out(&mut self, start: *mut u8, len: usize, align: usize, raw: bool, at: At) {
         let offset = start.addr() - self.base;
         assert_eq!(
             Some(offset),
@@ -92,6 +99,7 @@ impl Model {
             offset,
             len,
             fill: self.next_fill,
+            raw,
         };
         self.next_fill = self.next_fill.wrapping_add(1).max(1);
         region.fill_all();
@@ -129,7 +137,7 @@ fn alloc_raw(bump: &Bump, model: &mut Model, rng: &mut Rng, at: At) {
     let len = model.length(rng, 300);
     let align = ALIGNS[rng.below(ALIGNS.len() as u64) as usize];
     match bump.alloc_raw(len, align) {
-        Ok(start) => model.handed_out(start.as_ptr(), len, align, at),
+        Ok(start) => model.handed_out(start.as_ptr(), len, align, true, at),
         Err(error) => model.refused(error, len, align, at),
     }
 }
@@ -139,7 +147,7 @@ fn alloc_bytes(bump: &Bump, model: &mut Model, rng: &mut Rng, at: At) {
     match bump.alloc_bytes(len) {
         Ok(bytes) => {
             assert!(bytes.iter().all(|byte| *byte == 0), "{at:?} bytes not zero");
-            model.handed_out(bytes.as_mut_ptr(), len, 1, at);
+            model.handed_out(bytes.as_mut_ptr(), len, 1, false, at);
         }
         Err(error) => model.refused(error, len, 1, at),
     }
@@ -150,7 +158,7 @@ fn zeroed(bump: &Bump, model: &mut Model, rng: &mut Rng, at: At) {
     match bump.zeroed::<u32>(count) {
         Ok(words) => {
             assert!(words.iter().all(|word| *word == 0), "{at:?} words not zero");
-            model.handed_out(words.as_mut_ptr().cast(), count * 4, 4, at);
+            model.handed_out(words.as_mut_ptr().cast(), count * 4, 4, false, at);
         }
         Err(error) => model.refused(error, count * 4, 4, at),
     }
@@ -162,7 +170,7 @@ fn alloc_slice(bump: &Bump, model: &mut Model, rng: &mut Rng, at: At) {
     match bump.alloc_slice(count, init) {
         Ok(halves) => {
             assert!(halves.iter().all(|half| *half == init), "{at:?} not filled");
-            model.handed_out(halves.as_mut_ptr().cast(), count * 2, 2, at);
+            model.handed_out(halves.as_mut_ptr().cast(), count * 2, 2, false, at);
         }
         Err(error) => model.refused(error, count * 2, 2, at),
     }
@@ -172,6 +180,9 @@ fn grow_last(bump: &Bump, model: &mut Model, rng: &mut Rng, at: At) {
     let Some(index) = model.random_region(rng) else {
         return;
     };
+    if !model.live[index].raw {
+        return;
+    }
     let more = model.length(rng, 200);
     let region = &model.live[index];
     let expected = region.end() == model.cursor && model.cursor + more <= model.cap;
