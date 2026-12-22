@@ -165,7 +165,8 @@ fn bufs_partition_and_ownership_transitions() {
 #[kani::proof]
 #[kani::unwind(10)]
 fn bufs_stamp_isolation_and_copy_bounds() {
-    let mut mem_a = [0u8; 32];
+    let before: [u8; 32] = kani::any();
+    let mut mem_a = before;
     let mut free_a = [0u16; 4];
     let mut state_a = [0u8; 4];
     let arena_a_res = Bufs::new(&mut mem_a, &mut free_a, &mut state_a, 8);
@@ -218,7 +219,7 @@ fn bufs_stamp_isolation_and_copy_bounds() {
             .is_none()
     );
 
-    // Arbitrary copy_range offsets and lengths never overflow or exceed buffer bounds.
+    // Any offsets and length copy what fits both buffers, and nothing outside.
     let dst_at: usize = kani::any();
     let src_at: usize = kani::any();
     let copy_len: usize = kani::any();
@@ -228,8 +229,24 @@ fn bufs_stamp_isolation_and_copy_bounds() {
     } else {
         arena_a.copy_range(&id_a1, dst_at, &id_a2, src_at, copy_len)
     };
-    assert!(copied <= 8);
-    assert!(copied <= copy_len);
+    let room = 8usize
+        .saturating_sub(src_at)
+        .min(8usize.saturating_sub(dst_at));
+    assert!(copied == copy_len.min(room));
+    kani::cover!(copied == 8);
+    let source = if same_buf { &id_a1 } else { &id_a2 };
+    let dst_start = arena_a.span(id_a1.index).map_or(0, |(at, _)| at) + dst_at.min(8);
+    let src_start = arena_a.span(source.index).map_or(0, |(at, _)| at) + src_at.min(8);
+    // One symbolic byte stands for all of them.
+    let probe: usize = kani::any();
+    kani::assume(probe < 32);
+    let copied_to = probe >= dst_start && probe - dst_start < copied;
+    let expected = match copied_to {
+        true => before[src_start + (probe - dst_start)],
+        false => before[probe],
+    };
+    // SAFETY: inside the arena, and nothing writes it meanwhile.
+    assert!(unsafe { arena_a.mem.at(probe).read() } == expected);
 
     // Non-CALLER buffer returns empty views and 0 copied bytes.
     let lent_idx = arena_a.lend(id_a2);
