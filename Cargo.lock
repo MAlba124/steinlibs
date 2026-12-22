@@ -1183,6 +1183,7 @@ dependencies = [
  "stein-dns",
  "stein-hash",
  "stein-http",
+ "stein-io",
  "stein-json",
  "stein-url",
  "stein-xml",
