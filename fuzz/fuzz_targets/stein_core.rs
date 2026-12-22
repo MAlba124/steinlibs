@@ -317,9 +317,17 @@ fn blocks(ops: &mut Ops<'_>) {
                 let idx = usize::from(ops.u8()) % held.len();
                 let (id, model) = &mut held[idx];
                 let requested = usize::from(ops.u8() % 80);
-                assert_eq!(p.consume(*id, requested), Ok(()));
-                let drained = requested.min(model.len());
-                model.drain(..drained);
+                let available = model.len();
+                if requested <= available {
+                    assert_eq!(p.consume(*id, requested), Ok(()));
+                    model.drain(..requested);
+                } else {
+                    let refused = BlockError::Overconsumed {
+                        requested,
+                        available,
+                    };
+                    assert_eq!(p.consume(*id, requested), Err(refused));
+                }
             }
             _ => {}
         }

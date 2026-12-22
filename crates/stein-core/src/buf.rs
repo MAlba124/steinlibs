@@ -98,6 +98,13 @@ pub enum BlockError {
     Exhausted,
     /// The write does not fit, even after compaction.
     BlockFull,
+    /// More bytes were consumed than the block holds.
+    Overconsumed {
+        /// Bytes asked to consume.
+        requested: usize,
+        /// Bytes the block holds.
+        available: usize,
+    },
     /// The id does not hold its block, because it was released, reacquired by another id
     /// or comes from another pool.
     NotHeld(BlockId),
@@ -108,6 +115,10 @@ impl core::fmt::Display for BlockError {
         match self {
             BlockError::Exhausted => formatter.write_str("no free block"),
             BlockError::BlockFull => formatter.write_str("write does not fit in the block"),
+            BlockError::Overconsumed {
+                requested,
+                available,
+            } => write!(formatter, "consumed {requested} of {available} bytes"),
             BlockError::NotHeld(id) => write!(
                 formatter,
                 "block {} is not held at generation {}",
@@ -321,8 +332,9 @@ impl<'a> BlockPool<'a> {
         Ok(())
     }
 
-    /// Mark `count` bytes at the front as consumed, at most what is written.
-    /// [`BlockError::NotHeld`] when `id` does not hold its block.
+    /// Mark `count` bytes at the front as consumed, all or none.
+    /// [`BlockError::NotHeld`] when `id` does not hold its block,
+    /// [`BlockError::Overconsumed`] when it holds fewer bytes.
     pub fn consume(&mut self, id: BlockId, count: usize) -> Result<(), BlockError> {
         if id.generation & 1 == 0 {
             return Err(BlockError::NotHeld(id));
@@ -334,8 +346,15 @@ impl<'a> BlockPool<'a> {
         else {
             return Err(BlockError::NotHeld(id));
         };
-        let avail = (meta.filled - meta.consumed) as usize;
-        meta.consumed += count.min(avail) as u32;
+        let available = (meta.filled - meta.consumed) as usize;
+        if count > available {
+            return Err(BlockError::Overconsumed {
+                requested: count,
+                available,
+            });
+        }
+        // Fits in u32, the filled count does.
+        meta.consumed += count as u32;
         if meta.consumed == meta.filled {
             meta.filled = 0;
             meta.consumed = 0;
@@ -701,15 +720,25 @@ mod tests {
     }
 
     #[test]
-    fn consume_past_available_clamps_to_empty() {
+    fn consume_past_available_is_refused_and_changes_nothing() {
         let (mut storage, mut meta, mut free) = blocks!(8, 1);
         let mut pool = BlockPool::new(&mut storage, &mut meta, &mut free).expect("valid storage");
         let block = pool.acquire().expect("free");
         pool.append(block, b"abc").expect("fits");
-        assert_eq!(pool.consume(block, 99), Ok(()));
-        assert_eq!(pool.is_empty(block), Some(true));
+        for requested in [4, usize::MAX] {
+            assert_eq!(
+                pool.consume(block, requested),
+                Err(BlockError::Overconsumed {
+                    requested,
+                    available: 3
+                })
+            );
+            assert_eq!(pool.data(block), Some(&b"abc"[..]));
+        }
+        assert_eq!(pool.consume(block, 3), Ok(()));
+        assert_eq!(pool.consume(block, 0), Ok(()));
+        assert!(pool.consume(block, 1).is_err());
         assert_eq!(pool.writable(block), Some(8));
-        assert_eq!(pool.consume(block, usize::MAX), Ok(()));
     }
 
     #[test]
