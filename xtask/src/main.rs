@@ -1,9 +1,10 @@
 //! `cargo xtask check` runs what a change must pass, cheapest first: comments in plain
-//! ASCII, rustfmt, clippy and rustdoc with warnings as errors, the tests (nextest when it is
-//! installed, the doctests through cargo test since nextest runs none) and a build of every
-//! fuzz target when cargo-fuzz is installed. Every feature is on, so the h3 client and the
-//! json oracle are checked too. stein-json is also built without its default features for a
-//! target with no standard library, when that target is installed.
+//! ASCII, rustfmt, clippy and rustdoc with warnings as errors, a lockfile that is up to date,
+//! the tests (nextest when it is installed, the doctests through cargo test since nextest
+//! runs none), a build of every fuzz target when cargo-fuzz is installed, and what Miri can
+//! run of the crates with raw memory when it is installed. Every feature is on, so the h3
+//! client and the json oracle are checked too. stein-json is also built without its default
+//! features for a target with no standard library, when that target is installed.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -61,7 +62,7 @@ fn check() -> Result<(), XtaskError> {
     let all = ["--workspace", "--all-features"];
     cargo(&root, "rustfmt", &["fmt", "--all", "--check"], None)?;
     let clippy = [
-        &["clippy", "--all-targets"][..],
+        &["clippy", "--locked", "--all-targets"][..],
         &all,
         &["--", "-D", "warnings"],
     ]
@@ -96,8 +97,37 @@ fn check() -> Result<(), XtaskError> {
     } else {
         eprintln!("xtask: fuzz build skipped, cargo-fuzz is not installed");
     }
+    miri(&root)?;
     eprintln!("xtask: all checks passed");
     Ok(())
+}
+
+/// stein-io's modules without system calls. Miri stops the whole run at the first test that
+/// makes one it does not know, so only these are named.
+const MIRI_IO: [&str; 4] = [
+    "buf::tests::",
+    "msg::tests::",
+    "driver::table::",
+    "queue::hold::",
+];
+
+/// The tests of raw memory under Miri, stein-arena's and what is pure of stein-io's.
+fn miri(root: &Path) -> Result<(), XtaskError> {
+    if !installed(root, "miri") {
+        eprintln!("xtask: miri skipped, it is not installed");
+        return Ok(());
+    }
+    let test = ["miri", "test", "--all-features", "-p"];
+    cargo(
+        root,
+        "miri stein-arena",
+        &[&test[..], &["stein-arena"]].concat(),
+        None,
+    )?;
+    let lib = [&test[..], &["stein-io", "--lib", "--"], &MIRI_IO].concat();
+    cargo(root, "miri stein-io", &lib, None)?;
+    let pure = [&test[..], &["stein-io", "--test", "miri_pure"]].concat();
+    cargo(root, "miri stein-io miri_pure", &pure, None)
 }
 
 /// A target with no standard library, so a `std` that slips into a no_std build fails to build.
