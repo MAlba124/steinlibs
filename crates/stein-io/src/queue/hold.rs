@@ -41,7 +41,7 @@ impl Holds {
 
     /// Empty, with room for a ring of `entries`. Allocates only to grow.
     pub(super) fn reset(&mut self, entries: u16) {
-        let cap = (entries as usize * 2).max(2);
+        let cap = (entries as usize * 2).max(2).next_power_of_two();
         if self.table.len() < cap {
             self.table = vec![EMPTY; cap].into_boxed_slice();
         }
@@ -134,7 +134,7 @@ impl Holds {
 
     /// First held range overlapping `[lo, hi)`, as address and length.
     pub(super) fn hit(&self, lo: usize, hi: usize) -> Option<(usize, usize)> {
-        if self.len == 0 {
+        if self.len == 0 || lo >= hi {
             return None;
         }
         let n = self.mask + 1;
@@ -147,3 +147,6 @@ impl Holds {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(kani)]
+mod kani_proofs;

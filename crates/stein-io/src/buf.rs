@@ -502,3 +502,6 @@ fn count_of(bytes: usize, size: u32) -> Result<usize, IoError> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(kani)]
+mod kani_proofs;

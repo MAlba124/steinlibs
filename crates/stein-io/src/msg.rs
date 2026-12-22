@@ -106,8 +106,10 @@ impl<'a> Iterator for Controls<'a> {
             self.room = &[];
             return None;
         };
-        let step = (CMSG_HDR + c.data.len()).next_multiple_of(CMSG_ALIGN);
-        self.room = self.room.get(step..).unwrap_or(&[]);
+        let step = CMSG_HDR
+            .checked_add(c.data.len())
+            .and_then(|total| total.checked_next_multiple_of(CMSG_ALIGN));
+        self.room = step.and_then(|step| self.room.get(step..)).unwrap_or(&[]);
         Some(c)
     }
 }
@@ -179,11 +181,12 @@ pub fn first(room: &[u8]) -> Option<Control<'_>> {
 /// Write one control message into `room`. Returns the [`CMSG_ALIGN`] padded
 /// `msg_controllen`, `None` if it does not fit.
 pub fn encode(room: &mut [u8], c: Control<'_>) -> Option<usize> {
-    let len = CMSG_HDR + c.data.len();
-    let padded = len.next_multiple_of(CMSG_ALIGN);
+    let len = CMSG_HDR.checked_add(c.data.len())?;
+    let raw_len = CmsgLen::try_from(len).ok()?;
+    let padded = len.checked_next_multiple_of(CMSG_ALIGN)?;
     let at = LEN;
     room.get_mut(..padded)?.fill(0);
-    room[..at].copy_from_slice(&(len as CmsgLen).to_ne_bytes());
+    room[..at].copy_from_slice(&raw_len.to_ne_bytes());
     room[at..at + 4].copy_from_slice(&c.level.to_ne_bytes());
     room[at + 4..at + 8].copy_from_slice(&c.kind.to_ne_bytes());
     room[CMSG_HDR..len].copy_from_slice(c.data);
@@ -201,3 +204,6 @@ pub fn write_plain(bytes: &mut [u8], payload: u32) {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(kani)]
+mod kani_proofs;

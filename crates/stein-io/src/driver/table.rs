@@ -856,3 +856,6 @@ fn id(slot: usize, generation: u32) -> OpId {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(kani)]
+mod kani_proofs;

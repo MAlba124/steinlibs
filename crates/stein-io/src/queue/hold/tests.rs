@@ -95,3 +95,30 @@ fn it_matches_a_plain_list() {
         }
     }
 }
+
+#[test]
+fn empty_or_inverted_range_never_hits() {
+    let mut h = holds(4);
+    assert!(h.insert(1, 0x1000, 64));
+    assert_eq!(h.hit(0x1010, 0x1010), None);
+    assert_eq!(h.hit(0x1020, 0x1010), None);
+    assert_eq!(h.hit(0x1000, 0x1000), None);
+    assert_eq!(h.hit(0x1010, 0x1011), Some((0x1000, 64)));
+}
+
+#[test]
+fn non_power_of_two_entries_round_up_to_power_of_two_capacity() {
+    for entries in [0u16, 3, 5, 6, 7] {
+        let mut h = holds(entries);
+        let cap = h.mask + 1;
+        assert!(cap >= 2 && cap.is_power_of_two());
+        assert!(cap >= entries as usize * 2);
+        for bid in 0..entries {
+            assert!(h.insert(bid, (bid as usize + 1) * 16, 8));
+        }
+        for bid in 0..entries {
+            assert!(h.remove(bid));
+        }
+        assert_eq!(h.len(), 0);
+    }
+}
