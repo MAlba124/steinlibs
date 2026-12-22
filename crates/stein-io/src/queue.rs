@@ -1763,14 +1763,14 @@ impl Queue {
             return true;
         }
         self.draining = true;
-        let mut sink = [Cqe::EMPTY; 32];
-        while self.reap(&mut sink) > 0 {}
-        if self.live == 0 {
-            self.draining = false;
-            return true;
-        }
-        let mut uncancelled = self.cancel_all();
         let start = std::time::Instant::now();
+        let mut sink = [Cqe::EMPTY; 32];
+        // Room in a full CQ for the cancels. A reap on a readiness backend would run live
+        // multishot ops again and throw away what they take, so there the cancels go first.
+        if self.backend() == Backend::Uring {
+            while self.reap(&mut sink) > 0 && start.elapsed() < limit {}
+        }
+        let mut uncancelled = self.live > 0 && self.cancel_all();
         while self.live > 0 && start.elapsed() < limit {
             if self.tick(Some(Duration::from_millis(5))).is_err() {
                 break;
