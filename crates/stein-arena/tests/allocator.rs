@@ -132,6 +132,64 @@ fn only_the_newest_block_goes_back_at_its_exact_length() {
 }
 
 #[test]
+fn shrinking_the_newest_block_gives_the_rest_back() {
+    let bump = Bump::reserve(1 << 16).unwrap();
+    let mut values: Vec<u8, &Bump> = Vec::with_capacity_in(1000, &bump);
+    values.push(7);
+    values.shrink_to_fit();
+    assert_eq!(bump.len(), 1);
+    assert_eq!(values.as_slice(), &[7]);
+    drop(values);
+    assert_eq!(bump.len(), 0, "the shrunk block was not given back on drop");
+}
+
+#[test]
+fn shrinking_on_a_full_bump_works() {
+    let bump = Bump::reserve(4096).unwrap();
+    let capacity = bump.capacity();
+    let mut older: Vec<u8, &Bump> = Vec::with_capacity_in(64, &bump);
+    older.push(1);
+    let mut newest: Vec<u8, &Bump> = Vec::with_capacity_in(capacity - 64, &bump);
+    newest.resize(capacity - 100, 9);
+    older.shrink_to_fit();
+    assert_eq!(bump.len(), capacity, "an older block moved the cursor");
+    let boxed = newest.into_boxed_slice();
+    assert_eq!(bump.len(), capacity - 36);
+    assert!(boxed.iter().all(|byte| *byte == 9));
+    drop(older);
+    assert_eq!(bump.len(), capacity - 36, "an older free rewound");
+}
+
+#[test]
+fn a_shrink_to_nothing_or_to_a_larger_alignment_is_sound() {
+    let bump = Bump::reserve(1 << 16).unwrap();
+    bump.alloc_raw(8, 8).unwrap();
+    let old = Layout::from_size_align(32, 8).unwrap();
+    let block = (&bump).allocate(old).unwrap().cast::<u8>();
+    assert_ne!(block.as_ptr().addr() % 64, 0);
+    // SAFETY: the block holds 32 bytes.
+    unsafe { block.as_ptr().write_bytes(5, 32) };
+    let wide = Layout::from_size_align(16, 64).unwrap();
+    // SAFETY: `block` is live with layout `old`, and `wide` is not larger.
+    let moved = unsafe { (&bump).shrink(block, old, wide) }.unwrap();
+    assert_eq!(moved.len(), 16);
+    let start = moved.cast::<u8>();
+    assert_eq!(start.as_ptr().addr() % 64, 0);
+    // SAFETY: the shrink copied 16 bytes.
+    assert_eq!(
+        unsafe { core::slice::from_raw_parts(start.as_ptr(), 16) },
+        &[5u8; 16]
+    );
+    let used = bump.len();
+    let none = Layout::from_size_align(0, 4096).unwrap();
+    // SAFETY: `start` is live with layout `wide`.
+    let empty = unsafe { (&bump).shrink(start, wide, none) }.unwrap();
+    assert_eq!(empty.len(), 0);
+    assert_eq!(empty.cast::<u8>().as_ptr().addr() % 4096, 0);
+    assert_eq!(bump.len(), used - 16);
+}
+
+#[test]
 fn a_spent_bump_is_an_alloc_error_not_an_abort() {
     let bump = Bump::reserve(1).unwrap();
     let capacity = bump.capacity();

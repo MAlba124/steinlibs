@@ -192,6 +192,30 @@ impl Bump {
         Some(unsafe { NonNull::new_unchecked(self.base.add(offset)) })
     }
 
+    /// Cut the region `start..start + old_len` to its first `new_len` bytes, giving the rest
+    /// back when it is the newest. Returns a base-derived pointer as [`Bump::grow_last_from`]
+    /// does, `None` for a pointer below the arena.
+    pub(crate) fn shrink_last_from(
+        &self,
+        start: *const u8,
+        old_len: usize,
+        new_len: usize,
+    ) -> Option<NonNull<u8>> {
+        debug_assert!(new_len <= old_len, "shrink from {old_len} to {new_len}");
+        let offset = start.addr().checked_sub(self.base.addr())?;
+        let end = offset.checked_add(old_len)?;
+        if end > self.cap {
+            return None;
+        }
+        if end == self.len.get() && new_len < old_len {
+            self.len.set(offset + new_len);
+            #[cfg(debug_assertions)]
+            self.zero_at_cursor.set(false);
+        }
+        // SAFETY: `offset` is inside the mapping and `self.base` is never null.
+        Some(unsafe { NonNull::new_unchecked(self.base.add(offset)) })
+    }
+
     /// Rewind the cursor to `start` if `start + len` is the cursor. False otherwise. Low
     /// level, see [`Bump::alloc_raw`].
     ///
