@@ -924,8 +924,9 @@ impl Queue {
     }
 
     /// [`Queue::push`] of a non-blocking read (`RWF_NOWAIT`), completing inline when pages
-    /// are resident or failing with `EAGAIN` instead of blocking or punting to a worker.
-    /// Joins a [`Queue::link`] chain as a push does. No effect on non-read ops.
+    /// are resident or failing with `EAGAIN` instead of blocking or punting to a worker. A
+    /// file or target without such reads fails with `EOPNOTSUPP`. Joins a [`Queue::link`]
+    /// chain as a push does. No effect on non-read ops.
     pub fn push_nowait(&mut self, op: Op, user: u64) -> Result<Key, IoError> {
         self.push_with(op, user, None, false, PushMode::Nowait)
     }

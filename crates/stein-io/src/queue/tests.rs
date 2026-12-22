@@ -1561,6 +1561,7 @@ mod chain_room;
 #[cfg(target_os = "linux")]
 mod large_open;
 mod long_wait;
+mod nowait;
 mod open2;
 mod poll_edges;
 mod quiesce_unread;

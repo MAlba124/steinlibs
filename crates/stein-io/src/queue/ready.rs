@@ -93,17 +93,10 @@ impl Queue {
                 self.finish(i, -Errno::OPNOTSUPP.raw_os_error(), 0, true)
             }
             Op::Read { fd, mem, at } if at != POSITION => {
-                let r = if self.slots[i as usize].mode == PushMode::Nowait {
-                    let try_nowait = os::nowait(raw(fd), mem, at, false);
-                    let unsupported = try_nowait == -Errno::OPNOTSUPP.raw_os_error()
-                        || try_nowait == -Errno::NOSYS.raw_os_error();
-                    if unsupported {
-                        sys::pread(raw(fd), mem, at)
-                    } else {
-                        try_nowait
-                    }
-                } else {
-                    sys::pread(raw(fd), mem, at)
+                // A nowait read that cannot be had fails, as on the ring. It never blocks.
+                let r = match self.slots[i as usize].mode {
+                    PushMode::Nowait => os::nowait(raw(fd), mem, at, false),
+                    _ => sys::pread(raw(fd), mem, at),
                 };
                 if r == -Errno::SPIPE.raw_os_error() {
                     return self.unseekable(i, fd, at);
@@ -792,7 +785,7 @@ impl Queue {
         if r != -Errno::AGAIN.raw_os_error() && !unsupported {
             return Try::Done(r, 0);
         }
-        if nowait && !write && r == -Errno::AGAIN.raw_os_error() {
+        if nowait {
             return Try::Done(r, 0);
         }
         // Added to the poller means pollable, so no stat is needed past the first wait.
