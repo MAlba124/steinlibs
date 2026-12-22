@@ -62,3 +62,34 @@ fn a_hundred_thousand_symbols_stay_resolvable() {
     }
     assert_eq!(i.len(), 100_000);
 }
+
+#[test]
+fn default_cap_respects_target_bounds() {
+    #[cfg(target_pointer_width = "64")]
+    let expected_cap = 1 << 30;
+    #[cfg(not(target_pointer_width = "64"))]
+    let expected_cap = 64 << 20;
+
+    let default_cap = DEFAULT_CAP;
+    assert_eq!(default_cap, expected_cap);
+    assert!(default_cap > 0);
+    assert!(default_cap.is_power_of_two());
+    assert!(default_cap <= crate::MAX_RESERVATION);
+    assert!(default_cap <= crate::DEFAULT_CAP);
+}
+
+#[cfg(not(miri))]
+#[test]
+fn default_interner_is_usable_at_default_cap() {
+    let mut interner = Interner::new().expect("default interner");
+    assert_eq!(interner.bytes.capacity(), DEFAULT_CAP);
+    assert!(interner.is_empty());
+    let first_id = interner.intern("hello").expect("intern first");
+    let second_id = interner.intern("world").expect("intern second");
+    let repeat_id = interner.intern("hello").expect("intern repeat");
+    assert_eq!(first_id, repeat_id);
+    assert_ne!(first_id, second_id);
+    assert_eq!(interner.len(), 2);
+    assert_eq!(interner.get(first_id), "hello");
+    assert_eq!(interner.get(second_id), "world");
+}

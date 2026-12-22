@@ -2,7 +2,19 @@
 //!
 //! Ids are assigned in first-sight order, independent of table layout.
 
-use crate::{Arena, ArenaError, Span};
+use crate::{Arena, ArenaError, MAX_RESERVATION, Span};
+
+/// Address space [`Interner::new`] reserves. 1 GiB on 64-bit, 64 MiB on 32-bit where the
+/// whole process has 2 to 4 GiB. Reserved, not committed.
+#[cfg(target_pointer_width = "64")]
+pub const DEFAULT_CAP: usize = 1 << 30;
+/// Address space [`Interner::new`] reserves. 1 GiB on 64-bit, 64 MiB on 32-bit where the
+/// whole process has 2 to 4 GiB. Reserved, not committed.
+#[cfg(not(target_pointer_width = "64"))]
+pub const DEFAULT_CAP: usize = 64 << 20;
+
+const _: () =
+    assert!(DEFAULT_CAP > 0 && DEFAULT_CAP <= MAX_RESERVATION && DEFAULT_CAP <= crate::DEFAULT_CAP);
 
 /// Marks an empty probe slot. Also the id ceiling.
 const EMPTY: u32 = u32::MAX;
@@ -30,9 +42,9 @@ impl Interner {
         })
     }
 
-    /// 1 GiB byte reservation.
+    /// [`Interner::reserve`] at [`DEFAULT_CAP`], 1 GiB on 64-bit and 64 MiB on 32-bit.
     pub fn new() -> Result<Interner, ArenaError> {
-        Interner::reserve(1 << 30)
+        Interner::reserve(DEFAULT_CAP)
     }
 
     /// Distinct strings held, also the next id.
