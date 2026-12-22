@@ -186,8 +186,17 @@ impl Io {
         let count = cqe.res as u32;
         let buf = self.hold(cqe.buffer(), count);
         if count == 0 {
-            // EOF ends a multishot regardless of the more flag.
-            return self.retire(id, Ok(0), buf);
+            // EOF ends a multishot even if F_MORE is set (0-byte datagrams).
+            let armed_key = cqe.more().then(|| self.ops.in_flight_key(id)).flatten();
+            self.retire(id, Ok(0), buf);
+            if let Some(key) = armed_key
+                && self.q.cancel(key)
+                && self.q.backend() == Backend::Uring
+                && !self.q.chain_pending()
+            {
+                let _ = self.q.submit();
+            }
+            return;
         }
         self.deliver_more(id, op, Ok(count), buf, None);
         if !cqe.more() && !self.stopped(id, stopping) {

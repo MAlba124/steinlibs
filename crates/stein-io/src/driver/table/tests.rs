@@ -283,14 +283,20 @@ fn waiting_rearm_waiting_stat_and_retired_transitions() {
     let recv = table
         .insert_in_flight(Op::new(Kind::Recv, 10), Payload::None)
         .expect("recv");
+    assert_eq!(table.in_flight_key(recv), None);
+    table.mark_submitted(recv, queue::Key(42), false);
+    assert_eq!(table.in_flight_key(recv), Some(queue::Key(42)));
     assert!(table.park_rearm(recv, 0));
+    assert_eq!(table.in_flight_key(recv), None);
     assert!(table.is_live(recv));
     assert_eq!(table.op_fd(recv), Some(10));
     table.set_rearm_pos(recv, 3);
     let (unparked_op, pos) = table.unpark_rearm(recv).expect("unpark");
     assert_eq!(unparked_op.fd, 10);
     assert_eq!(pos, 3);
+    assert_eq!(table.in_flight_key(recv), None);
     assert!(table.retire_slot(recv).is_some());
+    assert_eq!(table.in_flight_key(recv), None);
     assert!(!table.is_live(recv));
     assert!(table.is_retired(recv));
     assert_eq!(table.op_fd(recv), Some(10));

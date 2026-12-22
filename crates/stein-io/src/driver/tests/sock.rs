@@ -855,6 +855,149 @@ fn check_a_length_past_the_buffer_is_refused(back: Backend) {
     }
 }
 
+/// Retiring a multishot recv on 0 bytes while F_MORE is set must cancel the armed queue slot.
+fn check_zero_byte_more_recv_cancels_armed_queue_slot(back: Backend) {
+    use std::net::UdpSocket;
+    driver!(io, back, ops = 4, bufs = 16, size = 256);
+    if io.provided_buffers() == 0 {
+        return;
+    }
+    let free = io.available();
+    let peer = UdpSocket::bind("127.0.0.1:0").expect("peer");
+    let rx_fd = io
+        .connect_udp(peer.local_addr().expect("peer addr"))
+        .expect("connect_udp");
+    peer.connect(io.local_addr(rx_fd).expect("rx addr"))
+        .expect("connect");
+
+    let recv_id = io.recv(rx_fd, true).expect("recv");
+    io.flush().expect("flush");
+    assert_eq!(io.q.in_flight(), 1, "{back:?} recv not armed in queue");
+
+    let cqe = Cqe {
+        user: recv_id.to_user_data(),
+        res: 0,
+        flags: queue::F_MORE,
+        addr: None,
+    };
+    io.complete(&cqe);
+
+    let comp = io.next_completion().expect("eof completion");
+    assert_eq!(comp.op, recv_id);
+    assert_eq!(comp.kind, Kind::Recv);
+    assert_eq!(comp.result, Ok(0));
+    assert!(comp.is_eof());
+    assert!(comp.is_final());
+    assert!(!io.is_live(recv_id));
+    assert_eq!(io.in_flight(), 0);
+    if let Some(buf) = comp.buf {
+        io.release(buf);
+    }
+
+    let start = Instant::now();
+    while io.q.in_flight() > 0 && start.elapsed() < LIMIT {
+        io.tick(Some(Duration::from_millis(5))).expect("tick");
+        assert!(
+            io.next_completion().is_none(),
+            "{back:?} stale cancel reported a completion"
+        );
+    }
+    assert_eq!(
+        io.q.in_flight(),
+        0,
+        "{back:?} leaked RecvMulti queue slot after 0-byte F_MORE"
+    );
+
+    peer.send(b"after").expect("send");
+    let next_id = io.recv(rx_fd, false).expect("recv next");
+    let next_comp = pump(&mut io).expect("next completion");
+    assert_eq!(next_comp.op, next_id);
+    assert_eq!(next_comp.result, Ok(5));
+    let next_buf = next_comp.buf.expect("buffer");
+    assert_eq!(io.filled(&next_buf), b"after");
+    io.release(next_buf);
+
+    assert!(io.close(rx_fd));
+    assert_eq!(io.available(), free);
+    assert_eq!(io.in_flight(), 0);
+}
+
+/// Retiring a multishot recv on 0 bytes with F_MORE while a chain is open keeps the chain open
+/// and cancels the armed slot once the chain closes.
+fn check_zero_byte_more_recv_defers_cancel_behind_open_chain(back: Backend) {
+    use std::net::UdpSocket;
+    driver!(io, back, ops = 8, bufs = 16, size = 256);
+    if io.provided_buffers() == 0 {
+        return;
+    }
+    let free = io.available();
+    let peer = UdpSocket::bind("127.0.0.1:0").expect("peer");
+    let rx_fd = io
+        .connect_udp(peer.local_addr().expect("peer addr"))
+        .expect("connect_udp");
+    peer.connect(io.local_addr(rx_fd).expect("rx addr"))
+        .expect("connect");
+
+    let recv_id = io.recv(rx_fd, true).expect("recv");
+    io.flush().expect("flush");
+    assert_eq!(io.q.in_flight(), 1, "{back:?} recv not armed in queue");
+
+    // Open a chain with a linked timeout.
+    io.q.link();
+    let head_id = io.timeout(Duration::from_millis(1)).expect("head timeout");
+    if back == Backend::Uring {
+        assert!(io.q.chain_pending(), "chain should be open before complete");
+    }
+
+    let cqe = Cqe {
+        user: recv_id.to_user_data(),
+        res: 0,
+        flags: queue::F_MORE,
+        addr: None,
+    };
+    io.complete(&cqe);
+
+    if back == Backend::Uring {
+        assert!(
+            io.q.chain_pending(),
+            "0-byte F_MORE cancel must not prematurely submit an open chain"
+        );
+    }
+
+    // Close the chain with its tail op and drain everything.
+    let tail_id = io.timeout(Duration::from_millis(1)).expect("tail timeout");
+    io.flush().expect("flush tail");
+
+    let mut saw_recv = false;
+    let mut saw_head = false;
+    let mut saw_tail = false;
+    let start = Instant::now();
+    while (io.q.in_flight() > 0 || !saw_recv || !saw_head || !saw_tail) && start.elapsed() < LIMIT {
+        while let Some(comp) = io.next_completion() {
+            if let Some(buf) = comp.buf {
+                io.release(buf);
+            }
+            if comp.op == recv_id {
+                assert!(!saw_recv, "{back:?} duplicate recv completion");
+                assert_eq!(comp.result, Ok(0));
+                saw_recv = true;
+            } else if comp.op == head_id {
+                saw_head = true;
+            } else if comp.op == tail_id {
+                saw_tail = true;
+            }
+        }
+        if io.q.in_flight() > 0 || !saw_head || !saw_tail {
+            io.tick(Some(Duration::from_millis(5))).expect("tick");
+        }
+    }
+    assert!(saw_recv && saw_head && saw_tail);
+    assert_eq!(io.q.in_flight(), 0, "{back:?} leaked queue slot");
+    assert!(io.close(rx_fd));
+    assert_eq!(io.available(), free);
+    assert_eq!(io.in_flight(), 0);
+}
+
 macro_rules! both {
     ($($(#[$m:meta])* $name:ident => $check:ident,)*) => {$(
         $(#[$m])*
@@ -880,4 +1023,6 @@ both! {
     a_splice_into_a_full_socket_is_cut_short => check_a_splice_into_a_full_socket_is_cut_short,
     a_pipe_carries_bytes => check_a_pipe_carries_bytes,
     a_length_past_the_buffer_is_refused => check_a_length_past_the_buffer_is_refused,
+    zero_byte_more_recv_cancels_armed_queue_slot => check_zero_byte_more_recv_cancels_armed_queue_slot,
+    zero_byte_more_recv_defers_cancel_behind_open_chain => check_zero_byte_more_recv_defers_cancel_behind_open_chain,
 }

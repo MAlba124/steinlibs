@@ -611,6 +611,15 @@ impl Table {
         }
     }
 
+    /// Queue key of an `InFlight` or `InFlightShared` slot once submitted.
+    pub(super) fn in_flight_key(&self, handle: OpId) -> Option<queue::Key> {
+        let key = match self.get(handle)? {
+            SlotState::InFlight { key, .. } | SlotState::InFlightShared { key, .. } => *key,
+            _ => return None,
+        };
+        (key.0 != NO_KEY).then_some(key)
+    }
+
     /// Mark an `InFlight` or `InFlightShared` op as stopping and return its queue key.
     pub(super) fn mark_stopping(&mut self, handle: OpId) -> Option<queue::Key> {
         let (key, stopping) = match self.get_mut(handle)? {
