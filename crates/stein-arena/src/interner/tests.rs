@@ -41,28 +41,30 @@ fn unicode_round_trips() {
 
 #[test]
 fn a_hundred_thousand_symbols_stay_resolvable() {
+    let count = if cfg!(miri) { 200 } else { 100_000u32 };
     let mut i = Interner::reserve(1 << 24).expect("interner");
     let mut ids = Vec::new();
-    for n in 0..100_000u32 {
+    for n in 0..count {
         ids.push(
             i.intern(&format!("symbol::number_{n}<u{}>", n % 7))
                 .unwrap(),
         );
     }
-    assert_eq!(i.len(), 100_000);
+    assert_eq!(i.len(), count as usize);
     for (n, id) in ids.iter().enumerate() {
         assert_eq!(i.get(*id), format!("symbol::number_{n}<u{}>", n as u32 % 7));
     }
     // Re-interning finds, not duplicates.
-    for n in 0..100_000u32 {
+    for n in 0..count {
         let again = i
             .intern(&format!("symbol::number_{n}<u{}>", n % 7))
             .unwrap();
         assert_eq!(again, ids[n as usize]);
     }
-    assert_eq!(i.len(), 100_000);
+    assert_eq!(i.len(), count as usize);
 }
 
+#[cfg(not(miri))]
 #[test]
 fn default_cap_respects_target_bounds() {
     #[cfg(target_pointer_width = "64")]
@@ -78,7 +80,6 @@ fn default_cap_respects_target_bounds() {
     assert!(default_cap <= crate::DEFAULT_CAP);
 }
 
-#[cfg(not(miri))]
 #[test]
 fn default_interner_is_usable_at_default_cap() {
     let mut interner = Interner::new().expect("default interner");

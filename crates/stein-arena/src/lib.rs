@@ -20,12 +20,15 @@ use rustix::mm::{Advice, MapFlags, ProtFlags};
 
 /// Address space [`Arena::new`] reserves. 8 GiB on 64-bit, 256 MiB on 32-bit where the
 /// whole process has 2 to 4 GiB. Reserved, not committed.
-#[cfg(target_pointer_width = "64")]
+#[cfg(all(target_pointer_width = "64", not(miri)))]
 pub const DEFAULT_CAP: usize = 8 << 30;
 /// Address space [`Arena::new`] reserves. 8 GiB on 64-bit, 256 MiB on 32-bit where the
 /// whole process has 2 to 4 GiB. Reserved, not committed.
-#[cfg(not(target_pointer_width = "64"))]
+#[cfg(all(not(target_pointer_width = "64"), not(miri)))]
 pub const DEFAULT_CAP: usize = 256 << 20;
+/// Address space [`Arena::new`] reserves. Small under Miri, which commits all of it.
+#[cfg(miri)]
+pub const DEFAULT_CAP: usize = 4 << 20;
 
 const _: () = assert!(DEFAULT_CAP > 0 && DEFAULT_CAP <= MAX_RESERVATION);
 

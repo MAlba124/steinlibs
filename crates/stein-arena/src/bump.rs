@@ -412,11 +412,13 @@ mod tests {
 
     #[test]
     fn zeroed_slices_are_zero_and_leave_pages_alone() {
-        let b = Bump::reserve(1 << 30).unwrap();
-        let big = b.zeroed::<u64>(64 << 20).unwrap();
+        // Miri backs the reservation with real memory.
+        let count = if cfg!(miri) { 1 << 10 } else { 64 << 20 };
+        let b = Bump::reserve(count * 16).unwrap();
+        let big = b.zeroed::<u64>(count).unwrap();
         let f = b.zeroed::<f32>(3).unwrap();
         assert_eq!(big[0], 0);
-        assert_eq!(big[(64 << 20) - 1], 0);
+        assert_eq!(big[count - 1], 0);
         assert_eq!(f, &[0.0; 3]);
         big[5] = 9;
         assert_eq!(big[5], 9);

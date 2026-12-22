@@ -8,6 +8,7 @@ use stein_arena::counting;
 static ALLOC: stein_arena::Counting = stein_arena::Counting;
 
 #[test]
+#[cfg_attr(miri, ignore = "swaps fd 2 for a real device")]
 fn a_failed_trace_write_neither_panics_nor_aborts() {
     let saved = rustix::io::dup(std::io::stderr()).unwrap();
     let full = std::fs::OpenOptions::new()

@@ -14,7 +14,8 @@ struct Rec {
 
 #[test]
 fn it_grows_without_moving() {
-    let mut g: Grow<Rec> = Grow::reserve(1 << 20).unwrap();
+    let count = if cfg!(miri) { 1_000 } else { 100_000u32 };
+    let mut g: Grow<Rec> = Grow::reserve(count as usize * 10).unwrap();
     g.push(Rec {
         at: 1,
         span: [2, 3],
@@ -22,7 +23,7 @@ fn it_grows_without_moving() {
     })
     .unwrap();
     let first = g.as_ptr();
-    for i in 0..100_000u32 {
+    for i in 0..count {
         g.push(Rec {
             at: i,
             span: [u64::from(i), 7],
@@ -31,8 +32,8 @@ fn it_grows_without_moving() {
         .unwrap();
     }
     assert_eq!(g.as_ptr(), first, "nothing moved");
-    assert_eq!(g.len(), 100_001);
-    assert_eq!(g[50_001].at, 50_000);
+    assert_eq!(g.len(), count as usize + 1);
+    assert_eq!(g[count as usize / 2 + 1].at, count / 2);
     assert!(g[1].flag && !g[2].flag);
     g.last_mut().unwrap().at = 9;
     assert_eq!(g.pop().unwrap().at, 9);

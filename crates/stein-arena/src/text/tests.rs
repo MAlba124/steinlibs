@@ -52,11 +52,16 @@ fn truncating_keeps_char_boundaries() {
 
 #[test]
 fn growing_never_moves_the_text() {
-    let mut t = Text::reserve(64 << 20).unwrap();
+    let (cap, count) = if cfg!(miri) {
+        (1 << 20, 500)
+    } else {
+        (64 << 20, 10_000)
+    };
+    let mut t = Text::reserve(cap).unwrap();
     t.push(b"first").unwrap();
     t.commit().unwrap();
     let at = t.as_str().as_ptr();
-    for _ in 0..10_000 {
+    for _ in 0..count {
         t.push(b"some line of text\n").unwrap();
         t.commit().unwrap();
     }
