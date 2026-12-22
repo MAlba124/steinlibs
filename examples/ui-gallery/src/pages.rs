@@ -66,7 +66,11 @@ pub fn root(ui: &mut Ui<'_>, text: &mut Text, demo: &mut Demo) -> Out {
     let spec = BoxSpec::container(Axis::X).fill().pad(8.0).gap(8.0);
     ui.open(key("root"), spec, BG)?;
     sidebar(ui, text, demo)?;
-    let main = BoxSpec::container(Axis::Y).fill().pad_xy(28.0, 24.0).gap(22.0).clip();
+    let main = BoxSpec::container(Axis::Y)
+        .fill()
+        .pad_xy(28.0, 24.0)
+        .gap(22.0)
+        .clip();
     ui.open(key("main"), main, PANEL)?;
     ui.shape(Shape::round(12));
     text.label(ui, key("heading"), demo.page.name(), Style::sans(5, TEXT))?;
@@ -87,8 +91,18 @@ pub fn root(ui: &mut Ui<'_>, text: &mut Text, demo: &mut Demo) -> Out {
 fn scrolled(ui: &mut Ui<'_>, text: &mut Text, demo: &mut Demo) -> Out {
     use stein_widgets::ScrollArea;
     let k = seeded(key("page"), 0, demo.page as u64);
-    let area = ScrollArea::begin(ui, k, Axis::Y, [SizeSpec::grow(), SizeSpec::grow()], scroll_style())?;
-    ui.open(child(k, 1), column(22.0).w(SizeSpec::grow()).pad_xy(0.0, 2.0), 0)?;
+    let area = ScrollArea::begin(
+        ui,
+        k,
+        Axis::Y,
+        [SizeSpec::grow(), SizeSpec::grow()],
+        scroll_style(),
+    )?;
+    ui.open(
+        child(k, 1),
+        column(22.0).w(SizeSpec::grow()).pad_xy(0.0, 2.0),
+        0,
+    )?;
     match demo.page {
         Page::Shapes => shapes(ui, text)?,
         Page::Type => type_page(ui, text)?,
@@ -125,8 +139,16 @@ fn sidebar(ui: &mut Ui<'_>, text: &mut Text, demo: &mut Demo) -> Out {
     ui.close()?;
     for page in Page::ALL {
         let item = seeded(key("nav"), 0, page as u64);
-        let hot = ui.animate(child(item, 1), f32::from(u8::from(ui.peek_hovered(item))), 18.0);
-        let fill = if page == demo.page { CHIP } else { mix(PANEL, RAISED, hot) };
+        let hot = ui.animate(
+            child(item, 1),
+            f32::from(u8::from(ui.peek_hovered(item))),
+            18.0,
+        );
+        let fill = if page == demo.page {
+            CHIP
+        } else {
+            mix(PANEL, RAISED, hot)
+        };
         let spec = row(12.0).h(SizeSpec::px(40.0)).pad_xy(12.0, 0.0);
         if ui.open(item, spec, fill)?.clicked {
             demo.page = page;
@@ -142,12 +164,19 @@ fn sidebar(ui: &mut Ui<'_>, text: &mut Text, demo: &mut Demo) -> Out {
 
 /// The three bar mark from the design, its bars breathing with the clock.
 fn logo(ui: &mut Ui<'_>, clock: f32) -> Out {
-    let spec = row(3.0).w(SizeSpec::px(30.0)).h(SizeSpec::px(30.0)).justify(Align::Center);
+    let spec = row(3.0)
+        .w(SizeSpec::px(30.0))
+        .h(SizeSpec::px(30.0))
+        .justify(Align::Center);
     ui.open(key("logo"), spec, ACCENT)?;
     ui.shape(Shape::round(9));
     for (i, base) in [10.0f32, 16.0, 8.0].into_iter().enumerate() {
         let h = base + 3.0 * (clock * 3.0 + i as f32 * 1.7).sin();
-        ui.leaf(seeded(key("logo.bar"), 0, i as u64), sized(3.0, h.round()), BG)?;
+        ui.leaf(
+            seeded(key("logo.bar"), 0, i as u64),
+            sized(3.0, h.round()),
+            BG,
+        )?;
         ui.shape(Shape::round(2));
     }
     ui.close()?;
@@ -188,7 +217,13 @@ fn shapes(ui: &mut Ui<'_>, text: &mut Text) -> Out {
         (Shape::PILL, CHIP, 120.0),
     ];
     for (i, (shape, fill, w)) in samples.into_iter().enumerate() {
-        let h = if w == 44.0 { 44.0 } else if w == 120.0 { 36.0 } else { 72.0 };
+        let h = if w == 44.0 {
+            44.0
+        } else if w == 120.0 {
+            36.0
+        } else {
+            72.0
+        };
         ui.leaf(seeded(k, 3, i as u64), sized(w, h), fill)?;
         ui.shape(shape);
     }
@@ -211,10 +246,18 @@ fn overlaps(ui: &mut Ui<'_>, text: &mut Text) -> Out {
         ([180.0, 10.0], 0xb0fd_e047),
     ];
     for (i, (at, color)) in circles.into_iter().enumerate() {
-        ui.leaf(seeded(k, 3, i as u64), sized(90.0, 90.0).absolute(at), color)?;
+        ui.leaf(
+            seeded(k, 3, i as u64),
+            sized(90.0, 90.0).absolute(at),
+            color,
+        )?;
         ui.shape(Shape::PILL);
     }
-    ui.leaf(child(k, 4), sized(80.0, 50.0).absolute([280.0, 30.0]), 0x60ff_ffff)?;
+    ui.leaf(
+        child(k, 4),
+        sized(80.0, 50.0).absolute([280.0, 30.0]),
+        0x60ff_ffff,
+    )?;
     ui.shape(Shape::round(10).stroked(2));
     ui.close()?;
     ui.close()?;
@@ -225,17 +268,27 @@ fn overlaps(ui: &mut Ui<'_>, text: &mut Text) -> Out {
 fn chips(ui: &mut Ui<'_>, text: &mut Text) -> Out {
     let k = section(ui, text, "Chips and badges")?;
     ui.open(child(k, 2), row(8.0), 0)?;
-    for (i, name) in ["All", "Music", "Podcasts", "Downloaded"].into_iter().enumerate() {
+    for (i, name) in ["All", "Music", "Podcasts", "Downloaded"]
+        .into_iter()
+        .enumerate()
+    {
         let chip = seeded(k, 3, i as u64);
         let (fill, color) = if i == 0 { (TEXT, BG) } else { (CHIP, TEXT) };
-        ui.open(chip, row(0.0).w(SizeSpec::children_sum()).pad_xy(16.0, 8.0), fill)?;
+        ui.open(
+            chip,
+            row(0.0).w(SizeSpec::children_sum()).pad_xy(16.0, 8.0),
+            fill,
+        )?;
         ui.shape(Shape::PILL);
         text.label(ui, child(chip, 1), name, Style::sans(1, color))?;
         ui.close()?;
     }
     for (i, n) in ["3", "1", "12"].into_iter().enumerate() {
         let badge = seeded(k, 4, i as u64);
-        let spec = row(0.0).w(SizeSpec::children_sum().at_least(22.0)).h(SizeSpec::px(22.0)).pad_xy(7.0, 0.0);
+        let spec = row(0.0)
+            .w(SizeSpec::children_sum().at_least(22.0))
+            .h(SizeSpec::px(22.0))
+            .pad_xy(7.0, 0.0);
         ui.open(badge, spec.justify(Align::Center), ACCENT)?;
         ui.shape(Shape::PILL);
         text.label(ui, child(badge, 1), n, Style::sans(0, BG))?;
@@ -257,22 +310,44 @@ fn type_page(ui: &mut Ui<'_>, text: &mut Text) -> Out {
     let k = section(ui, text, "Colour and family")?;
     ui.open(child(k, 2), row(20.0), 0)?;
     for (i, color) in [TEXT, SOFT, MUTED, ACCENT].into_iter().enumerate() {
-        text.label(ui, seeded(k, 3, i as u64), "Good evening", Style::sans(3, color))?;
+        text.label(
+            ui,
+            seeded(k, 3, i as u64),
+            "Good evening",
+            Style::sans(3, color),
+        )?;
     }
     ui.close()?;
-    text.label(ui, child(k, 4), "fn main() { let mono = \"DejaVu Sans Mono\"; }", Style::mono(1, SOFT))?;
+    text.label(
+        ui,
+        child(k, 4),
+        "fn main() { let mono = \"DejaVu Sans Mono\"; }",
+        Style::mono(1, SOFT),
+    )?;
     text.label(ui, child(k, 5), "Gr\u{fc}\u{df}e, na\u{ef}ve caf\u{e9}, \u{395}\u{3bb}\u{3bb}\u{3b7}\u{3bd}\u{3b9}\u{3ba}\u{3ac}, \u{2014} \u{2192} \u{2713}", Style::sans(2, TEXT))?;
     ui.close()?;
     let k = section(ui, text, "Wrapping and eliding")?;
-    let card = BoxSpec::container(Axis::Y).w(SizeSpec::grow().at_most(640.0)).h(SizeSpec::children_sum()).pad(16.0);
+    let card = BoxSpec::container(Axis::Y)
+        .w(SizeSpec::grow().at_most(640.0))
+        .h(SizeSpec::children_sum())
+        .pad(16.0);
     ui.open(child(k, 2), card, CARD)?;
     ui.shape(Shape::round(10));
     text.paragraph(ui, child(k, 3), PARAGRAPH, Style::sans(1, SOFT), 600.0)?;
     ui.close()?;
-    let narrow = BoxSpec::container(Axis::X).w(SizeSpec::px(220.0)).h(SizeSpec::children_sum()).pad(10.0).clip();
+    let narrow = BoxSpec::container(Axis::X)
+        .w(SizeSpec::px(220.0))
+        .h(SizeSpec::children_sum())
+        .pad(10.0)
+        .clip();
     ui.open(child(k, 4), narrow, RAISED)?;
     ui.shape(Shape::round(8));
-    text.label(ui, child(k, 5), "Ep. 141 \u{2014} The people who keep the internet's clocks", Style::sans(1, TEXT))?;
+    text.label(
+        ui,
+        child(k, 5),
+        "Ep. 141 \u{2014} The people who keep the internet's clocks",
+        Style::sans(1, TEXT),
+    )?;
     ui.close()?;
     ui.close()?;
     Ok(())
@@ -299,7 +374,16 @@ fn input_page(ui: &mut Ui<'_>, text: &mut Text, demo: &mut Demo) -> Out {
     if toggle(ui, child(k, 5), demo.toggle)?.clicked {
         demo.toggle = !demo.toggle;
     }
-    text.label(ui, child(k, 6), if demo.toggle { "Auto-add on" } else { "Auto-add off" }, Style::sans(1, MUTED))?;
+    text.label(
+        ui,
+        child(k, 6),
+        if demo.toggle {
+            "Auto-add on"
+        } else {
+            "Auto-add off"
+        },
+        Style::sans(1, MUTED),
+    )?;
     ui.close()?;
     ui.close()?;
     let k = section(ui, text, "Slider")?;
@@ -320,7 +404,11 @@ fn input_page(ui: &mut Ui<'_>, text: &mut Text, demo: &mut Demo) -> Out {
         .map(|sym| format!("{sym:#06x}"))
         .collect::<Vec<_>>()
         .join(" ");
-    let keys = if keys.is_empty() { "press keys".to_string() } else { keys };
+    let keys = if keys.is_empty() {
+        "press keys".to_string()
+    } else {
+        keys
+    };
     text.label(ui, child(k, 3), &keys, Style::mono(1, MUTED))?;
     let uptime = format!("up {} s, ticked by a scene deadline", demo.uptime);
     text.label(ui, child(k, 4), &uptime, Style::mono(1, MUTED))?;
@@ -349,7 +437,15 @@ fn text_field(ui: &mut Ui<'_>, text: &mut Text, demo: &mut Demo) -> Out {
     let mut stops = std::mem::take(&mut demo.field_stops);
     text.stops(FIELD_TEXT, demo.field_text(), &mut stops);
     let width = SizeSpec::grow().at_most(420.0);
-    let result = field(ui, child(k, 2), width, &mut demo.field, &mut demo.field_len, &stops, style);
+    let result = field(
+        ui,
+        child(k, 2),
+        width,
+        &mut demo.field,
+        &mut demo.field_len,
+        &stops,
+        style,
+    );
     demo.field_stops = stops;
     let f = result?;
     if f.submitted {
@@ -362,7 +458,10 @@ fn text_field(ui: &mut Ui<'_>, text: &mut Text, demo: &mut Demo) -> Out {
         anchor: f.cursor.anchor as usize,
         focused: f.focused,
     });
-    let status = format!("{} bytes, submitted {} times, Enter submits", demo.field_len, demo.submitted);
+    let status = format!(
+        "{} bytes, submitted {} times, Enter submits",
+        demo.field_len, demo.submitted
+    );
     text.label(ui, child(k, 3), &status, Style::sans(0, MUTED))?;
     ui.close()?;
     Ok(())
@@ -377,12 +476,25 @@ fn format_count(clicks: u32) -> String {
 }
 
 /// A pill button whose fill eases toward its hover and press colours.
-pub fn button(ui: &mut Ui<'_>, text: &mut Text, k: u64, label: &str, primary: bool) -> Result<Response, GalleryError> {
+pub fn button(
+    ui: &mut Ui<'_>,
+    text: &mut Text,
+    k: u64,
+    label: &str,
+    primary: bool,
+) -> Result<Response, GalleryError> {
     let hot = ui.animate(child(k, 1), f32::from(u8::from(ui.peek_hovered(k))), 16.0);
     let held = ui.animate(child(k, 2), f32::from(u8::from(ui.peek_active(k))), 30.0);
-    let (rest, lit, ink) = if primary { (TEXT, 0xffff_ffff, BG) } else { (CHIP, LINE, TEXT) };
+    let (rest, lit, ink) = if primary {
+        (TEXT, 0xffff_ffff, BG)
+    } else {
+        (CHIP, LINE, TEXT)
+    };
     let fill = mix(mix(rest, lit, hot), ACCENT, held * 0.6);
-    let spec = row(0.0).w(SizeSpec::children_sum()).h(SizeSpec::px(40.0)).pad_xy(20.0, 0.0);
+    let spec = row(0.0)
+        .w(SizeSpec::children_sum())
+        .h(SizeSpec::px(40.0))
+        .pad_xy(20.0, 0.0);
     let response = ui.open(k, spec, fill)?;
     ui.shape(Shape::PILL);
     text.label(ui, child(k, 3), label, Style::sans(1, ink))?;
@@ -396,7 +508,11 @@ fn toggle(ui: &mut Ui<'_>, k: u64, on: bool) -> Result<Response, GalleryError> {
     let response = ui.open(k, sized(44.0, 26.0), mix(LINE, ACCENT, t))?;
     ui.shape(Shape::PILL);
     let x = 3.0 + t * (44.0 - 20.0 - 6.0);
-    ui.leaf(child(k, 2), sized(20.0, 20.0).absolute([x, 3.0]).passive(), BG)?;
+    ui.leaf(
+        child(k, 2),
+        sized(20.0, 20.0).absolute([x, 3.0]).passive(),
+        BG,
+    )?;
     ui.shape(Shape::PILL);
     ui.close()?;
     Ok(response)
@@ -405,17 +521,33 @@ fn toggle(ui: &mut Ui<'_>, k: u64, on: bool) -> Result<Response, GalleryError> {
 /// A seek bar with a draggable knob. Returns the new value.
 fn slider(ui: &mut Ui<'_>, k: u64, value: f32) -> Result<f32, GalleryError> {
     let rect = ui.state(k).map_or(Rect::default(), |s| s.last_rect);
-    let spec = BoxSpec::container(Axis::X).w(SizeSpec::grow().at_most(520.0)).h(SizeSpec::px(24.0));
+    let spec = BoxSpec::container(Axis::X)
+        .w(SizeSpec::grow().at_most(520.0))
+        .h(SizeSpec::px(24.0));
     let response = ui.open(k, spec, 0)?;
     let width = rect.width().max(1.0);
     let mut value = value;
     if response.active {
         value = ((ui.input().pointer[0] - rect.min[0]) / width).clamp(0.0, 1.0);
     }
-    let lit = ui.animate(child(k, 1), f32::from(u8::from(response.hovered || response.active)), 16.0);
-    ui.leaf(child(k, 2), sized(width, 4.0).absolute([0.0, 10.0]).passive(), LINE)?;
+    let lit = ui.animate(
+        child(k, 1),
+        f32::from(u8::from(response.hovered || response.active)),
+        16.0,
+    );
+    ui.leaf(
+        child(k, 2),
+        sized(width, 4.0).absolute([0.0, 10.0]).passive(),
+        LINE,
+    )?;
     ui.shape(Shape::PILL);
-    ui.leaf(child(k, 3), sized((value * width).max(4.0), 4.0).absolute([0.0, 10.0]).passive(), mix(SOFT, ACCENT, lit))?;
+    ui.leaf(
+        child(k, 3),
+        sized((value * width).max(4.0), 4.0)
+            .absolute([0.0, 10.0])
+            .passive(),
+        mix(SOFT, ACCENT, lit),
+    )?;
     ui.shape(Shape::PILL);
     let knob = 10.0 + 4.0 * lit;
     let at = [value * width - knob * 0.5, 12.0 - knob * 0.5];
@@ -432,9 +564,17 @@ fn motion(ui: &mut Ui<'_>, text: &mut Text, demo: &mut Demo) -> Out {
     ui.leaf(child(k, 3), sized(420.0, 4.0).absolute([0.0, 13.0]), LINE)?;
     ui.shape(Shape::PILL);
     let phase = (clock / 1.6).fract();
-    let swing = if phase < 0.5 { phase * 2.0 } else { 2.0 - phase * 2.0 };
+    let swing = if phase < 0.5 {
+        phase * 2.0
+    } else {
+        2.0 - phase * 2.0
+    };
     let eased = swing * swing * (3.0 - 2.0 * swing);
-    ui.leaf(child(k, 4), sized(24.0, 24.0).absolute([eased * 396.0, 3.0]), ACCENT)?;
+    ui.leaf(
+        child(k, 4),
+        sized(24.0, 24.0).absolute([eased * 396.0, 3.0]),
+        ACCENT,
+    )?;
     ui.shape(Shape::PILL);
     ui.close()?;
     ui.close()?;
@@ -445,7 +585,11 @@ fn motion(ui: &mut Ui<'_>, text: &mut Text, demo: &mut Demo) -> Out {
     let pulse = 40.0 + 14.0 * (clock * 4.0).sin().abs();
     ui.open(child(k, 5), sized(72.0, 72.0).w(SizeSpec::px(72.0)), 0)?;
     let inset = (72.0 - pulse) * 0.5;
-    ui.leaf(child(k, 6), sized(pulse, pulse).absolute([inset, inset]), mix(ACCENT, 0x00ff_8a4c, (pulse - 40.0) / 28.0))?;
+    ui.leaf(
+        child(k, 6),
+        sized(pulse, pulse).absolute([inset, inset]),
+        mix(ACCENT, 0x00ff_8a4c, (pulse - 40.0) / 28.0),
+    )?;
     ui.shape(Shape::PILL);
     ui.close()?;
     ui.close()?;
@@ -461,12 +605,19 @@ fn motion(ui: &mut Ui<'_>, text: &mut Text, demo: &mut Demo) -> Out {
 }
 
 fn equalizer(ui: &mut Ui<'_>, k: u64, clock: f32) -> Out {
-    let spec = row(5.0).w(SizeSpec::children_sum()).h(SizeSpec::px(64.0)).align(Align::End);
+    let spec = row(5.0)
+        .w(SizeSpec::children_sum())
+        .h(SizeSpec::px(64.0))
+        .align(Align::End);
     ui.open(k, spec, 0)?;
     for i in 0..7 {
         let wave = (clock * (2.0 + i as f32 * 0.37) + i as f32).sin() * 0.5 + 0.5;
         let h = 10.0 + 54.0 * wave;
-        ui.leaf(seeded(k, 1, i), sized(8.0, h.round()), ARTS[i as usize % ARTS.len()])?;
+        ui.leaf(
+            seeded(k, 1, i),
+            sized(8.0, h.round()),
+            ARTS[i as usize % ARTS.len()],
+        )?;
         ui.shape(Shape::round(4));
     }
     ui.close()?;
@@ -479,8 +630,15 @@ fn spinner(ui: &mut Ui<'_>, k: u64, clock: f32) -> Out {
     for i in 0..8 {
         let angle = i as f32 / 8.0 * std::f32::consts::TAU;
         let behind = (head - i as f32).rem_euclid(8.0) / 8.0;
-        let at = [28.0 + 24.0 * angle.cos() - 4.0, 28.0 + 24.0 * angle.sin() - 4.0];
-        ui.leaf(seeded(k, 1, i), sized(10.0, 10.0).absolute(at), mix(TEXT, PANEL, behind))?;
+        let at = [
+            28.0 + 24.0 * angle.cos() - 4.0,
+            28.0 + 24.0 * angle.sin() - 4.0,
+        ];
+        ui.leaf(
+            seeded(k, 1, i),
+            sized(10.0, 10.0).absolute(at),
+            mix(TEXT, PANEL, behind),
+        )?;
         ui.shape(Shape::PILL);
     }
     ui.close()?;
@@ -489,15 +647,33 @@ fn spinner(ui: &mut Ui<'_>, k: u64, clock: f32) -> Out {
 
 fn hover_cards(ui: &mut Ui<'_>, text: &mut Text, k: u64) -> Out {
     ui.open(child(k, 2), row(12.0), 0)?;
-    for (i, title) in ["Glass Harbour", "Late Night Focus", "Low Tide Radio"].into_iter().enumerate() {
+    for (i, title) in ["Glass Harbour", "Late Night Focus", "Low Tide Radio"]
+        .into_iter()
+        .enumerate()
+    {
         let card = seeded(k, 3, i as u64);
-        let lift = ui.animate(child(card, 1), f32::from(u8::from(ui.peek_hovered(card))), 12.0);
-        let spec = row(14.0).w(SizeSpec::px(240.0)).h(SizeSpec::px(64.0 + 8.0 * lift));
+        let lift = ui.animate(
+            child(card, 1),
+            f32::from(u8::from(ui.peek_hovered(card))),
+            12.0,
+        );
+        let spec = row(14.0)
+            .w(SizeSpec::px(240.0))
+            .h(SizeSpec::px(64.0 + 8.0 * lift));
         ui.open(card, spec.pad_xy(0.0, 0.0), mix(CARD, RAISED, lift))?;
         ui.shape(Shape::round(8));
-        ui.leaf(child(card, 2), sized(64.0 + 8.0 * lift, 64.0 + 8.0 * lift).passive(), ARTS[(i + 2) % ARTS.len()])?;
+        ui.leaf(
+            child(card, 2),
+            sized(64.0 + 8.0 * lift, 64.0 + 8.0 * lift).passive(),
+            ARTS[(i + 2) % ARTS.len()],
+        )?;
         ui.shape(Shape::corners([8, 0, 0, 8]));
-        text.label(ui, child(card, 3), title, Style::sans(1, mix(SOFT, TEXT, lift)))?;
+        text.label(
+            ui,
+            child(card, 3),
+            title,
+            Style::sans(1, mix(SOFT, TEXT, lift)),
+        )?;
         ui.close()?;
     }
     ui.close()?;
@@ -577,19 +753,40 @@ const ROW_H: f32 = 64.0;
 
 fn list(ui: &mut Ui<'_>, text: &mut Text, demo: &mut Demo) -> Out {
     use stein_widgets::{ScrollArea, VirtualList};
-    let area = ScrollArea::begin(ui, key("list"), Axis::Y, [SizeSpec::grow(), SizeSpec::grow()], scroll_style())?;
-    let list = VirtualList::begin(ui, key("list.rows"), area.offset(), area.view_len(), ROWS, ROW_H)?;
+    let area = ScrollArea::begin(
+        ui,
+        key("list"),
+        Axis::Y,
+        [SizeSpec::grow(), SizeSpec::grow()],
+        scroll_style(),
+    )?;
+    let list = VirtualList::begin(
+        ui,
+        key("list.rows"),
+        area.offset(),
+        area.view_len(),
+        ROWS,
+        ROW_H,
+    )?;
     for i in list.range().first..list.range().end {
         let id = u64::from(i);
         let k = list.row_key(id);
         let hot = ui.animate(child(k, 9), f32::from(u8::from(ui.peek_hovered(k))), 20.0);
-        let fill = if i == demo.selected { RAISED } else { mix(PANEL, CARD, hot) };
+        let fill = if i == demo.selected {
+            RAISED
+        } else {
+            mix(PANEL, CARD, hot)
+        };
         let spec = row(12.0).h(SizeSpec::px(ROW_H)).pad_xy(8.0, 0.0);
         if ui.open(k, spec, fill)?.clicked {
             demo.selected = i;
         }
         ui.shape(Shape::round(8));
-        ui.leaf(child(k, 1), sized(48.0, 48.0).passive(), ARTS[i as usize % ARTS.len()])?;
+        ui.leaf(
+            child(k, 1),
+            sized(48.0, 48.0).passive(),
+            ARTS[i as usize % ARTS.len()],
+        )?;
         ui.shape(Shape::round(6));
         ui.open(child(k, 2), column(3.0).passive(), 0)?;
         let title = TITLES[i as usize % TITLES.len()];
@@ -685,20 +882,41 @@ pub fn paint_caret(ui: &mut Ui<'_>, text: &mut Text, demo: &mut Demo) -> Out {
         left + stops.get(boundary).copied().unwrap_or(0.0)
     };
     if paint.focused && paint.caret != paint.anchor {
-        let (a, b) = (x_of(paint.caret.min(paint.anchor)), x_of(paint.caret.max(paint.anchor)));
-        let sel = Rect { min: [a, top], max: [b, top + line_h] };
+        let (a, b) = (
+            x_of(paint.caret.min(paint.anchor)),
+            x_of(paint.caret.max(paint.anchor)),
+        );
+        let sel = Rect {
+            min: [a, top],
+            max: [b, top + line_h],
+        };
         ui.push_quad(Quad::solid(sel, clip, 0x80ff_8a4c).shaped(Shape::round(3)));
     }
     let caret_x = x_of(paint.caret);
     demo.field_stops = stops;
-    let wide = Rect { min: [left, top], max: [rect.max[0].max(left + 4096.0), top + line_h] };
+    let wide = Rect {
+        min: [left, top],
+        max: [rect.max[0].max(left + 4096.0), top + line_h],
+    };
     if body.is_empty() {
-        text.draw_line(ui, PLACEHOLDER, Style { color: MUTED, ..FIELD_TEXT }, wide, clip)?;
+        text.draw_line(
+            ui,
+            PLACEHOLDER,
+            Style {
+                color: MUTED,
+                ..FIELD_TEXT
+            },
+            wide,
+            clip,
+        )?;
     } else {
         text.draw_line(ui, body, FIELD_TEXT, wide, clip)?;
     }
     if paint.focused {
-        let bar = Rect { min: [caret_x.round(), top], max: [caret_x.round() + 2.0, top + line_h] };
+        let bar = Rect {
+            min: [caret_x.round(), top],
+            max: [caret_x.round() + 2.0, top + line_h],
+        };
         ui.push_quad(Quad::solid(bar, clip, ACCENT).shaped(Shape::round(1)));
     }
     Ok(())

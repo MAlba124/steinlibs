@@ -853,7 +853,11 @@ impl<'a> Ui<'a> {
         }
         let first = self.boxes.len() as u32;
         let n = self.span_len as usize;
-        let span = LayerSpan { first, layer, input };
+        let span = LayerSpan {
+            first,
+            layer,
+            input,
+        };
         let same = |other: LayerSpan| other.layer == layer && other.input == input;
         if self.spans[n - 1].first == first {
             // Nothing was emitted on the replaced layer, so its span goes.
@@ -1110,14 +1114,30 @@ impl<'a> Ui<'a> {
             };
             let grow = shadow.spread;
             let rect = Rect {
-                min: [rect.min[0] + shadow.offset[0] - grow, rect.min[1] + shadow.offset[1] - grow],
-                max: [rect.max[0] + shadow.offset[0] + grow, rect.max[1] + shadow.offset[1] + grow],
+                min: [
+                    rect.min[0] + shadow.offset[0] - grow,
+                    rect.min[1] + shadow.offset[1] - grow,
+                ],
+                max: [
+                    rect.max[0] + shadow.offset[0] + grow,
+                    rect.max[1] + shadow.offset[1] + grow,
+                ],
             };
-            let own = self.shape.get(child as usize).copied().unwrap_or(Shape::NONE);
-            let radius = own.radius.map(|corner| (f32::from(corner) + grow).clamp(0.0, 255.0) as u8);
+            let own = self
+                .shape
+                .get(child as usize)
+                .copied()
+                .unwrap_or(Shape::NONE);
+            let radius = own
+                .radius
+                .map(|corner| (f32::from(corner) + grow).clamp(0.0, 255.0) as u8);
             let shape = Shape::corners(radius).blurred(shadow.blur);
             let layer = self.layer_of(child);
-            self.draw.push(Quad::solid(rect, clip, shadow.color).shaped(shape).on(layer));
+            self.draw.push(
+                Quad::solid(rect, clip, shadow.color)
+                    .shaped(shape)
+                    .on(layer),
+            );
         }
     }
 
@@ -1396,7 +1416,9 @@ impl<'a> Ui<'a> {
             // Zero alpha means "layout only", which containers usually are. They
             // still take part in layout and hit testing, they just never paint.
             let painted = !custom.contains(&i) && fill >> 24 != 0;
-            if let (true, Some(rect), Some(clip)) = (painted, self.boxes.rect(i), self.boxes.clip(i)) {
+            if let (true, Some(rect), Some(clip)) =
+                (painted, self.boxes.rect(i), self.boxes.clip(i))
+            {
                 let shape = self.shape.get(i as usize).copied().unwrap_or(Shape::NONE);
                 let quad = match self.is_frosted(i) {
                     true => Quad::frost(rect, clip, fill),

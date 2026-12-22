@@ -494,7 +494,9 @@ fn weight(v: &[u8]) -> Option<u8> {
 pub fn path() -> Option<std::path::PathBuf> {
     let mut buf = [0u8; MAX_PATH];
     let n = path_into(&mut buf)?;
-    Some(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&buf[..n])))
+    Some(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(
+        &buf[..n],
+    )))
 }
 
 /// `$STEIN_THEME_FILE`, else the XDG config location, into `out`.

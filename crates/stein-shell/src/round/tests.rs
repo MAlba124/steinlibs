@@ -64,7 +64,12 @@ fn brute(bd: Backdrop, px: &mut [u32], w: usize, h: usize, q: &Quad) {
     for y in y0..y1 {
         for x in x0..x1 {
             let d = outline.distance([x as f32 + 0.5, y as f32 + 0.5]);
-            put(bd, &mut px[y * w + x], alpha_byte(outline.coverage(d), a), q.color);
+            put(
+                bd,
+                &mut px[y * w + x],
+                alpha_byte(outline.coverage(d), a),
+                q.color,
+            );
         }
     }
 }
@@ -74,9 +79,19 @@ fn the_row_scan_paints_what_every_pixel_on_its_own_paints() {
     let (w, h) = (96usize, 64usize);
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     for case in 0..400 {
-        let r = rect(rng.f(-10.0, 80.0), rng.f(-10.0, 50.0), rng.f(0.0, 60.0), rng.f(0.0, 40.0));
+        let r = rect(
+            rng.f(-10.0, 80.0),
+            rng.f(-10.0, 50.0),
+            rng.f(0.0, 60.0),
+            rng.f(0.0, 40.0),
+        );
         let clip = if rng.next().is_multiple_of(3) {
-            rect(rng.f(0.0, 60.0), rng.f(0.0, 40.0), rng.f(0.0, 60.0), rng.f(0.0, 40.0))
+            rect(
+                rng.f(0.0, 60.0),
+                rng.f(0.0, 40.0),
+                rng.f(0.0, 60.0),
+                rng.f(0.0, 40.0),
+            )
         } else {
             NO_CLIP
         };
@@ -87,7 +102,11 @@ fn the_row_scan_paints_what_every_pixel_on_its_own_paints() {
         };
         let alpha = [0u32, 0xff, 0x80, (rng.next() % 254 + 1) as u32][(rng.next() % 4) as usize];
         let color = (rng.next() as u32 & 0x00ff_ffff) | alpha << 24;
-        let q = Quad::solid(r, clip, color).shaped(Shape { radius, stroke, blur: 0 });
+        let q = Quad::solid(r, clip, color).shaped(Shape {
+            radius,
+            stroke,
+            blur: 0,
+        });
         if q.shape.is_none() {
             continue;
         }
@@ -129,7 +148,9 @@ fn a_rounded_rect_fills_its_middle_and_softens_its_corners() {
     assert_eq!(px[2 * w + 2], BG, "the corner pixel is outside the arc");
     assert_eq!(px[w + 12], BG, "nothing above the rect");
     // Partial coverage along the arc.
-    let partial = (0..w * h).filter(|&i| cov(px[i]) > 0.0 && cov(px[i]) < 1.0).count();
+    let partial = (0..w * h)
+        .filter(|&i| cov(px[i]) > 0.0 && cov(px[i]) < 1.0)
+        .count();
     assert!(partial > 8, "{partial} partial pixels");
 }
 
@@ -141,13 +162,17 @@ fn coverage_adds_up_to_the_area() {
     let px = draw(&[q], w, h);
     let total: f32 = px.iter().map(|&p| cov(p)).sum();
     let area = 50.0 * 36.0 - (4.0 - std::f32::consts::PI) * r * r;
-    assert!((total - area).abs() < area * 0.005, "{total} against {area}");
+    assert!(
+        (total - area).abs() < area * 0.005,
+        "{total} against {area}"
+    );
 }
 
 #[test]
 fn a_ring_leaves_its_hole_alone_and_covers_the_band() {
     let (w, h) = (40, 40);
-    let q = Quad::solid(rect(5.0, 5.0, 30.0, 30.0), NO_CLIP, WHITE).shaped(Shape::round(8).stroked(2));
+    let q =
+        Quad::solid(rect(5.0, 5.0, 30.0, 30.0), NO_CLIP, WHITE).shaped(Shape::round(8).stroked(2));
     let px = draw(&[q], w, h);
     assert_eq!(px[20 * w + 20], BG, "hole");
     assert_eq!(px[5 * w + 20], WHITE, "top band");
@@ -166,8 +191,16 @@ fn a_pill_is_a_circle_on_a_square_and_mirrors_both_ways() {
     let px = draw(&[q], w, h);
     for y in 0..h {
         for x in 0..w {
-            assert_eq!(px[y * w + x], px[y * w + (w - 1 - x)], "{x},{y} mirrored in x");
-            assert_eq!(px[y * w + x], px[(h - 1 - y) * w + x], "{x},{y} mirrored in y");
+            assert_eq!(
+                px[y * w + x],
+                px[y * w + (w - 1 - x)],
+                "{x},{y} mirrored in x"
+            );
+            assert_eq!(
+                px[y * w + x],
+                px[(h - 1 - y) * w + x],
+                "{x},{y} mirrored in y"
+            );
         }
     }
     let total: f32 = px.iter().map(|&p| cov(p)).sum();
@@ -178,7 +211,8 @@ fn a_pill_is_a_circle_on_a_square_and_mirrors_both_ways() {
 #[test]
 fn each_corner_takes_its_own_radius() {
     let (w, h) = (24, 24);
-    let q = Quad::solid(rect(2.0, 2.0, 20.0, 20.0), NO_CLIP, WHITE).shaped(Shape::corners([10, 0, 0, 0]));
+    let q = Quad::solid(rect(2.0, 2.0, 20.0, 20.0), NO_CLIP, WHITE)
+        .shaped(Shape::corners([10, 0, 0, 0]));
     let px = draw(&[q], w, h);
     assert_eq!(px[2 * w + 2], BG, "top left is round");
     assert_eq!(px[2 * w + 21], WHITE, "top right is square");
@@ -226,7 +260,13 @@ fn a_rounded_image_drops_the_texels_outside_its_corners() {
         },
     };
     let (w, h) = (24, 24);
-    let q = Quad::image(rect(2.0, 2.0, 20.0, 20.0), NO_CLIP, WHITE, [0.0, 0.0, 1.0, 1.0]).shaped(Shape::round(8));
+    let q = Quad::image(
+        rect(2.0, 2.0, 20.0, 20.0),
+        NO_CLIP,
+        WHITE,
+        [0.0, 0.0, 1.0, 1.0],
+    )
+    .shaped(Shape::round(8));
     let mut px = vec![BG; w * h];
     paint(Blend::Scalar, &mut px, w, &[q], &atlas);
     assert_eq!(px[12 * w + 12] & 0x00ff_ffff, 0x00ff_ffff, "middle");

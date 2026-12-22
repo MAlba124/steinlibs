@@ -3,13 +3,16 @@
 
 use stein_arena::Grow;
 
+use crate::TvgError;
 use crate::decode::MAGIC;
 use crate::doc::{ColorEncoding, Command, Doc, Header, Kind, Point, Range, Style};
-use crate::TvgError;
 
 /// Appends the encoded `doc` to `out`.
 pub fn encode(doc: &Doc, out: &mut Grow<u8>) -> Result<(), TvgError> {
-    let mut wr = Writer { out, header: doc.header };
+    let mut wr = Writer {
+        out,
+        header: doc.header,
+    };
     header(&mut wr)?;
     wr.varuint(table_len(doc.colors.len())?)?;
     for c in doc.colors.iter() {
@@ -75,7 +78,10 @@ fn header(wr: &mut Writer) -> Result<(), TvgError> {
         return Err(TvgError::CustomColors);
     }
     wr.bytes(&MAGIC)?;
-    wr.bytes(&[1, (h.scale & 0x0f) | (h.encoding as u8) << 4 | (h.range as u8) << 6])?;
+    wr.bytes(&[
+        1,
+        (h.scale & 0x0f) | (h.encoding as u8) << 4 | (h.range as u8) << 6,
+    ])?;
     let max = 1u64 << h.range.bits();
     for side in [h.width, h.height] {
         let v = u64::from(side);
@@ -151,7 +157,11 @@ fn body(wr: &mut Writer, doc: &Doc, cmd: &Command) -> Result<(), TvgError> {
         }
         Kind::FillPath | Kind::DrawLinePath | Kind::OutlineFillPath => path(wr, doc, cmd),
         kind => {
-            let n = if kind == Kind::DrawLines { cmd.count.saturating_mul(2) } else { cmd.count };
+            let n = if kind == Kind::DrawLines {
+                cmd.count.saturating_mul(2)
+            } else {
+                cmd.count
+            };
             for p in &doc.points[Doc::range(cmd.first, n, doc.points.len())?] {
                 wr.point(*p)?;
             }
@@ -168,12 +178,14 @@ fn path(wr: &mut Writer, doc: &Doc, cmd: &Command) -> Result<(), TvgError> {
     for seg in segments {
         wr.point(seg.start)?;
         for node in &doc.nodes[Doc::range(seg.first, seg.count, doc.nodes.len())?] {
-            wr.out.push(node.op as u8 | u8::from(node.width.is_some()) << 4)?;
+            wr.out
+                .push(node.op as u8 | u8::from(node.width.is_some()) << 4)?;
             if let Some(w) = node.width {
                 wr.unit(w)?;
             }
             if node.op.arc() {
-                wr.out.push(u8::from(node.large) | u8::from(node.sweep) << 1)?;
+                wr.out
+                    .push(u8::from(node.large) | u8::from(node.sweep) << 1)?;
             }
             for v in doc.node_values(node)? {
                 wr.unit(*v)?;

@@ -123,7 +123,11 @@ fn shaped(rng: &mut Rng, w: f32, h: f32) -> Quad {
         0 => (rng.next() % 24 + 1) as u8,
         _ => 0,
     };
-    let mut q = solid(rng, w, h).shaped(Shape { radius, stroke, blur });
+    let mut q = solid(rng, w, h).shaped(Shape {
+        radius,
+        stroke,
+        blur,
+    });
     if q.shape.is_none() {
         q.shape = Shape::PILL;
     }
@@ -225,7 +229,14 @@ fn compare(g: &mut GpuPaint, seed: u64, size: [u32; 2], n: usize, regions: &[[u3
 }
 
 /// [`compare`] over `bd`.
-fn compare_on(g: &mut GpuPaint, bd: Backdrop, seed: u64, [w, h]: [u32; 2], n: usize, regions: &[[u32; 4]]) -> usize {
+fn compare_on(
+    g: &mut GpuPaint,
+    bd: Backdrop,
+    seed: u64,
+    [w, h]: [u32; 2],
+    n: usize,
+    regions: &[[u32; 4]],
+) -> usize {
     let (quads, atlas_px, size) = scene(seed, w, h, n);
     let atlas = Atlas {
         pixels: &atlas_px,
@@ -277,9 +288,23 @@ fn full_frames_match_the_software_painter() {
 fn a_clear_backdrop_matches_the_software_painter() {
     let Some(mut g) = open() else { return };
     for (seed, size) in [(21, [157, 93]), (22, [64, 64])] {
-        compare_on(&mut g, Backdrop::Clear, seed, size, 600, &[[0, 0, size[0], size[1]]]);
+        compare_on(
+            &mut g,
+            Backdrop::Clear,
+            seed,
+            size,
+            600,
+            &[[0, 0, size[0], size[1]]],
+        );
     }
-    compare_on(&mut g, Backdrop::Clear, 23, [157, 93], 400, &[[10, 10, 30, 20], [0, 88, 157, 5]]);
+    compare_on(
+        &mut g,
+        Backdrop::Clear,
+        23,
+        [157, 93],
+        400,
+        &[[10, 10, 30, 20], [0, 88, 157, 5]],
+    );
     assert_eq!(g.gpu().validation_errors(), 0);
 }
 
@@ -345,11 +370,31 @@ fn compare_images(g: &mut GpuPaint, pixels: &[u8], version: u64) {
     };
     let half = [0.0, 0.0, 0.5, 1.0];
     let quads = [
-        Quad::image(rect(2.0, 2.0, 16.0, 8.0), NO_CLIP, 0xffff_ffff, [0.0, 0.0, 1.0, 1.0]),
-        Quad::image(rect(20.0, 2.0, 32.0, 16.0), NO_CLIP, 0xffff_ffff, [0.0, 0.0, 1.0, 1.0]),
+        Quad::image(
+            rect(2.0, 2.0, 16.0, 8.0),
+            NO_CLIP,
+            0xffff_ffff,
+            [0.0, 0.0, 1.0, 1.0],
+        ),
+        Quad::image(
+            rect(20.0, 2.0, 32.0, 16.0),
+            NO_CLIP,
+            0xffff_ffff,
+            [0.0, 0.0, 1.0, 1.0],
+        ),
         Quad::image(rect(2.0, 30.0, 24.0, 24.0), NO_CLIP, 0xff80_c040, half),
-        Quad::image(rect(40.0, 30.0, 48.0, 24.0), rect(50.0, 35.0, 20.0, 10.0), 0x80ff_ffff, [0.5, 0.0, 0.5, 1.0]),
-        Quad::image(rect(60.0, 2.0, 32.0, 16.0), NO_CLIP, 0, [0.0, 0.0, 1.0, 1.0]),
+        Quad::image(
+            rect(40.0, 30.0, 48.0, 24.0),
+            rect(50.0, 35.0, 20.0, 10.0),
+            0x80ff_ffff,
+            [0.5, 0.0, 0.5, 1.0],
+        ),
+        Quad::image(
+            rect(60.0, 2.0, 32.0, 16.0),
+            NO_CLIP,
+            0,
+            [0.0, 0.0, 1.0, 1.0],
+        ),
     ];
     let garbage: Vec<u32> = {
         let mut rng = Rng(version);
@@ -362,7 +407,10 @@ fn compare_images(g: &mut GpuPaint, pixels: &[u8], version: u64) {
         .unwrap();
     for (i, (s, d)) in soft.iter().zip(&hard).enumerate() {
         let (x, y) = (i % w as usize, i / w as usize);
-        assert!(diff(Backdrop::Opaque, *s, *d) <= 2, "pixel {x},{y}: software {s:#010x} gpu {d:#010x}");
+        assert!(
+            diff(Backdrop::Opaque, *s, *d) <= 2,
+            "pixel {x},{y}: software {s:#010x} gpu {d:#010x}"
+        );
     }
 }
 
@@ -667,7 +715,11 @@ fn a_scene_pass_shows_under_the_quads() {
         size: [0, 0],
         images: Images::NONE,
     };
-    let quad = Quad::solid(rect(0.0, 0.0, 8.0, 8.0), rect(0.0, 0.0, w as f32, h as f32), 0xff00_ff00);
+    let quad = Quad::solid(
+        rect(0.0, 0.0, 8.0, 8.0),
+        rect(0.0, 0.0, w as f32, h as f32),
+        0xff00_ff00,
+    );
     let all = [[0, 0, w, h]];
     for drew in [true, false] {
         let b = g.begin_paint([w, h]).unwrap().unwrap();
@@ -689,9 +741,17 @@ fn a_scene_pass_shows_under_the_quads() {
         let mut px = vec![0u32; (w * h) as usize];
         g.finish_paint(b, drew, &mut px, w as usize, &[quad], &atlas, &all)
             .unwrap();
-        assert_eq!(px[0] & 0xff_ffff, 0x00_ff00, "the quad is not over the scene");
+        assert_eq!(
+            px[0] & 0xff_ffff,
+            0x00_ff00,
+            "the quad is not over the scene"
+        );
         let under = if drew { 0xff_0000 } else { BG };
-        assert_eq!(px[((h - 1) * w + w - 1) as usize] & 0xff_ffff, under, "drew {drew}");
+        assert_eq!(
+            px[((h - 1) * w + w - 1) as usize] & 0xff_ffff,
+            under,
+            "drew {drew}"
+        );
     }
     assert_eq!(g.gpu().validation_errors(), 0);
 }
@@ -837,9 +897,18 @@ fn a_dialog_covers_the_text_under_it_in_both_painters() {
 fn a_frost_quad_blurs_the_layers_below_it() {
     let (w, h) = (128u32, 64u32);
     let mut quads: Vec<Quad> = (0..16)
-        .map(|index| Quad::solid(rect(index as f32 * 8.0, 0.0, 4.0, h as f32), NO_CLIP, 0xffff_ffff))
+        .map(|index| {
+            Quad::solid(
+                rect(index as f32 * 8.0, 0.0, 4.0, h as f32),
+                NO_CLIP,
+                0xffff_ffff,
+            )
+        })
         .collect();
-    quads.insert(0, Quad::solid(rect(0.0, 0.0, w as f32, h as f32), NO_CLIP, 0xff00_0000));
+    quads.insert(
+        0,
+        Quad::solid(rect(0.0, 0.0, w as f32, h as f32), NO_CLIP, 0xff00_0000),
+    );
     let tint = 0x20ff_0000;
     quads.push(Quad::frost(rect(64.0, 0.0, 64.0, h as f32), NO_CLIP, tint).on(1));
     let atlas = Atlas {
@@ -851,20 +920,32 @@ fn a_frost_quad_blurs_the_layers_below_it() {
     let mut soft = vec![0u32; (w * h) as usize];
     paint_regions(Blend::Scalar, &mut soft, w as usize, &quads, &atlas, &all);
     let fallback = stein_ui::draw::frost_fallback(tint) >> 24;
-    assert_eq!((soft[(30 * w + 100) as usize] >> 16) & 0xff, fallback, "software: the fallback tint over black");
+    assert_eq!(
+        (soft[(30 * w + 100) as usize] >> 16) & 0xff,
+        fallback,
+        "software: the fallback tint over black"
+    );
     let Some(mut g) = open() else { return };
     let mut hard = vec![0u32; (w * h) as usize];
-    g.paint(&mut hard, w as usize, [w, h], &quads, &atlas, &all).unwrap();
+    g.paint(&mut hard, w as usize, [w, h], &quads, &atlas, &all)
+        .unwrap();
     for y in [5, 30, 60] {
         for x in 0..64 {
             let at = (y * w + x) as usize;
-            assert_eq!(hard[at] & 0xff_ffff, soft[at] & 0xff_ffff, "under nothing at {x},{y}");
+            assert_eq!(
+                hard[at] & 0xff_ffff,
+                soft[at] & 0xff_ffff,
+                "under nothing at {x},{y}"
+            );
         }
         // Grey 128 tinted an eighth of the way to red, the blur's edge left out
         for x in 72..104 {
             let px = hard[(y * w + x) as usize];
             let (red, green, blue) = ((px >> 16) & 0xff, (px >> 8) & 0xff, px & 0xff);
-            assert!(green.abs_diff(blue) <= 1 && green.abs_diff(112) <= 6, "frosted at {x},{y}: {px:#08x}");
+            assert!(
+                green.abs_diff(blue) <= 1 && green.abs_diff(112) <= 6,
+                "frosted at {x},{y}: {px:#08x}"
+            );
             assert!(red.abs_diff(144) <= 6, "tinted at {x},{y}: {px:#08x}");
         }
     }
@@ -872,17 +953,27 @@ fn a_frost_quad_blurs_the_layers_below_it() {
     // Only the glass changed, what is under it is kept
     let last = quads.len() - 1;
     quads[last].color = 0x30ff_0000;
-    g.paint(&mut hard, w as usize, [w, h], &quads, &atlas, &all).unwrap();
+    g.paint(&mut hard, w as usize, [w, h], &quads, &atlas, &all)
+        .unwrap();
     assert_eq!(g.blurs(), 1, "the base is kept");
     let px = hard[(30 * w + 90) as usize];
-    assert!(((px >> 16) & 0xff).abs_diff(150) <= 6, "the new tint over the kept blur: {px:#08x}");
+    assert!(
+        ((px >> 16) & 0xff).abs_diff(150) <= 6,
+        "the new tint over the kept blur: {px:#08x}"
+    );
     quads[1].color = 0xff00_ff00;
-    g.paint(&mut hard, w as usize, [w, h], &quads, &atlas, &all).unwrap();
+    g.paint(&mut hard, w as usize, [w, h], &quads, &atlas, &all)
+        .unwrap();
     assert_eq!(g.blurs(), 2, "a change under the glass blurs again");
     quads.pop();
-    g.paint(&mut hard, w as usize, [w, h], &quads, &atlas, &all).unwrap();
+    g.paint(&mut hard, w as usize, [w, h], &quads, &atlas, &all)
+        .unwrap();
     paint_regions(Blend::Scalar, &mut soft, w as usize, &quads, &atlas, &all);
-    assert_eq!(hard.iter().map(|px| px & 0xff_ffff).collect::<Vec<_>>(), soft.iter().map(|px| px & 0xff_ffff).collect::<Vec<_>>(), "no glass, plain frame");
+    assert_eq!(
+        hard.iter().map(|px| px & 0xff_ffff).collect::<Vec<_>>(),
+        soft.iter().map(|px| px & 0xff_ffff).collect::<Vec<_>>(),
+        "no glass, plain frame"
+    );
     assert_eq!(g.gpu().validation_errors(), 0);
 }
 
@@ -899,13 +990,23 @@ fn frost_runs_start_stages_and_grow_damage_near_them() {
     assert_eq!(Stages::of(&quads[..2]).first(), None);
     let glass = Quad::frost(rect(0.0, 0.0, 10.0, 10.0), NO_CLIP, 3);
     let plain = quads[0];
-    let runs = [plain, glass, glass, plain, glass, plain, plain, glass, glass];
-    assert_eq!(Stages::of(&runs).starts(), [1, 4, 7], "a run shares one stage");
+    let runs = [
+        plain, glass, glass, plain, glass, plain, plain, glass, glass,
+    ];
+    assert_eq!(
+        Stages::of(&runs).starts(),
+        [1, 4, 7],
+        "a run shares one stage"
+    );
     let mut out = Vec::new();
     grow_damage(&[[0, 0, 10, 10]], &quads[2..], [800, 600], &mut out);
     assert_eq!(out, [[0, 0, 10, 10]], "far from the glass");
     grow_damage(&[[450, 60, 10, 10]], &quads[2..], [800, 600], &mut out);
-    assert_eq!(out, [[450, 60, 10, 10], [500, 0, 100, 50]], "near it, the glass repaints");
+    assert_eq!(
+        out,
+        [[450, 60, 10, 10], [500, 0, 100, 50]],
+        "near it, the glass repaints"
+    );
 }
 
 /// A frost quad drawn between two plain ones blurs only the first, a
@@ -930,22 +1031,35 @@ fn each_frost_run_blurs_what_was_painted_before_it() {
     let mut px = vec![0u32; (w * h) as usize];
     // Blue is painted after the left glass, so it is not in it
     let quads = [black, red, left, blue, right];
-    g.paint(&mut px, w as usize, [w, h], &quads, &atlas, &all).unwrap();
+    g.paint(&mut px, w as usize, [w, h], &quads, &atlas, &all)
+        .unwrap();
     assert_eq!(g.blurs(), 2, "two runs, two blurs");
     let at = |px: &[u32], x: u32, y: u32| px[(y * w + x) as usize];
     let channel = |pixel: u32, shift: u32| (pixel >> shift) & 0xff;
     let inside_left = at(&px, 24, 24);
-    assert!(channel(inside_left, 16) > 200 && channel(inside_left, 0) < 40, "left sees red alone: {inside_left:#x}");
+    assert!(
+        channel(inside_left, 16) > 200 && channel(inside_left, 0) < 40,
+        "left sees red alone: {inside_left:#x}"
+    );
     let inside_right = at(&px, 72, 24);
-    assert!(channel(inside_right, 0) > 200, "right sees blue: {inside_right:#x}");
+    assert!(
+        channel(inside_right, 0) > 200,
+        "right sees blue: {inside_right:#x}"
+    );
     // Half faded, the blue under the right glass shows through
     let faded = [black, red, blue, right.faded(0.5)];
-    g.paint(&mut px, w as usize, [w, h], &faded, &atlas, &all).unwrap();
+    g.paint(&mut px, w as usize, [w, h], &faded, &atlas, &all)
+        .unwrap();
     let half = at(&px, 72, 24);
     assert!(channel(half, 0) > 200, "blue under half glass: {half:#x}");
     let gone = [black, red, blue, right.faded(0.0)];
-    g.paint(&mut px, w as usize, [w, h], &gone, &atlas, &all).unwrap();
-    assert_eq!(at(&px, 60, 24) & 0xff_ffff, 0x00_00ff, "fully faded glass leaves the frame as it was");
+    g.paint(&mut px, w as usize, [w, h], &gone, &atlas, &all)
+        .unwrap();
+    assert_eq!(
+        at(&px, 60, 24) & 0xff_ffff,
+        0x00_00ff,
+        "fully faded glass leaves the frame as it was"
+    );
     assert_eq!(g.gpu().validation_errors(), 0);
 }
 
@@ -960,7 +1074,14 @@ fn a_glyph_fades_with_its_colour_alpha() {
         images: Images::NONE,
     };
     let all = [[0, 0, w, h]];
-    let glyph = |color: u32| Quad::textured(rect(2.0, 2.0, 4.0, 4.0), NO_CLIP, color, [0.0, 0.0, 1.0, 1.0]);
+    let glyph = |color: u32| {
+        Quad::textured(
+            rect(2.0, 2.0, 4.0, 4.0),
+            NO_CLIP,
+            color,
+            [0.0, 0.0, 1.0, 1.0],
+        )
+    };
     let black = Quad::solid(rect(0.0, 0.0, w as f32, h as f32), NO_CLIP, 0xff00_0000);
     let Some(mut g) = open() else { return };
     for (alpha, want) in [(0x00u32, 255u32), (0xff, 255), (0x80, 128), (0x20, 32)] {
@@ -968,10 +1089,19 @@ fn a_glyph_fades_with_its_colour_alpha() {
         let mut soft = vec![0u32; (w * h) as usize];
         paint_regions(Blend::Scalar, &mut soft, w as usize, &quads, &atlas, &all);
         let mut hard = vec![0u32; (w * h) as usize];
-        g.paint(&mut hard, w as usize, [w, h], &quads, &atlas, &all).unwrap();
+        g.paint(&mut hard, w as usize, [w, h], &quads, &atlas, &all)
+            .unwrap();
         let at = (3 * w + 3) as usize;
-        assert!((soft[at] & 0xff).abs_diff(want) <= 1, "software at {alpha:#x}: {:#x}", soft[at]);
-        assert!((hard[at] & 0xff).abs_diff(want) <= 1, "gpu at {alpha:#x}: {:#x}", hard[at]);
+        assert!(
+            (soft[at] & 0xff).abs_diff(want) <= 1,
+            "software at {alpha:#x}: {:#x}",
+            soft[at]
+        );
+        assert!(
+            (hard[at] & 0xff).abs_diff(want) <= 1,
+            "gpu at {alpha:#x}: {:#x}",
+            hard[at]
+        );
     }
     assert_eq!(g.gpu().validation_errors(), 0);
 }

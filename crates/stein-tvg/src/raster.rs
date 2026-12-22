@@ -44,13 +44,19 @@ fn extent(points: &[Point]) -> Option<(Point, Point)> {
         min = [min[0].min(p[0]), min[1].min(p[1])];
         max = [max[0].max(p[0]), max[1].max(p[1])];
     }
-    (min[0].is_finite() && min[1].is_finite() && max[0].is_finite() && max[1].is_finite()).then_some((min, max))
+    (min[0].is_finite() && min[1].is_finite() && max[0].is_finite() && max[1].is_finite())
+        .then_some((min, max))
 }
 
 /// Even-odd coverage of every contour, each closed back to its start, into
 /// `cover` (`size[0]` wide). `accum` is `size[0] + 2` wide, the two guard
 /// columns taking writes clamped from either side. Returns what changed.
-pub(crate) fn fill(lines: &Lines, accum: &mut [f32], cover: &mut [f32], size: [usize; 2]) -> Option<Bbox> {
+pub(crate) fn fill(
+    lines: &Lines,
+    accum: &mut [f32],
+    cover: &mut [f32],
+    size: [usize; 2],
+) -> Option<Bbox> {
     let (min, max) = extent(&lines.pts)?;
     let b = Bbox::around(min, max, 0.0, size)?;
     let stride = size[0] + 2;
@@ -102,7 +108,9 @@ pub(crate) fn stroke(lines: &Lines, cover: &mut [f32], size: [usize; 2]) -> Opti
 fn capsule(cover: &mut [f32], size: [usize; 2], a: Point, b: Point, ra: f32, rb: f32) {
     let min = [a[0].min(b[0]), a[1].min(b[1])];
     let max = [a[0].max(b[0]), a[1].max(b[1])];
-    let Some(bb) = Bbox::around(min, max, ra.max(rb) + 1.0, size) else { return };
+    let Some(bb) = Bbox::around(min, max, ra.max(rb) + 1.0, size) else {
+        return;
+    };
     for y in bb.y0..bb.y1 {
         let row = &mut cover[y * size[0]..(y + 1) * size[0]];
         for (x, c) in row.iter_mut().enumerate().take(bb.x1).skip(bb.x0) {
@@ -148,7 +156,11 @@ fn accumulate(a: &mut [f32], stride: usize, h: usize, p0: Point, p1: Point) {
     if !(y0 - y1).is_finite() || (y0 - y1).abs() < f32::EPSILON {
         return;
     }
-    let (dir, ax, ay, bx, by) = if y0 < y1 { (1.0f32, x0, y0, x1, y1) } else { (-1.0f32, x1, y1, x0, y0) };
+    let (dir, ax, ay, bx, by) = if y0 < y1 {
+        (1.0f32, x0, y0, x1, y1)
+    } else {
+        (-1.0f32, x1, y1, x0, y0)
+    };
     let dxdy = (bx - ax) / (by - ay);
     if !dxdy.is_finite() {
         return;
@@ -172,7 +184,11 @@ fn accumulate(a: &mut [f32], stride: usize, h: usize, p0: Point, p1: Point) {
 /// Adds `v` at `col` of a row, clamped into the guard columns.
 #[inline]
 fn add(a: &mut [f32], base: usize, stride: usize, col: i32, v: f32) {
-    let c = if col < 0 { 0 } else { (col as usize).min(stride - 1) };
+    let c = if col < 0 {
+        0
+    } else {
+        (col as usize).min(stride - 1)
+    };
     a[base + c] += v;
 }
 

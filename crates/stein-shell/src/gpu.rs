@@ -80,7 +80,9 @@ use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_feedback_v1::{
     self, ZwpLinuxDmabufFeedbackV1,
 };
-use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::{self, ZwpLinuxDmabufV1};
+use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::{
+    self, ZwpLinuxDmabufV1,
+};
 
 use crate::image::{Image, ImageTable, MAX_IMAGES};
 use crate::multi::MultiScene;
@@ -484,17 +486,32 @@ impl GpuPaint {
         atlas: &Atlas<'_>,
         damage: &[[u32; 4]],
     ) -> Result<(), PaintError> {
-        let stages = if drew { Stages::default() } else { Stages::of(quads) };
+        let stages = if drew {
+            Stages::default()
+        } else {
+            Stages::of(quads)
+        };
         let split = stages.first();
         self.fit_frost(split, p.begun.size)?;
         let list = self.stage_quads(p.begun.frame, quads, atlas, stages)?;
-        let under = split.map_or(0, |split| base_key(quads.get(..split).unwrap_or(&[]), atlas, p.begun.clear));
+        let under = split.map_or(0, |split| {
+            base_key(quads.get(..split).unwrap_or(&[]), atlas, p.begun.clear)
+        });
         self.record_frame(&p.begun, list, drew, under);
         self.gpu.submit(p.begun.frame, &[&self.cmds])?;
         if let Some(split) = split {
-            grow_damage(damage, quads.get(split..).unwrap_or(&[]), p.begun.size, &mut self.grown);
+            grow_damage(
+                damage,
+                quads.get(split..).unwrap_or(&[]),
+                p.begun.size,
+                &mut self.grown,
+            );
         }
-        let damage = if split.is_some() { &self.grown[..] } else { damage };
+        let damage = if split.is_some() {
+            &self.grown[..]
+        } else {
+            damage
+        };
         // A new swapchain's first frames are whole, so no hint: the
         // compositor then takes the entire surface as damaged.
         let damage = if p.remade { &[][..] } else { damage };
@@ -526,27 +543,42 @@ impl GpuPaint {
         let mapped = self.gpu.mapped_mut(self.ring_heap)?;
         let ids = &self.pictures.ids;
         let under = quads.get(..split.unwrap_or(quads.len())).unwrap_or(quads);
-        let list = self
-            .ring
-            .push_iter(mapped, under.iter().map(|quad| checked_quad(ids, quad, false)))?;
+        let list = self.ring.push_iter(
+            mapped,
+            under.iter().map(|quad| checked_quad(ids, quad, false)),
+        )?;
         let (Some(_), Some(frost)) = (split, self.frost.as_ref()) else {
-            return Ok(Staged { list, atlas, over: None });
+            return Ok(Staged {
+                list,
+                atlas,
+                over: None,
+            });
         };
         let starts = stages.starts();
         let mut between = [None; FROST_STAGES];
         for (slot, pair) in between.iter_mut().zip(starts.windows(2)) {
             let run = quads.get(pair[0]..pair[1]).unwrap_or(&[]);
-            *slot = Some(self.ring.push_iter(mapped, run.iter().map(|quad| checked_quad(ids, quad, true)))?);
+            *slot = Some(
+                self.ring
+                    .push_iter(mapped, run.iter().map(|quad| checked_quad(ids, quad, true)))?,
+            );
         }
         let copy = self.ring.push(mapped, &[base_copy(frost.size)])?;
-        let last = quads.get(stages.last().unwrap_or(quads.len())..).unwrap_or(&[]);
-        let rest = self
-            .ring
-            .push_iter(mapped, last.iter().map(|quad| checked_quad(ids, quad, true)))?;
+        let last = quads
+            .get(stages.last().unwrap_or(quads.len())..)
+            .unwrap_or(&[]);
+        let rest = self.ring.push_iter(
+            mapped,
+            last.iter().map(|quad| checked_quad(ids, quad, true)),
+        )?;
         Ok(Staged {
             list,
             atlas,
-            over: Some(Over { between, copy, rest }),
+            over: Some(Over {
+                between,
+                copy,
+                rest,
+            }),
         })
     }
 
@@ -566,7 +598,8 @@ impl GpuPaint {
         let mut levels = [None; FROST_LEVELS + 1];
         for (level, slot) in levels.iter_mut().enumerate() {
             let tex = frost_tex(&mut self.gpu, level_size(size, level))?;
-            self.gpu.set_slot(TextureSlot(FROST_SLOT + level as u32), tex.texture)?;
+            self.gpu
+                .set_slot(TextureSlot(FROST_SLOT + level as u32), tex.texture)?;
             *slot = Some(tex);
         }
         let levels = levels.map(|level| level.ok_or(PaintError::ShortBuffer));
@@ -595,7 +628,8 @@ impl GpuPaint {
     /// the frame has glass. `under` is what the base holds this frame, its
     /// drawing and blur skipped when the base already holds it.
     fn record_frame(&mut self, b: &Begun, staged: Staged, drew: bool, under: u64) {
-        let (Some(over), Some(frost), Some(blur)) = (&staged.over, &mut self.frost, &self.blur) else {
+        let (Some(over), Some(frost), Some(blur)) = (&staged.over, &mut self.frost, &self.blur)
+        else {
             record_quads(&mut self.cmds, &self.pass, b, staged, drew);
             return;
         };
@@ -605,14 +639,22 @@ impl GpuPaint {
             // A base drawn over by later stages holds more than `under`
             frost.drawn = one_stage.then_some(under);
             let base = frost.levels[0];
-            cmds.begin_pass(one_target(Target::Texture(base.texture), Load::Clear(b.clear), b.size));
+            cmds.begin_pass(one_target(
+                Target::Texture(base.texture),
+                Load::Clear(b.clear),
+                b.size,
+            ));
             self.pass.record(cmds, staged.list, b.size, staged.atlas);
             cmds.end_pass();
             record_blur(cmds, blur, frost);
             self.blurs += 1;
             for run in over.between.iter().flatten() {
                 cmds.barrier(Stage::COLOR_OUT, Stage::FRAGMENT, Hazard::NONE);
-                cmds.begin_pass(one_target(Target::Texture(base.texture), Load::Keep, b.size));
+                cmds.begin_pass(one_target(
+                    Target::Texture(base.texture),
+                    Load::Keep,
+                    b.size,
+                ));
                 self.pass.record(cmds, *run, b.size, staged.atlas);
                 cmds.end_pass();
                 record_blur(cmds, blur, frost);
@@ -673,7 +715,15 @@ impl GpuPaint {
         atlas: &Atlas<'_>,
         regions: &[[u32; 4]],
     ) -> Result<(), PaintError> {
-        self.paint_on(Backdrop::Opaque, pixels, stride_px, size, quads, atlas, regions)
+        self.paint_on(
+            Backdrop::Opaque,
+            pixels,
+            stride_px,
+            size,
+            quads,
+            atlas,
+            regions,
+        )
     }
 
     /// [`GpuPaint::paint`] over `bd`, what paint::paint_regions_on does.
@@ -710,7 +760,11 @@ impl GpuPaint {
 
     /// [`GpuPaint::begin_paint`] over `bd`. Over a clear backdrop the
     /// pixels come back as premultiplied ARGB.
-    pub fn begin_paint_on(&mut self, size: [u32; 2], bd: Backdrop) -> Result<Option<Begun>, PaintError> {
+    pub fn begin_paint_on(
+        &mut self,
+        size: [u32; 2],
+        bd: Backdrop,
+    ) -> Result<Option<Begun>, PaintError> {
         if size[0] == 0 || size[1] == 0 {
             return Ok(None);
         }
@@ -746,11 +800,17 @@ impl GpuPaint {
         if stride_px < w as usize || pixels.len() < stride_px * h as usize {
             return Err(PaintError::ShortBuffer);
         }
-        let stages = if drew { Stages::default() } else { Stages::of(quads) };
+        let stages = if drew {
+            Stages::default()
+        } else {
+            Stages::of(quads)
+        };
         let split = stages.first();
         self.fit_frost(split, b.size)?;
         let list = self.stage_quads(b.frame, quads, atlas, stages)?;
-        let under = split.map_or(0, |split| base_key(quads.get(..split).unwrap_or(&[]), atlas, b.clear));
+        let under = split.map_or(0, |split| {
+            base_key(quads.get(..split).unwrap_or(&[]), atlas, b.clear)
+        });
         self.record_frame(&b, list, drew, under);
         let canvas = self.canvas.as_ref().ok_or(PaintError::ShortBuffer)?;
         record_download(&mut self.cmds, canvas);
@@ -1033,7 +1093,14 @@ fn record_blur(cmds: &mut Commands, blur: &BlurPass, frost: &Frost) {
     for (from, to, step) in frost_steps() {
         cmds.barrier(Stage::COLOR_OUT, Stage::FRAGMENT, Hazard::NONE);
         let to = frost.levels[to];
-        blur.record(cmds, TextureSlot(FROST_SLOT + from as u32), to.texture, to.size, step, FROST_SPREAD);
+        blur.record(
+            cmds,
+            TextureSlot(FROST_SLOT + from as u32),
+            to.texture,
+            to.size,
+            step,
+            FROST_SPREAD,
+        );
     }
 }
 
@@ -1052,7 +1119,10 @@ pub fn grow_damage(damage: &[[u32; 4]], over: &[Quad], size: [u32; 2], out: &mut
         }
         let near = damage.iter().any(|&[x, y, w, h]| {
             let (x, y, w, h) = (x as f32, y as f32, w as f32, h as f32);
-            x < x1 + FROST_REACH && x + w > x0 - FROST_REACH && y < y1 + FROST_REACH && y + h > y0 - FROST_REACH
+            x < x1 + FROST_REACH
+                && x + w > x0 - FROST_REACH
+                && y < y1 + FROST_REACH
+                && y + h > y0 - FROST_REACH
         });
         if near {
             let (x0, y0) = (x0.floor() as u32, y0.floor() as u32);
@@ -1079,7 +1149,10 @@ fn base_key(quads: &[Quad], atlas: &Atlas<'_>, clear: [f32; 4]) -> u64 {
     eat(atlas.images.version as u32);
     eat((atlas.images.version >> 32) as u32);
     for quad in quads {
-        for value in [quad.rect.min, quad.rect.max, quad.clip.min, quad.clip.max].into_iter().flatten() {
+        for value in [quad.rect.min, quad.rect.max, quad.clip.min, quad.clip.max]
+            .into_iter()
+            .flatten()
+        {
             eat(value.to_bits());
         }
         for value in quad.uv {
@@ -1088,7 +1161,10 @@ fn base_key(quads: &[Quad], atlas: &Atlas<'_>, clear: [f32; 4]) -> u64 {
         eat(quad.color);
         eat(quad.picture.0);
         eat(u32::from_le_bytes(quad.shape.radius));
-        eat(u32::from(quad.shape.stroke) | u32::from(quad.layer) << 8 | u32::from(quad.image) << 16 | u32::from(quad.frost) << 17);
+        eat(u32::from(quad.shape.stroke)
+            | u32::from(quad.layer) << 8
+            | u32::from(quad.image) << 16
+            | u32::from(quad.frost) << 17);
         eat(u32::from(quad.shape.blur));
     }
     hash
@@ -1098,7 +1174,9 @@ fn base_key(quads: &[Quad], atlas: &Atlas<'_>, clear: [f32; 4]) -> u64 {
 /// level and back up to the first, which the frost quads sample.
 fn frost_steps() -> impl Iterator<Item = (usize, usize, Step)> {
     let down = (0..FROST_LEVELS).map(|level| (level, level + 1, Step::Down));
-    let up = (1..FROST_LEVELS).rev().map(|level| (level + 1, level, Step::Up));
+    let up = (1..FROST_LEVELS)
+        .rev()
+        .map(|level| (level + 1, level, Step::Up));
     down.chain(up)
 }
 
@@ -1147,7 +1225,11 @@ fn frost_tex(gpu: &mut Gpu, size: [u32; 2]) -> Result<FrostTex, GpuError> {
         bytes,
     })?;
     match gpu.create_texture(&desc, heap, 0) {
-        Ok(texture) => Ok(FrostTex { texture, heap, size }),
+        Ok(texture) => Ok(FrostTex {
+            texture,
+            heap,
+            size,
+        }),
         Err(err) => {
             let _ = gpu.destroy_heap(heap, gpu.last_point());
             Err(err)
@@ -1391,7 +1473,11 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_registry::Event::Global { name, interface, version } = event
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
             && interface == ZwpLinuxDmabufV1::interface().name
             && version >= 4
         {
@@ -1401,7 +1487,15 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
 }
 
 impl Dispatch<ZwpLinuxDmabufV1, ()> for Probe {
-    fn event(_: &mut Self, _: &ZwpLinuxDmabufV1, _: zwp_linux_dmabuf_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    fn event(
+        _: &mut Self,
+        _: &ZwpLinuxDmabufV1,
+        _: zwp_linux_dmabuf_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
 }
 
 impl Dispatch<ZwpLinuxDmabufFeedbackV1, ()> for Probe {
@@ -1416,7 +1510,9 @@ impl Dispatch<ZwpLinuxDmabufFeedbackV1, ()> for Probe {
         use zwp_linux_dmabuf_feedback_v1::Event;
         match event {
             Event::MainDevice { device } => probe.main = dev_t(&device),
-            Event::TrancheTargetDevice { device } if probe.tranche.is_none() => probe.tranche = dev_t(&device),
+            Event::TrancheTargetDevice { device } if probe.tranche.is_none() => {
+                probe.tranche = dev_t(&device)
+            }
             Event::Done => probe.done = true,
             // The format table's fd closes as the event drops.
             _ => {}
@@ -1515,8 +1611,15 @@ pub fn open_from_env(conn: &Connection) -> Option<GpuPaint> {
     match GpuPaint::open(adapter) {
         Ok(g) => {
             let c = g.gpu().caps();
-            let drivers = if c.direct { "its driver alone" } else { "every driver" };
-            eprintln!("stein-shell: painting on {} ({:?}), loaded {drivers}", c.name, c.kind);
+            let drivers = if c.direct {
+                "its driver alone"
+            } else {
+                "every driver"
+            };
+            eprintln!(
+                "stein-shell: painting on {} ({:?}), loaded {drivers}",
+                c.name, c.kind
+            );
             Some(g)
         }
         Err(e) => {

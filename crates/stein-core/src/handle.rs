@@ -509,7 +509,10 @@ mod tests {
         let fresh = p.insert(2).expect("cap");
         let stale: Handle<u32> = Handle::from_user_data(bits);
         assert_eq!(stale.slot(), fresh.slot(), "setup: the slot is reused");
-        assert!(!p.contains(stale), "a late completion named the replacement");
+        assert!(
+            !p.contains(stale),
+            "a late completion named the replacement"
+        );
         assert_eq!(p.get(stale), None);
         assert_eq!(p.remove(stale), None);
         assert_eq!(p.get(fresh), Some(&2));

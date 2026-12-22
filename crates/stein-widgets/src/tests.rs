@@ -2482,7 +2482,10 @@ fn a_wheel_notch_eases_to_one_step_and_then_lets_the_window_sleep() {
     smooth_frame(&mut u, idle);
     let step = ScrollStyle::default().wheel_step;
     let (first, owed, _) = smooth_frame(&mut u, wheeled(200.0, 150.0, -1.0));
-    assert!(first > 0.0 && first < step, "the first frame moves part way, {first}");
+    assert!(
+        first > 0.0 && first < step,
+        "the first frame moves part way, {first}"
+    );
     assert!(owed, "a frame is owed while it moves");
     let mut last = first;
     let mut frames = 0;
@@ -2602,7 +2605,10 @@ fn growing_content_brings_the_bar_back_and_shrinking_hides_it() {
     let rows = [5, 5, 5, 100, 100, 100, 5, 5, 5];
     let shown = rows.map(|n| width(hide_frame(&mut u, n, instant()).1) > 0.0);
     // Content length is read from the previous solve, so each change lands a frame late.
-    assert_eq!(shown, [false, false, false, false, true, true, true, false, false]);
+    assert_eq!(
+        shown,
+        [false, false, false, false, true, true, true, false, false]
+    );
 }
 
 #[test]
@@ -2621,10 +2627,20 @@ fn a_bar_that_may_not_hide_stays_with_nothing_to_scroll() {
 }
 
 /// One frame of a 100 row area whose bar slims when idle, at `time_ms`.
-fn slim_frame(u: &mut Ui, mut input: Input, time_ms: u64) -> (Option<Rect>, Option<Rect>, Option<u64>) {
+fn slim_frame(
+    u: &mut Ui,
+    mut input: Input,
+    time_ms: u64,
+) -> (Option<Rect>, Option<Rect>, Option<u64>) {
     input.time_ms = time_ms;
     u.begin_frame(input, [400.0, 300.0]);
-    let style = ScrollStyle { bar_size: 10.0, idle_size: 4.0, idle_ms: 1000, inset: 3.0, ..instant() };
+    let style = ScrollStyle {
+        bar_size: 10.0,
+        idle_size: 4.0,
+        idle_ms: 1000,
+        inset: 3.0,
+        ..instant()
+    };
     let size = [SizeSpec::px(400.0), SizeSpec::px(300.0)];
     let sa = ScrollArea::begin(u, SKEY, Axis::Y, size, style).expect("begin");
     let vl = VirtualList::begin(u, LKEY, sa.offset(), sa.view_len(), 100, 20.0).expect("vlist");
@@ -2651,9 +2667,17 @@ fn an_idle_bar_slims_without_moving_the_content_and_widens_on_a_wheel() {
     }
     let (thumb, track, wake) = slim_frame(&mut u, away, 700);
     let (thumb, track) = (thumb.expect("thumb"), track.expect("track"));
-    assert_eq!(track.width(), 16.0, "the lane is the bar and the inset on both sides");
+    assert_eq!(
+        track.width(),
+        16.0,
+        "the lane is the bar and the inset on both sides"
+    );
     assert_eq!(thumb.width(), 4.0, "idle, slim");
-    assert_eq!(track.max[0] - thumb.max[0], 3.0, "against the far side less the inset");
+    assert_eq!(
+        track.max[0] - thumb.max[0],
+        3.0,
+        "against the far side less the inset"
+    );
     assert_eq!(wake, None, "nothing is due while idle");
     // A wheel wakes it, and it widens over a few frames
     slim_frame(&mut u, wheeled(100.0, 150.0, -1.0), 800);
@@ -2662,7 +2686,11 @@ fn an_idle_bar_slims_without_moving_the_content_and_widens_on_a_wheel() {
     for frame in 1..30 {
         let (thumb, track, wake) = slim_frame(&mut u, away, 800 + frame * 16);
         let (thumb, track) = (thumb.expect("thumb"), track.expect("track"));
-        assert_eq!(track.max[0] - thumb.max[0], 3.0, "its far edge stays put while it widens");
+        assert_eq!(
+            track.max[0] - thumb.max[0],
+            3.0,
+            "its far edge stays put while it widens"
+        );
         widest = widest.max(thumb.width());
         assert_eq!(track.width(), 16.0, "the lane never changes");
         last_wake = wake;

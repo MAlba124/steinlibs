@@ -43,8 +43,8 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used, clippy::panic))]
 
 pub mod atlas;
-pub mod chain;
 pub mod cache;
+pub mod chain;
 pub mod elide;
 pub mod error;
 pub mod flow;

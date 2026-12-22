@@ -129,7 +129,10 @@ impl Kind {
     }
 
     pub fn fills(self) -> bool {
-        !matches!(self, Kind::DrawLines | Kind::DrawLineLoop | Kind::DrawLineStrip | Kind::DrawLinePath)
+        !matches!(
+            self,
+            Kind::DrawLines | Kind::DrawLineLoop | Kind::DrawLineStrip | Kind::DrawLinePath
+        )
     }
 
     pub fn strokes(self) -> bool {
@@ -258,13 +261,23 @@ impl Doc {
     /// The numbers of `node`, or an error when it points past `values`.
     pub fn node_values(&self, node: &Node) -> Result<&[f32], TvgError> {
         let at = node.at as usize;
-        self.values.get(at..at + node.op.values()).ok_or(TvgError::BadIndex)
+        self.values
+            .get(at..at + node.op.values())
+            .ok_or(TvgError::BadIndex)
     }
 
     /// The `first..first+count` range of a table with `len` elements.
-    pub(crate) fn range(first: u32, count: u32, len: usize) -> Result<core::ops::Range<usize>, TvgError> {
+    pub(crate) fn range(
+        first: u32,
+        count: u32,
+        len: usize,
+    ) -> Result<core::ops::Range<usize>, TvgError> {
         let lo = first as usize;
         let hi = lo + count as usize;
-        if hi > len { Err(TvgError::BadIndex) } else { Ok(lo..hi) }
+        if hi > len {
+            Err(TvgError::BadIndex)
+        } else {
+            Ok(lo..hi)
+        }
     }
 }

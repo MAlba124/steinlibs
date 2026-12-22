@@ -136,7 +136,12 @@ fn row_span(dst: &[u32], cov: &[u8]) -> Span {
 #[inline(always)]
 fn rows(span: Span, dst_len: usize, src_len: usize) -> impl Iterator<Item = (usize, usize)> {
     (0..span.rows)
-        .map(move |r| (span.dst + r * span.dst_stride, span.src + r * span.src_stride))
+        .map(move |r| {
+            (
+                span.dst + r * span.dst_stride,
+                span.src + r * span.src_stride,
+            )
+        })
         .take_while(move |&(d, s)| d + span.width <= dst_len && s + span.width <= src_len)
 }
 
@@ -179,7 +184,11 @@ fn row_scalar(dst: &mut [u32], cov: &[u8], color: u32) {
 
 fn span_scalar(pixels: &mut [u32], cov: &[u8], span: Span, color: u32) {
     for (d, s) in rows(span, pixels.len(), cov.len()) {
-        row_scalar(&mut pixels[d..d + span.width], &cov[s..s + span.width], color);
+        row_scalar(
+            &mut pixels[d..d + span.width],
+            &cov[s..s + span.width],
+            color,
+        );
     }
 }
 
@@ -420,9 +429,8 @@ mod tests {
             for r in 0..h {
                 for c in 0..w {
                     let i = r * w + c;
-                    let inside = i >= span.dst
-                        && (i - span.dst) / w < rows
-                        && (i - span.dst) % w < width;
+                    let inside =
+                        i >= span.dst && (i - span.dst) / w < rows && (i - span.dst) % w < width;
                     if !inside {
                         assert_eq!(want[i], bg[i], "{span:?} touched {r},{c}");
                     }

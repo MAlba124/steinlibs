@@ -237,7 +237,13 @@ impl Quad {
     /// A frost quad at `opacity`, 0 to 1, for glass that fades in and out.
     /// Kept in `uv[0]` as how far it has faded, which glass does not use.
     pub const fn faded(mut self, opacity: f32) -> Self {
-        let opacity = if opacity < 0.0 { 0.0 } else if opacity > 1.0 { 1.0 } else { opacity };
+        let opacity = if opacity < 0.0 {
+            0.0
+        } else if opacity > 1.0 {
+            1.0
+        } else {
+            opacity
+        };
         self.uv[0] = 1.0 - opacity;
         self
     }

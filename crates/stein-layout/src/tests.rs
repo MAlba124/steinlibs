@@ -576,12 +576,18 @@ fn hit_testing_prefers_the_last_painted() {
 fn a_passive_box_lets_the_pointer_through_to_the_one_under_it() {
     table!(t, 8);
     let square = |spec: BoxSpec| spec.w(SizeSpec::px(100.0)).h(SizeSpec::px(100.0));
-    t.open(10, square(BoxSpec::container(Axis::X))).expect("fits");
+    t.open(10, square(BoxSpec::container(Axis::X)))
+        .expect("fits");
     t.leaf(20, square(BoxSpec::leaf()).passive()).expect("fits");
     t.close().expect("balanced");
-    t.leaf(30, square(BoxSpec::leaf().floating([0.0, 0.0])).passive()).expect("fits");
+    t.leaf(30, square(BoxSpec::leaf().floating([0.0, 0.0])).passive())
+        .expect("fits");
     t.solve([100.0, 100.0]).expect("closed");
-    assert_eq!(t.hit([50.0, 50.0]), Some(10), "both passive boxes are skipped");
+    assert_eq!(
+        t.hit([50.0, 50.0]),
+        Some(10),
+        "both passive boxes are skipped"
+    );
 }
 
 #[test]
@@ -1001,18 +1007,36 @@ fn an_absolute_box_is_placed_like_a_floating_one_but_stays_clipped() {
         .pad(10.0)
         .clip();
     t.open(0, clipper).expect("fits");
-    t.leaf(1, BoxSpec::leaf().w(SizeSpec::px(40.0)).h(SizeSpec::px(30.0))).expect("fits");
-    let over = BoxSpec::leaf().w(SizeSpec::px(200.0)).h(SizeSpec::px(200.0));
+    t.leaf(
+        1,
+        BoxSpec::leaf().w(SizeSpec::px(40.0)).h(SizeSpec::px(30.0)),
+    )
+    .expect("fits");
+    let over = BoxSpec::leaf()
+        .w(SizeSpec::px(200.0))
+        .h(SizeSpec::px(200.0));
     t.leaf(2, over.absolute([5.0, 7.0])).expect("fits");
-    t.leaf(3, BoxSpec::leaf().w(SizeSpec::px(40.0)).h(SizeSpec::px(30.0))).expect("fits");
+    t.leaf(
+        3,
+        BoxSpec::leaf().w(SizeSpec::px(40.0)).h(SizeSpec::px(30.0)),
+    )
+    .expect("fits");
     t.close().expect("balanced");
     t.solve([400.0, 400.0]).expect("closed");
 
     let parent = t.rect(0).expect("live");
     assert_eq!(parent.height(), 80.0, "out of the parent's sum");
-    assert_eq!(t.rect(3).expect("live").min[1], 40.0, "the flow carries on past it");
+    assert_eq!(
+        t.rect(3).expect("live").min[1],
+        40.0,
+        "the flow carries on past it"
+    );
     let placed = t.rect(2).expect("live");
-    assert_eq!(placed.min, [15.0, 17.0], "at the offset from the content origin");
+    assert_eq!(
+        placed.min,
+        [15.0, 17.0],
+        "at the offset from the content origin"
+    );
     assert_eq!(t.clip(2).expect("live"), parent, "clipped by its ancestor");
 }
 

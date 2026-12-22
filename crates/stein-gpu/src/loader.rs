@@ -54,7 +54,12 @@ fn manifest_prefix(kernel: &str) -> Option<&'static str> {
 /// Where the loader looks for driver manifests, in its order. None when the
 /// environment overrides the search, which this does not try to replicate.
 fn manifest_dirs(env: impl Fn(&str) -> Option<String>) -> Option<Vec<PathBuf>> {
-    let overrides = ["VK_DRIVER_FILES", "VK_ICD_FILENAMES", "VK_ADD_DRIVER_FILES", "VK_LOADER_DRIVERS_SELECT"];
+    let overrides = [
+        "VK_DRIVER_FILES",
+        "VK_ICD_FILENAMES",
+        "VK_ADD_DRIVER_FILES",
+        "VK_LOADER_DRIVERS_SELECT",
+    ];
     if overrides.iter().any(|k| env(k).is_some()) {
         return None;
     }
@@ -114,7 +119,11 @@ fn resolve(manifest: &Path, lib: &str) -> Option<PathBuf> {
 /// finds the key and reads the string after it, with the escapes paths use.
 fn library_path(json: &str) -> Option<String> {
     let rest = &json[json.find("\"library_path\"")? + "\"library_path\"".len()..];
-    let rest = rest.trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
+    let rest = rest
+        .trim_start()
+        .strip_prefix(':')?
+        .trim_start()
+        .strip_prefix('"')?;
     let mut out = String::new();
     let mut chars = rest.chars();
     while let Some(c) = chars.next() {

@@ -24,7 +24,13 @@ fn main() {
         None => Adapter::Auto,
     };
     let t = Instant::now();
-    let desc = GpuDesc { adapter, validation: false, frames: 1, texture_slots: 16, ..GpuDesc::default() };
+    let desc = GpuDesc {
+        adapter,
+        validation: false,
+        frames: 1,
+        texture_slots: 16,
+        ..GpuDesc::default()
+    };
     let mut gpu = match Gpu::open(&desc) {
         Ok(g) => g,
         Err(e) => {
@@ -37,5 +43,10 @@ fn main() {
     let pass = QuadPass::new(&mut gpu, Format::Bgra8Unorm);
     let pipe = t.elapsed();
     let c = gpu.caps();
-    eprintln!("{}: open {open:?}, quad pipeline {pipe:?} ({}), direct {}", c.name, pass.is_ok(), c.direct);
+    eprintln!(
+        "{}: open {open:?}, quad pipeline {pipe:?} ({}), direct {}",
+        c.name,
+        pass.is_ok(),
+        c.direct
+    );
 }

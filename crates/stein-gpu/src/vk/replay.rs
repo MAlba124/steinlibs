@@ -18,8 +18,8 @@
 use ash::vk;
 
 use super::Vk;
-use super::stamps::Stamps;
 use super::convert::{barrier, view_aspect};
+use super::stamps::Stamps;
 use crate::cmd::{Attachment, Commands, Load, Op, Pass, RootRef, Store, Target};
 use crate::memory::GpuRange;
 use crate::sync::{Hazard, Stage};
@@ -430,7 +430,11 @@ fn begin_pass(vk: &Vk, cb: vk::CommandBuffer, pass: &Pass) -> Result<(), GpuErro
     Ok(())
 }
 
-fn attachment(vk: &Vk, a: &Attachment, depth: bool) -> Result<vk::RenderingAttachmentInfo<'static>, GpuError> {
+fn attachment(
+    vk: &Vk,
+    a: &Attachment,
+    depth: bool,
+) -> Result<vk::RenderingAttachmentInfo<'static>, GpuError> {
     let view = match a.target {
         Target::Texture(t) => texture_view(vk, t, depth)?,
         Target::Swapchain(s) if !depth => vk.swap_view(s)?,
@@ -472,7 +476,9 @@ fn texture_view(vk: &Vk, t: Texture, depth: bool) -> Result<vk::ImageView, GpuEr
     }
     let need = if depth { Usage::DEPTH } else { Usage::COLOR };
     if t.desc.usage.0 & need.0 == 0 {
-        return Err(GpuError::BadDesc("attachment texture lacks COLOR or DEPTH usage"));
+        return Err(GpuError::BadDesc(
+            "attachment texture lacks COLOR or DEPTH usage",
+        ));
     }
     Ok(t.view)
 }

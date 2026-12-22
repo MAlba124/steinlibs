@@ -1,8 +1,10 @@
 //! Bytes into a [`Doc`]. Every read is bounds checked, so any input either
 //! decodes or fails with the byte it failed at, and never panics.
 
-use crate::doc::{ColorEncoding, Command, Doc, Gradient, Header, Kind, Node, Op, Point, Range, Segment, Style};
 use crate::TvgError;
+use crate::doc::{
+    ColorEncoding, Command, Doc, Gradient, Header, Kind, Node, Op, Point, Range, Segment, Style,
+};
 
 pub const MAGIC: [u8; 2] = [0x72, 0x56];
 
@@ -10,7 +12,11 @@ pub const MAGIC: [u8; 2] = [0x72, 0x56];
 /// command are not part of the image and are left alone.
 pub fn decode(bytes: &[u8], doc: &mut Doc) -> Result<(), TvgError> {
     doc.clear();
-    let mut rd = Reader { bytes, at: 0, header: Header::default() };
+    let mut rd = Reader {
+        bytes,
+        at: 0,
+        header: Header::default(),
+    };
     rd.header = header(&mut rd)?;
     doc.header = rd.header;
     colors(&mut rd, doc)?;
@@ -28,13 +34,19 @@ struct Reader<'a> {
 
 impl Reader<'_> {
     fn byte(&mut self) -> Result<u8, TvgError> {
-        let b = *self.bytes.get(self.at).ok_or(TvgError::Truncated { at: self.at })?;
+        let b = *self
+            .bytes
+            .get(self.at)
+            .ok_or(TvgError::Truncated { at: self.at })?;
         self.at += 1;
         Ok(b)
     }
 
     fn take<const N: usize>(&mut self) -> Result<[u8; N], TvgError> {
-        let src = self.bytes.get(self.at..self.at + N).ok_or(TvgError::Truncated { at: self.at })?;
+        let src = self
+            .bytes
+            .get(self.at..self.at + N)
+            .ok_or(TvgError::Truncated { at: self.at })?;
         let mut out = [0u8; N];
         out.copy_from_slice(src);
         self.at += N;
@@ -111,7 +123,13 @@ fn header(rd: &mut Reader) -> Result<Header, TvgError> {
             (v, _) => v,
         };
     }
-    Ok(Header { scale: flags & 0x0f, encoding, range, width: size[0], height: size[1] })
+    Ok(Header {
+        scale: flags & 0x0f,
+        encoding,
+        range,
+        width: size[0],
+        height: size[1],
+    })
 }
 
 fn colors(rd: &mut Reader, doc: &mut Doc) -> Result<(), TvgError> {
@@ -157,7 +175,11 @@ fn style(rd: &mut Reader, doc: &Doc, kind: u8) -> Result<Style, TvgError> {
             let to = rd.point()?;
             let colors = [index(rd)?, index(rd)?];
             let g = Gradient { from, to, colors };
-            Ok(if kind == 1 { Style::Linear(g) } else { Style::Radial(g) })
+            Ok(if kind == 1 {
+                Style::Linear(g)
+            } else {
+                Style::Radial(g)
+            })
         }
         _ => Err(TvgError::BadStyle { at }),
     }
@@ -222,7 +244,11 @@ fn body(rd: &mut Reader, doc: &mut Doc, kind: Kind, count: usize) -> Result<u32,
         Kind::FillPath | Kind::DrawLinePath | Kind::OutlineFillPath => path(rd, doc, count),
         _ => {
             let first = table_index(doc.points.len())?;
-            let points = if kind == Kind::DrawLines { count * 2 } else { count };
+            let points = if kind == Kind::DrawLines {
+                count * 2
+            } else {
+                count
+            };
             for _ in 0..points {
                 let p = rd.point()?;
                 doc.points.push(p)?;
@@ -237,7 +263,11 @@ fn path(rd: &mut Reader, doc: &mut Doc, segments: usize) -> Result<u32, TvgError
     let first = table_index(doc.segments.len())?;
     for _ in 0..segments {
         let count = table_index(rd.count()?)?;
-        doc.segments.push(Segment { start: [0.0, 0.0], first: 0, count })?;
+        doc.segments.push(Segment {
+            start: [0.0, 0.0],
+            first: 0,
+            count,
+        })?;
     }
     for i in first as usize..first as usize + segments {
         let start = rd.point()?;
@@ -256,14 +286,24 @@ fn path(rd: &mut Reader, doc: &mut Doc, segments: usize) -> Result<u32, TvgError
 fn node(rd: &mut Reader, doc: &mut Doc) -> Result<Node, TvgError> {
     let tag = rd.byte()?;
     let op = Op::from_index(tag);
-    let width = if tag & 0x10 != 0 { Some(rd.unit()?) } else { None };
+    let width = if tag & 0x10 != 0 {
+        Some(rd.unit()?)
+    } else {
+        None
+    };
     let flags = if op.arc() { rd.byte()? } else { 0 };
     let at = table_index(doc.values.len())?;
     for _ in 0..op.values() {
         let v = rd.unit()?;
         doc.values.push(v)?;
     }
-    Ok(Node { op, large: flags & 1 != 0, sweep: flags & 2 != 0, width, at })
+    Ok(Node {
+        op,
+        large: flags & 1 != 0,
+        sweep: flags & 2 != 0,
+        width,
+        at,
+    })
 }
 
 #[cfg(test)]

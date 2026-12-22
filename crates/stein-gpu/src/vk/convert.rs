@@ -76,7 +76,9 @@ pub(super) fn image_info(d: &TextureDesc) -> Result<vk::ImageCreateInfo<'static>
     }
     let volume = d.dim == Dim::D3;
     if volume && (d.layers != 1 || d.size[2] == 0 || d.format.is_depth()) {
-        return Err(GpuError::BadDesc("a D3 texture is one colour layer at least one deep"));
+        return Err(GpuError::BadDesc(
+            "a D3 texture is one colour layer at least one deep",
+        ));
     }
     if d.samples != 1 {
         // TODO(3d): MSAA targets and resolve.

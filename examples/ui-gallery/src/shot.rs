@@ -34,7 +34,10 @@ pub enum ShotError {
 impl std::fmt::Display for ShotError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ShotError::BadStep(s) => write!(f, "bad step {s:?}, want move:X,Y click:X,Y type:TEXT key:NAME wait:N wheel:N"),
+            ShotError::BadStep(s) => write!(
+                f,
+                "bad step {s:?}, want move:X,Y click:X,Y type:TEXT key:NAME wait:N wheel:N"
+            ),
             ShotError::Frame(e) => write!(f, "frame: {e}"),
             ShotError::Write(e) => write!(f, "write: {e}"),
         }
@@ -118,9 +121,16 @@ impl Held {
 }
 
 /// Run `steps`, settle, and write the frame to `out`.
-pub fn shot(gallery: &mut Gallery, size: [u32; 2], steps: &[Step], out: &std::path::Path) -> Result<(), ShotError> {
+pub fn shot(
+    gallery: &mut Gallery,
+    size: [u32; 2],
+    steps: &[Step],
+    out: &std::path::Path,
+) -> Result<(), ShotError> {
     let view = [size[0] as f32, size[1] as f32];
-    let mut held = Held { pointer: [-1.0, -1.0] };
+    let mut held = Held {
+        pointer: [-1.0, -1.0],
+    };
     // Two frames so the first hit tests have geometry.
     for _ in 0..2 {
         gallery.frame(held.input(), view)?;
@@ -132,7 +142,12 @@ pub fn shot(gallery: &mut Gallery, size: [u32; 2], steps: &[Step], out: &std::pa
     std::fs::write(out, render(gallery, size)).map_err(ShotError::Write)
 }
 
-fn run_step(gallery: &mut Gallery, held: &mut Held, step: &Step, view: [f32; 2]) -> Result<(), GalleryError> {
+fn run_step(
+    gallery: &mut Gallery,
+    held: &mut Held,
+    step: &Step,
+    view: [f32; 2],
+) -> Result<(), GalleryError> {
     match step {
         Step::Move(at) => {
             held.pointer = *at;
@@ -190,6 +205,12 @@ pub fn render(gallery: &Gallery, size: [u32; 2]) -> Vec<u8> {
         size: atlas_size,
         images: Images::NONE,
     };
-    paint(stein_shell::Blend::detect(), &mut px, w, gallery.quads(), &atlas);
+    paint(
+        stein_shell::Blend::detect(),
+        &mut px,
+        w,
+        gallery.quads(),
+        &atlas,
+    );
     stein_shell::shot::png(&px, size[0], size[1])
 }

@@ -120,7 +120,10 @@ fn click(name: &str, x: u32, y: u32, press: Press) -> Result<(), String> {
     for _ in 0..2 {
         queue.roundtrip(&mut s).map_err(|e| e.to_string())?;
     }
-    let manager = s.manager.as_ref().ok_or("no zwlr_virtual_pointer_manager_v1 v2")?;
+    let manager = s
+        .manager
+        .as_ref()
+        .ok_or("no zwlr_virtual_pointer_manager_v1 v2")?;
     let (output, _, [w, h]) = s
         .outputs
         .iter()

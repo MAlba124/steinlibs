@@ -679,15 +679,12 @@ fn with_desktop<T>(src: &str, f: impl FnOnce(&Ini<'_>) -> T) -> T {
 
 #[test]
 fn desktop_dialect_takes_an_unbalanced_quote_verbatim() {
-    with_desktop(
-        "[Desktop Entry]\nExec=\"/opt/My App/run\" --flag",
-        |i| {
-            assert_eq!(
-                i.get("Desktop Entry", "Exec"),
-                Some(&b"\"/opt/My App/run\" --flag"[..])
-            );
-        },
-    );
+    with_desktop("[Desktop Entry]\nExec=\"/opt/My App/run\" --flag", |i| {
+        assert_eq!(
+            i.get("Desktop Entry", "Exec"),
+            Some(&b"\"/opt/My App/run\" --flag"[..])
+        );
+    });
 }
 
 #[test]

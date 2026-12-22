@@ -60,7 +60,10 @@ fn the_reservation_is_a_ceiling() {
 #[test]
 fn zero_sized_elements_are_refused_at_reservation() {
     assert!(matches!(Grow::<()>::reserve(8), Err(ArenaError::ZeroSized)));
-    assert!(matches!(Grow::<[u64; 0]>::reserve(1), Err(ArenaError::ZeroSized)));
+    assert!(matches!(
+        Grow::<[u64; 0]>::reserve(1),
+        Err(ArenaError::ZeroSized)
+    ));
 }
 
 #[test]

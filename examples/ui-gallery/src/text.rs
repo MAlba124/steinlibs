@@ -151,7 +151,11 @@ impl Text {
         out.push(0.0);
         let mut pen = 0.0;
         let mut glyph = 0;
-        for (byte, _) in text.char_indices().skip(1).chain(std::iter::once((text.len(), ' '))) {
+        for (byte, _) in text
+            .char_indices()
+            .skip(1)
+            .chain(std::iter::once((text.len(), ' ')))
+        {
             while glyph < self.run.len() && (self.run[glyph].cluster as usize) < byte {
                 pen += self.run[glyph].x_advance;
                 glyph += 1;
@@ -162,7 +166,13 @@ impl Text {
 
     /// A one line label, sized to its text. Elided with an ellipsis when
     /// its box ends up narrower.
-    pub fn label(&mut self, ui: &mut Ui<'_>, key: u64, text: &str, style: Style) -> Result<Response, GalleryError> {
+    pub fn label(
+        &mut self,
+        ui: &mut Ui<'_>,
+        key: u64,
+        text: &str,
+        style: Style,
+    ) -> Result<Response, GalleryError> {
         let w = self.width(style, text).ceil();
         let h = self.line_height(style);
         let spec = BoxSpec::leaf().measured(w, h);
@@ -237,7 +247,14 @@ impl Text {
     }
 
     /// One line at `rect`'s top left, elided when wider than `rect`.
-    pub fn draw_line(&mut self, ui: &mut Ui<'_>, text: &str, style: Style, rect: Rect, clip: Rect) -> Result<(), GalleryError> {
+    pub fn draw_line(
+        &mut self,
+        ui: &mut Ui<'_>,
+        text: &str,
+        style: Style,
+        rect: Rect,
+        clip: Rect,
+    ) -> Result<(), GalleryError> {
         self.draw_line_on(ui, text, style, rect, clip, 0)
     }
 
@@ -257,8 +274,12 @@ impl Text {
             self.elide(style, room);
         }
         self.glyphs.clear();
-        self.atlas
-            .place_sized(self.size_ids[style.size], &self.run, rect.min, &mut self.glyphs)?;
+        self.atlas.place_sized(
+            self.size_ids[style.size],
+            &self.run,
+            rect.min,
+            &mut self.glyphs,
+        )?;
         push_glyphs(ui, &self.glyphs, style.color, clip, layer);
         Ok(())
     }
@@ -296,8 +317,12 @@ impl Text {
         self.glyphs.clear();
         let mut y = rect.min[1];
         for line in stein_text::flow(&self.run, &self.flags, rect.width()) {
-            self.atlas
-                .place_sized(size, line.glyphs(&self.run), [rect.min[0], y], &mut self.glyphs)?;
+            self.atlas.place_sized(
+                size,
+                line.glyphs(&self.run),
+                [rect.min[0], y],
+                &mut self.glyphs,
+            )?;
             y += line_h;
         }
         push_glyphs(ui, &self.glyphs, style.color, clip, layer);
@@ -307,7 +332,12 @@ impl Text {
 
 /// Shape `text` with the family and size's shaper, tagged with the family's
 /// face in the atlas chain.
-fn shape_into(shapers: &mut [Shaper<'static>], style: Style, text: &str, out: &mut Vec<ShapedGlyph>) {
+fn shape_into(
+    shapers: &mut [Shaper<'static>],
+    style: Style,
+    text: &str,
+    out: &mut Vec<ShapedGlyph>,
+) {
     match shapers.get_mut(style.family as usize * SIZES.len() + style.size) {
         Some(shaper) => shaper.shape(text, out),
         None => out.clear(),

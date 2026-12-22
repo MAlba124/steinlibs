@@ -89,7 +89,15 @@ impl BlurPass {
     /// Record one step as a pass of its own: `from` read through its slot,
     /// `to` of `size` written whole. `spread` widens the taps, 1 is the
     /// paper's.
-    pub fn record(&self, cmds: &mut Commands, from: TextureSlot, to: Texture, size: [u32; 2], step: Step, spread: f32) {
+    pub fn record(
+        &self,
+        cmds: &mut Commands,
+        from: TextureSlot,
+        to: Texture,
+        size: [u32; 2],
+        step: Step,
+        spread: f32,
+    ) {
         if size[0] == 0 || size[1] == 0 {
             return;
         }

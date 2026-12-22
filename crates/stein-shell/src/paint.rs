@@ -102,7 +102,14 @@ const FILL_RUN: usize = 256;
 /// A solid quad. The top byte of the colour is alpha: 1 to 254 blends over
 /// what is there, the way a glyph at that coverage would. 255 and 0 both
 /// fill opaque, 0 because callers that predate alpha write plain XRGB.
-fn fill_quad(blend: Blend, bd: Backdrop, pixels: &mut [u32], stride_px: usize, height: usize, q: &Quad) {
+fn fill_quad(
+    blend: Blend,
+    bd: Backdrop,
+    pixels: &mut [u32],
+    stride_px: usize,
+    height: usize,
+    q: &Quad,
+) {
     {
         // Intersect the quad with its scissor, then with the buffer. Negative and
         // oversized rects are normal once a real layout engine is driving this.
@@ -115,7 +122,12 @@ fn fill_quad(blend: Blend, bd: Backdrop, pixels: &mut [u32], stride_px: usize, h
         }
 
         for y in y0..y1 {
-            fill_span(blend, bd, &mut pixels[y * stride_px + x0..y * stride_px + x1], q.color);
+            fill_span(
+                blend,
+                bd,
+                &mut pixels[y * stride_px + x0..y * stride_px + x1],
+                q.color,
+            );
         }
     }
 }
@@ -190,7 +202,15 @@ pub fn paint_regions(
     atlas: &Atlas<'_>,
     regions: &[[u32; 4]],
 ) {
-    paint_regions_on(blend, Backdrop::Opaque, pixels, stride_px, quads, atlas, regions);
+    paint_regions_on(
+        blend,
+        Backdrop::Opaque,
+        pixels,
+        stride_px,
+        quads,
+        atlas,
+        regions,
+    );
 }
 
 /// [`paint_regions`] over `bd`.
@@ -203,7 +223,13 @@ pub fn paint_regions_on(
     atlas: &Atlas<'_>,
     regions: &[[u32; 4]],
 ) {
-    let p = Painter { blend, bd, stride_px, quads, atlas };
+    let p = Painter {
+        blend,
+        bd,
+        stride_px,
+        quads,
+        atlas,
+    };
     for region in regions.iter().copied() {
         let bands = bands_for(region[3] as usize);
         if bands <= 1 || stride_px == 0 {
@@ -286,7 +312,13 @@ pub fn paint_region(
     region: [u32; 4],
 ) {
     let bd = Backdrop::Opaque;
-    let p = Painter { blend, bd, stride_px, quads, atlas };
+    let p = Painter {
+        blend,
+        bd,
+        stride_px,
+        quads,
+        atlas,
+    };
     paint_lifted(&p, pixels, region, 0.0);
 }
 
@@ -294,7 +326,13 @@ pub fn paint_region(
 /// frame, every quad moved up by as much. `lift` is whole, so a glyph
 /// snaps to the same pixels it would in the full buffer.
 fn paint_lifted(p: &Painter<'_>, pixels: &mut [u32], region: [u32; 4], lift: f32) {
-    let Painter { blend, bd, stride_px, quads, atlas } = *p;
+    let Painter {
+        blend,
+        bd,
+        stride_px,
+        quads,
+        atlas,
+    } = *p;
     if stride_px == 0 {
         return;
     }
@@ -396,14 +434,8 @@ fn blend_glyph(
     // Clip conservatively: ceil the near edge, floor the far one, so a glyph
     // never bleeds a pixel past its scissor. Then clip to the atlas as well, so
     // the rows below are plain slices with no per texel bounds check.
-    let l = dx
-        .max(q.clip.min[0].ceil() as i32)
-        .max(0)
-        .max(dx - sx);
-    let t = dy
-        .max(q.clip.min[1].ceil() as i32)
-        .max(0)
-        .max(dy - sy);
+    let l = dx.max(q.clip.min[0].ceil() as i32).max(0).max(dx - sx);
+    let t = dy.max(q.clip.min[1].ceil() as i32).max(0).max(dy - sy);
     let r = (dx + gw)
         .min(q.clip.max[0].floor() as i32)
         .min(stride_px as i32)
@@ -437,7 +469,15 @@ fn blend_glyph(
 
 /// A glyph at a colour alpha of 1 to 254: each row's coverage scaled by it into a strip on the
 /// stack, as quad.frag rounds it, then blended as a whole glyph is.
-fn blend_glyph_faded(blend: Blend, bd: Backdrop, pixels: &mut [u32], cov: &[u8], span: Span, color: u32, alpha: u32) {
+fn blend_glyph_faded(
+    blend: Blend,
+    bd: Backdrop,
+    pixels: &mut [u32],
+    cov: &[u8],
+    span: Span,
+    color: u32,
+    alpha: u32,
+) {
     const STRIP: usize = 128;
     let mut strip = [0u8; STRIP];
     for row in 0..span.rows {
@@ -446,8 +486,10 @@ fn blend_glyph_faded(blend: Blend, bd: Backdrop, pixels: &mut [u32], cov: &[u8],
         let mut done = 0;
         while done < span.width {
             let n = (span.width - done).min(STRIP);
-            let (Some(from), Some(to)) = (cov.get(src + done..src + done + n), pixels.get_mut(dst + done..dst + done + n))
-            else {
+            let (Some(from), Some(to)) = (
+                cov.get(src + done..src + done + n),
+                pixels.get_mut(dst + done..dst + done + n),
+            ) else {
                 return;
             };
             for (scaled, &byte) in strip.iter_mut().zip(from) {
@@ -682,7 +724,8 @@ impl Tint {
     fn over(&self, bd: Backdrop, dst: u32, t: &[u8], cov: u32) -> u32 {
         let mul = |c: u8, m: u32| (u32::from(c) * m + 127) / 255;
         let a = (mul(t[3], self.a) * cov + 127) / 255;
-        let fg = (mul(t[0], self.rgb[0]) << 16) | (mul(t[1], self.rgb[1]) << 8) | mul(t[2], self.rgb[2]);
+        let fg =
+            (mul(t[0], self.rgb[0]) << 16) | (mul(t[1], self.rgb[1]) << 8) | mul(t[2], self.rgb[2]);
         match bd {
             Backdrop::Opaque => blend::blend_px(dst, a as u8, fg),
             Backdrop::Clear => blend::blend_px_argb(dst, a as u8, fg),
@@ -801,7 +844,11 @@ mod tests {
         let solid = q(0.0, 1.0, 300.0, 1.0, 0xffff_0000);
         paint(Blend::detect(), &mut px, w, &[half, solid], &no_atlas());
         let want = blend::blend_px(0x0000_00ff, 0x80, 0x00ff_0000);
-        assert!(px[..w].iter().all(|&p| p == want), "{:#x} vs {want:#x}", px[0]);
+        assert!(
+            px[..w].iter().all(|&p| p == want),
+            "{:#x} vs {want:#x}",
+            px[0]
+        );
         assert_eq!(want >> 16 & 0xff, 0x80);
         assert!(px[w..].iter().all(|&p| p == 0xffff_0000));
         let mut scalar = vec![0x0000_00ff; w * h];
@@ -821,9 +868,21 @@ mod tests {
         let regions = [[0, 0, w as u32, h as u32]];
         for blend in [Blend::Scalar, Blend::detect()] {
             let quads = [half, solid];
-            paint_regions_on(blend, Backdrop::Clear, &mut px, w, &quads, &no_atlas(), &regions);
+            paint_regions_on(
+                blend,
+                Backdrop::Clear,
+                &mut px,
+                w,
+                &quads,
+                &no_atlas(),
+                &regions,
+            );
             assert!(px[..w].iter().all(|&p| p == 0x8080_8080), "{:#x}", px[0]);
-            assert!(px[w..2 * w].iter().all(|&p| p == 0xff00_ff00), "{:#x}", px[w]);
+            assert!(
+                px[w..2 * w].iter().all(|&p| p == 0xff00_ff00),
+                "{:#x}",
+                px[w]
+            );
             assert!(px[2 * w..].iter().all(|&p| p == 0), "{:#x}", px[2 * w]);
         }
     }
@@ -831,7 +890,13 @@ mod tests {
     #[test]
     fn paint_zero_stride_is_noop() {
         let mut px = buf(4, 4);
-        paint(Blend::detect(), &mut px, 0, &[q(0.0, 0.0, 4.0, 4.0, 9)], &no_atlas());
+        paint(
+            Blend::detect(),
+            &mut px,
+            0,
+            &[q(0.0, 0.0, 4.0, 4.0, 9)],
+            &no_atlas(),
+        );
         assert!(px.iter().all(|&p| p == 0));
     }
 
@@ -1069,7 +1134,18 @@ mod blend_paths {
         for bands in [2, 3, 7, 8] {
             let mut got = vec![9u32; w * h];
             let (blend, bd, quads, atlas) = (Blend::detect(), Backdrop::Opaque, &quads[..], &atlas);
-            paint_banded(&Painter { blend, bd, stride_px: w, quads, atlas }, &mut got, region, bands);
+            paint_banded(
+                &Painter {
+                    blend,
+                    bd,
+                    stride_px: w,
+                    quads,
+                    atlas,
+                },
+                &mut got,
+                region,
+                bands,
+            );
             for (i, (a, b)) in want.iter().zip(&got).enumerate() {
                 assert_eq!(a, b, "{bands} bands, pixel {} {}", i % w, i / w);
             }
@@ -1271,7 +1347,12 @@ mod images {
 
     #[test]
     fn one_to_one_copies_texels_and_skips_clear_ones() {
-        let q = Quad::image(r(1.0, 1.0, 2.0, 2.0), ALL, 0xffff_ffff, [0.0, 0.0, 1.0, 1.0]);
+        let q = Quad::image(
+            r(1.0, 1.0, 2.0, 2.0),
+            ALL,
+            0xffff_ffff,
+            [0.0, 0.0, 1.0, 1.0],
+        );
         let out = draw(&[q], 4, 4, &PX);
         assert_eq!(out[4 + 1], 0x00ff_0000);
         assert_eq!(out[4 + 2], 0x0000_ff00);
@@ -1282,7 +1363,12 @@ mod images {
 
     #[test]
     fn a_whole_number_scale_repeats_each_texel() {
-        let q = Quad::image(r(0.0, 0.0, 4.0, 4.0), ALL, 0xffff_ffff, [0.0, 0.0, 1.0, 1.0]);
+        let q = Quad::image(
+            r(0.0, 0.0, 4.0, 4.0),
+            ALL,
+            0xffff_ffff,
+            [0.0, 0.0, 1.0, 1.0],
+        );
         let out = draw(&[q], 4, 4, &PX);
         for (x, y) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
             assert_eq!(out[y * 4 + x], 0x00ff_0000, "{x},{y}");
@@ -1294,7 +1380,12 @@ mod images {
     #[test]
     fn a_patch_of_the_atlas_samples_only_that_patch() {
         // The right column only: green over blue.
-        let q = Quad::image(r(0.0, 0.0, 1.0, 2.0), ALL, 0xffff_ffff, [0.5, 0.0, 0.5, 1.0]);
+        let q = Quad::image(
+            r(0.0, 0.0, 1.0, 2.0),
+            ALL,
+            0xffff_ffff,
+            [0.5, 0.0, 0.5, 1.0],
+        );
         let out = draw(&[q], 1, 2, &PX);
         assert_eq!(out, vec![0x0000_ff00, 0x0011_1111]);
     }
@@ -1302,16 +1393,31 @@ mod images {
     #[test]
     fn tint_and_colour_alpha_multiply() {
         let full = [255u8, 255, 255, 255].repeat(4);
-        let tinted = Quad::image(r(0.0, 0.0, 1.0, 1.0), ALL, 0xff80_4020, [0.0, 0.0, 1.0, 1.0]);
+        let tinted = Quad::image(
+            r(0.0, 0.0, 1.0, 1.0),
+            ALL,
+            0xff80_4020,
+            [0.0, 0.0, 1.0, 1.0],
+        );
         assert_eq!(draw(&[tinted], 1, 1, &full)[0], 0x0080_4020);
-        let half = Quad::image(r(0.0, 0.0, 1.0, 1.0), ALL, 0x80ff_ffff, [0.0, 0.0, 1.0, 1.0]);
+        let half = Quad::image(
+            r(0.0, 0.0, 1.0, 1.0),
+            ALL,
+            0x80ff_ffff,
+            [0.0, 0.0, 1.0, 1.0],
+        );
         let got = draw(&[half], 1, 1, &full)[0];
         assert_eq!(got, blend::blend_px(0x0011_1111, 0x80, 0x00ff_ffff));
     }
 
     #[test]
     fn the_clip_bounds_it() {
-        let q = Quad::image(r(0.0, 0.0, 4.0, 4.0), r(1.0, 1.0, 1.0, 1.0), 0xffff_ffff, [0.0, 0.0, 1.0, 1.0]);
+        let q = Quad::image(
+            r(0.0, 0.0, 4.0, 4.0),
+            r(1.0, 1.0, 1.0, 1.0),
+            0xffff_ffff,
+            [0.0, 0.0, 1.0, 1.0],
+        );
         let out = draw(&[q], 4, 4, &PX);
         let lit: Vec<usize> = (0..16).filter(|&i| out[i] != 0x0011_1111).collect();
         assert_eq!(lit, vec![5]);
@@ -1319,7 +1425,12 @@ mod images {
 
     #[test]
     fn a_short_atlas_draws_nothing() {
-        let q = Quad::image(r(0.0, 0.0, 2.0, 2.0), ALL, 0xffff_ffff, [0.0, 0.0, 1.0, 1.0]);
+        let q = Quad::image(
+            r(0.0, 0.0, 2.0, 2.0),
+            ALL,
+            0xffff_ffff,
+            [0.0, 0.0, 1.0, 1.0],
+        );
         let out = draw(&[q], 2, 2, &PX[..8]);
         assert!(out.iter().all(|&p| p == 0x0011_1111));
     }

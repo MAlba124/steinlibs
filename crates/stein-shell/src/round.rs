@@ -111,10 +111,22 @@ pub(crate) fn alpha_byte(coverage: f32, alpha: f32) -> u8 {
 /// the buffer. x0 y0 x1 y1.
 pub(crate) fn bounds(q: &Quad, width: usize, height: usize) -> Option<[usize; 4]> {
     let reach = f32::from(q.shape.blur) * 0.5;
-    let x0 = (q.rect.min[0] - reach).floor().max((q.clip.min[0] - 0.5).ceil()).max(0.0);
-    let y0 = (q.rect.min[1] - reach).floor().max((q.clip.min[1] - 0.5).ceil()).max(0.0);
-    let x1 = (q.rect.max[0] + reach).ceil().min((q.clip.max[0] - 0.5).ceil()).min(width as f32);
-    let y1 = (q.rect.max[1] + reach).ceil().min((q.clip.max[1] - 0.5).ceil()).min(height as f32);
+    let x0 = (q.rect.min[0] - reach)
+        .floor()
+        .max((q.clip.min[0] - 0.5).ceil())
+        .max(0.0);
+    let y0 = (q.rect.min[1] - reach)
+        .floor()
+        .max((q.clip.min[1] - 0.5).ceil())
+        .max(0.0);
+    let x1 = (q.rect.max[0] + reach)
+        .ceil()
+        .min((q.clip.max[0] - 0.5).ceil())
+        .min(width as f32);
+    let y1 = (q.rect.max[1] + reach)
+        .ceil()
+        .min((q.clip.max[1] - 0.5).ceil())
+        .min(height as f32);
     if x0 < x1 && y0 < y1 {
         Some([x0 as usize, y0 as usize, x1 as usize, y1 as usize])
     } else {
@@ -124,7 +136,14 @@ pub(crate) fn bounds(q: &Quad, width: usize, height: usize) -> Option<[usize; 4]
 
 /// A solid quad with a shape. The colour's alpha, 0 and 255 both opaque,
 /// scales every pixel's coverage.
-pub(crate) fn fill_shaped(blend: Blend, bd: Backdrop, pixels: &mut [u32], stride_px: usize, height: usize, q: &Quad) {
+pub(crate) fn fill_shaped(
+    blend: Blend,
+    bd: Backdrop,
+    pixels: &mut [u32],
+    stride_px: usize,
+    height: usize,
+    q: &Quad,
+) {
     let Some([x0, y0, x1, y1]) = bounds(q, stride_px, height) else {
         return;
     };
@@ -143,7 +162,12 @@ pub(crate) fn fill_shaped(blend: Blend, bd: Backdrop, pixels: &mut [u32], stride
             if outline.inside(d) {
                 break;
             }
-            put(bd, &mut row[lo], alpha_byte(outline.coverage(d), a), q.color);
+            put(
+                bd,
+                &mut row[lo],
+                alpha_byte(outline.coverage(d), a),
+                q.color,
+            );
             lo += 1;
         }
         let mut hi = x1;
@@ -152,7 +176,12 @@ pub(crate) fn fill_shaped(blend: Blend, bd: Backdrop, pixels: &mut [u32], stride
             if outline.inside(d) {
                 break;
             }
-            put(bd, &mut row[hi - 1], alpha_byte(outline.coverage(d), a), q.color);
+            put(
+                bd,
+                &mut row[hi - 1],
+                alpha_byte(outline.coverage(d), a),
+                q.color,
+            );
             hi -= 1;
         }
         if !ring && lo < hi {

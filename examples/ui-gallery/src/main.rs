@@ -30,7 +30,10 @@ fn args() -> Result<Args, String> {
             "--do" => out.steps = value,
             "--size" => {
                 let (w, h) = value.split_once('x').ok_or("size is WxH")?;
-                out.size = [w.parse().map_err(|_| "bad width")?, h.parse().map_err(|_| "bad height")?];
+                out.size = [
+                    w.parse().map_err(|_| "bad width")?,
+                    h.parse().map_err(|_| "bad height")?,
+                ];
             }
             _ => return Err(format!("unknown flag {flag}")),
         }
@@ -39,8 +42,10 @@ fn args() -> Result<Args, String> {
 }
 
 fn gallery() -> Result<Gallery, GalleryError> {
-    let sans = find_font("UI_GALLERY_SANS", &["Inter", "sans-serif"]).ok_or(GalleryError::NoFont)?;
-    let mono = find_font("UI_GALLERY_MONO", &["JetBrains Mono", "monospace"]).ok_or(GalleryError::NoFont)?;
+    let sans =
+        find_font("UI_GALLERY_SANS", &["Inter", "sans-serif"]).ok_or(GalleryError::NoFont)?;
+    let mono = find_font("UI_GALLERY_MONO", &["JetBrains Mono", "monospace"])
+        .ok_or(GalleryError::NoFont)?;
     let bump: &'static Bump = Box::leak(Box::new(Bump::reserve(ARENA)?));
     Gallery::new(bump, Text::load(sans, mono)?)
 }

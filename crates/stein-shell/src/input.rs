@@ -99,7 +99,9 @@ const MAX_DT: f32 = 0.1;
 /// keeps its speed whether frames come at the display's rate or as fast as a
 /// resize drives them. The first frame gets one 60th of a second.
 pub(crate) fn frame_dt(last: &mut Option<std::time::Instant>, now: std::time::Instant) -> f32 {
-    let dt = last.map_or(1.0 / 60.0, |t| now.saturating_duration_since(t).as_secs_f32());
+    let dt = last.map_or(1.0 / 60.0, |t| {
+        now.saturating_duration_since(t).as_secs_f32()
+    });
     *last = Some(now);
     dt.clamp(0.0, MAX_DT)
 }

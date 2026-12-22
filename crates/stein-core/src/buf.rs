@@ -663,7 +663,11 @@ mod tests {
         assert_eq!(p.release(a), Err(BlockError::NotHeld(a)));
         assert_eq!(p.release(b), Ok(()));
         let p = BlockPool::new(&mut s, &mut m, &mut f).expect("valid storage");
-        assert_eq!((p.retired_blocks(), p.free_blocks()), (1, 1), "retirement survives");
+        assert_eq!(
+            (p.retired_blocks(), p.free_blocks()),
+            (1, 1),
+            "retirement survives"
+        );
     }
 
     #[test]

@@ -131,7 +131,8 @@ impl GpuLayout for QuadRoot {
         put(out, 0, &self.quads.0.to_le_bytes());
         put(out, 8, &self.atlas.0.to_le_bytes());
         self.size.store(out.get_mut(16..24).unwrap_or(&mut []));
-        self.atlas_size.store(out.get_mut(24..32).unwrap_or(&mut []));
+        self.atlas_size
+            .store(out.get_mut(24..32).unwrap_or(&mut []));
     }
 }
 
@@ -189,7 +190,13 @@ impl QuadPass {
 
     /// Record the draw. The caller has begun a pass on the target and
     /// placed the quads in the ring.
-    pub fn record(&self, cmds: &mut Commands, quads: Slice<GpuQuad>, size: [u32; 2], atlas: QuadAtlas) {
+    pub fn record(
+        &self,
+        cmds: &mut Commands,
+        quads: Slice<GpuQuad>,
+        size: [u32; 2],
+        atlas: QuadAtlas,
+    ) {
         if quads.len == 0 || size[0] == 0 || size[1] == 0 {
             return;
         }

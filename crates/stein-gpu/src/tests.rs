@@ -53,7 +53,11 @@ fn gpu_quad_matches_the_shader_layout() {
     assert_eq!(f32_at(&b, 44), 0.0625);
     assert_eq!(u32_at(&b, 48), 0x80FF_2010);
     assert_eq!(u32_at(&b, 52), 7);
-    assert_eq!(u32_at(&b, 56), 1 | 5 << 8 | 6 << 16, "kind, then stroke, then blur");
+    assert_eq!(
+        u32_at(&b, 56),
+        1 | 5 << 8 | 6 << 16,
+        "kind, then stroke, then blur"
+    );
     assert_eq!(u32_at(&b, 60), 0x0403_0201, "radii, top left lowest");
 }
 

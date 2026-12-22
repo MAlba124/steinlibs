@@ -237,9 +237,15 @@ impl ScrollArea {
             target = self.page(target, input.pointer[self.a], movable, max_scroll);
         }
         let target = clampf(target, 0.0, max_scroll);
-        self.offset = clampf(self.ease(ui, shown, target, held, input.dt), 0.0, max_scroll);
-        let over = [k_track(self.key), k_space(self.key), k_thumb(self.key)].map(|part| ui.peek_hovered(part));
-        self.active = wheel != 0.0 || held || track_held || self.offset != shown || over.contains(&true);
+        self.offset = clampf(
+            self.ease(ui, shown, target, held, input.dt),
+            0.0,
+            max_scroll,
+        );
+        let over = [k_track(self.key), k_space(self.key), k_thumb(self.key)]
+            .map(|part| ui.peek_hovered(part));
+        self.active =
+            wheel != 0.0 || held || track_held || self.offset != shown || over.contains(&true);
         st.user[0] = u64::from(held) * HELD_THUMB + u64::from(track_held) * HELD_TRACK;
         st.user[2] = u64::from(target.to_bits());
         st.user[3] = u64::from(self.offset.to_bits());
@@ -330,13 +336,24 @@ impl ScrollArea {
             0.0
         };
         let shown = self.bar_shown();
-        let lane = if shown { self.style.bar_size + 2.0 * self.style.inset } else { 0.0 };
+        let lane = if shown {
+            self.style.bar_size + 2.0 * self.style.inset
+        } else {
+            0.0
+        };
         let thickness = if shown { self.thumb_width(ui)? } else { 0.0 };
         let ts = sized(self.a, SizeSpec::grow(), SizeSpec::px(lane));
         // Against the far side less the inset, so a thumb slimming or widening keeps its edge
-        let mut track = BoxSpec::container(axis_of(self.a)).w(ts[0]).h(ts[1]).align(stein_layout::Align::End);
+        let mut track = BoxSpec::container(axis_of(self.a))
+            .w(ts[0])
+            .h(ts[1])
+            .align(stein_layout::Align::End);
         track.pad.max[1 - self.a] = if shown { self.style.inset } else { 0.0 };
-        ui.open(k_track(self.key), track, if shown { self.style.track_fill } else { 0 })?;
+        ui.open(
+            k_track(self.key),
+            track,
+            if shown { self.style.track_fill } else { 0 },
+        )?;
         ui.shape(self.style.shape);
         self.track_index = ui.last_index();
         let sp = sized(self.a, SizeSpec::fraction(lead), SizeSpec::grow());

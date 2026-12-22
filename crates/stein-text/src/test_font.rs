@@ -68,7 +68,10 @@ pub fn load_family(family: &str) -> Option<(Vec<u8>, u32)> {
     let path = parts.next()?;
     // The high half names a variable instance, the low half the face.
     let index = parts.next()?.parse::<u32>().ok()? & 0xffff;
-    if !got.to_ascii_lowercase().contains(&family.to_ascii_lowercase()) {
+    if !got
+        .to_ascii_lowercase()
+        .contains(&family.to_ascii_lowercase())
+    {
         return None;
     }
     Some((std::fs::read(path).ok()?, index))

@@ -91,7 +91,10 @@ fn frees_go_back_newest_first_at_their_current_length() {
     assert!(b.grow_last(c.as_ptr().wrapping_add(16), 16));
     // SAFETY: each region is the newest when freed and never used again.
     unsafe {
-        assert!(!b.free_last(c.as_ptr(), 16), "the pre-growth length rewound");
+        assert!(
+            !b.free_last(c.as_ptr(), 16),
+            "the pre-growth length rewound"
+        );
         assert!(b.free_last(c.as_ptr(), 32));
         assert!(b.free_last(a.as_ptr(), 32));
     }

@@ -315,7 +315,10 @@ impl<'a> Client<'a> {
         }
         // A live row holds both blocks. A refusal is a bug the pool has already contained.
         let freed = (self.blocks.release(c.rx), self.blocks.release(c.tx));
-        debug_assert!(freed == (Ok(()), Ok(())), "conn row named blocks it did not hold");
+        debug_assert!(
+            freed == (Ok(()), Ok(())),
+            "conn row named blocks it did not hold"
+        );
         let mut next = c.head;
         while let Some(req) = next {
             next = self.reqs.remove(req).and_then(|r| r.next);

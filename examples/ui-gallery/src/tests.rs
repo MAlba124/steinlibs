@@ -61,7 +61,10 @@ fn every_page_builds_and_draws() {
         let quads = g.quads();
         assert!(quads.len() > 40, "{page:?} drew {} quads", quads.len());
         assert!(quads.iter().any(|q| q.is_textured()), "{page:?} has text");
-        assert!(quads.iter().any(|q| !q.shape.is_none()), "{page:?} has rounded boxes");
+        assert!(
+            quads.iter().any(|q| !q.shape.is_none()),
+            "{page:?} has rounded boxes"
+        );
     }
 }
 
@@ -72,7 +75,10 @@ fn the_shapes_page_covers_strokes_pills_and_single_corners() {
     let shapes: Vec<_> = g.quads().iter().map(|q| q.shape).collect();
     assert!(shapes.iter().any(|s| s.stroke > 0), "a ring");
     assert!(shapes.contains(&Shape::PILL), "a pill");
-    assert!(shapes.contains(&Shape::corners([0, 0, 0, 36])), "one corner");
+    assert!(
+        shapes.contains(&Shape::corners([0, 0, 0, 36])),
+        "one corner"
+    );
 }
 
 #[test]
@@ -154,7 +160,8 @@ fn the_switch_and_counter_answer_clicks() {
 
 #[test]
 fn a_shot_script_parses_and_rejects_nonsense() {
-    let steps = shot::parse("click:10,20,type:hi,key:ctrl+a,key:shift+left,wait:3").expect("parses");
+    let steps =
+        shot::parse("click:10,20,type:hi,key:ctrl+a,key:shift+left,wait:3").expect("parses");
     assert_eq!(steps.len(), 5);
     assert_eq!(steps[0], shot::Step::Click([10.0, 20.0]));
     assert!(shot::parse("click:10").is_err());

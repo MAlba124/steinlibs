@@ -40,7 +40,10 @@ pub mod paint;
 mod raster;
 
 pub use decode::decode;
-pub use doc::{ColorEncoding, Command, Doc, Gradient, Header, Kind, Node, Op, Point, Range, Rect, Segment, Style};
+pub use doc::{
+    ColorEncoding, Command, Doc, Gradient, Header, Kind, Node, Op, Point, Range, Rect, Segment,
+    Style,
+};
 pub use encode::encode;
 pub use error::TvgError;
 pub use paint::Raster;

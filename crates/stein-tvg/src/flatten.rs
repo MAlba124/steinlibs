@@ -7,8 +7,8 @@
 
 use stein_arena::Grow;
 
-use crate::doc::{Doc, Node, Op, Point, Segment};
 use crate::TvgError;
+use crate::doc::{Doc, Node, Op, Point, Segment};
 
 /// Largest distance in pixels between a curve and its chords. Chords run
 /// inside a curve, so this is also how much a filled shape thins, and 0.02
@@ -27,7 +27,10 @@ pub(crate) struct Xform {
 
 impl Xform {
     pub fn new(scale: [f32; 2]) -> Xform {
-        Xform { scale, stroke: (scale[0] * scale[1]).sqrt() }
+        Xform {
+            scale,
+            stroke: (scale[0] * scale[1]).sqrt(),
+        }
     }
 
     fn px(&self, p: Point) -> Point {
@@ -51,7 +54,11 @@ pub(crate) struct Lines {
 
 impl Lines {
     pub fn reserve(cap: usize) -> Result<Lines, TvgError> {
-        Ok(Lines { pts: Grow::reserve(cap)?, radius: Grow::reserve(cap)?, ends: Grow::reserve(cap)? })
+        Ok(Lines {
+            pts: Grow::reserve(cap)?,
+            radius: Grow::reserve(cap)?,
+            ends: Grow::reserve(cap)?,
+        })
     }
 
     pub fn clear(&mut self) {
@@ -75,7 +82,9 @@ impl Lines {
     }
 
     fn end(&mut self) -> Result<(), TvgError> {
-        let n = u32::try_from(self.pts.len()).map_err(|_| TvgError::TooMany { count: self.pts.len() })?;
+        let n = u32::try_from(self.pts.len()).map_err(|_| TvgError::TooMany {
+            count: self.pts.len(),
+        })?;
         if self.ends.last().copied().unwrap_or(0) < n {
             self.ends.push(n)?;
         }
@@ -83,7 +92,13 @@ impl Lines {
     }
 
     /// One contour through `points`, back to the first when `closed`.
-    pub fn polygon(&mut self, points: &[Point], closed: bool, width: f32, xf: Xform) -> Result<(), TvgError> {
+    pub fn polygon(
+        &mut self,
+        points: &[Point],
+        closed: bool,
+        width: f32,
+        xf: Xform,
+    ) -> Result<(), TvgError> {
         let r = xf.radius(width);
         for p in points {
             self.push(xf.px(*p), r)?;
@@ -97,14 +112,31 @@ impl Lines {
     /// The outline of a rectangle as a closed contour.
     pub fn rect(&mut self, r: [f32; 4], width: f32, xf: Xform) -> Result<(), TvgError> {
         let [x, y, w, h] = r;
-        self.polygon(&[[x, y], [x + w, y], [x + w, y + h], [x, y + h]], true, width, xf)
+        self.polygon(
+            &[[x, y], [x + w, y], [x + w, y + h], [x, y + h]],
+            true,
+            width,
+            xf,
+        )
     }
 
     /// Every segment of a path, one contour each.
-    pub fn path(&mut self, doc: &Doc, segments: &[Segment], width: f32, xf: Xform) -> Result<(), TvgError> {
+    pub fn path(
+        &mut self,
+        doc: &Doc,
+        segments: &[Segment],
+        width: f32,
+        xf: Xform,
+    ) -> Result<(), TvgError> {
         for seg in segments {
             let nodes = &doc.nodes[Doc::range(seg.first, seg.count, doc.nodes.len())?];
-            let mut pen = Pen { lines: self, xf, start: seg.start, cur: seg.start, width };
+            let mut pen = Pen {
+                lines: self,
+                xf,
+                start: seg.start,
+                cur: seg.start,
+                width,
+            };
             pen.lines.push(xf.px(seg.start), xf.radius(width))?;
             for node in nodes {
                 pen.node(doc, node)?;
@@ -153,7 +185,11 @@ impl Pen<'_> {
             }
             Op::ArcCircle => {
                 let target = [v[1], v[2]];
-                let shape = ArcShape { frame: Frame::IDENTITY, radius: v[0], pixels: v[0].abs() * self.xf.stroke };
+                let shape = ArcShape {
+                    frame: Frame::IDENTITY,
+                    radius: v[0],
+                    pixels: v[0].abs() * self.xf.stroke,
+                };
                 self.arc(shape, node.large, node.sweep, target, to_width)?;
                 target
             }
@@ -162,7 +198,11 @@ impl Pen<'_> {
                 // A flat ellipse is its chord.
                 if let Some(frame) = Frame::new(self.cur, target, v[0], v[1], v[2]) {
                     let pixels = v[0].abs().max(v[1].abs()) * frame.up * self.xf.stroke;
-                    let shape = ArcShape { radius: v[0] * frame.up, frame, pixels };
+                    let shape = ArcShape {
+                        radius: v[0] * frame.up,
+                        frame,
+                        pixels,
+                    };
                     self.arc(shape, node.large, node.sweep, target, to_width)?;
                 }
                 target
@@ -207,7 +247,14 @@ impl Pen<'_> {
     }
 
     /// An arc from `cur` to `target`, the inner points only.
-    fn arc(&mut self, shape: ArcShape, large: bool, sweep: bool, target: Point, to_width: f32) -> Result<(), TvgError> {
+    fn arc(
+        &mut self,
+        shape: ArcShape,
+        large: bool,
+        sweep: bool,
+        target: Point,
+        to_width: f32,
+    ) -> Result<(), TvgError> {
         let p0 = self.cur;
         if (p0[0] - target[0]).abs() <= 1e-5 && (p0[1] - target[1]).abs() <= 1e-5 {
             return Ok(());
@@ -264,7 +311,11 @@ impl Arc {
         let left = large == sweep;
         let delta = [(p1[0] - p0[0]) * 0.5, (p1[1] - p0[1]) * 0.5];
         let mid = [p0[0] + delta[0], p0[1] + delta[1]];
-        let towards = if left { [-delta[1], delta[0]] } else { [delta[1], -delta[0]] };
+        let towards = if left {
+            [-delta[1], delta[0]]
+        } else {
+            [delta[1], -delta[0]]
+        };
         let len2 = towards[0] * towards[0] + towards[1] * towards[1];
         let mut r = radius;
         if len2 - 0.03 > r * r || r < 0.0 {
@@ -273,7 +324,11 @@ impl Arc {
         let k = (r * r / len2 - 1.0).max(0.0).sqrt();
         let centre = [mid[0] + towards[0] * k, mid[1] + towards[1] * k];
         let angle = (len2.sqrt() / r).clamp(-1.0, 1.0).asin() * 2.0;
-        let arc = if large { core::f32::consts::TAU - angle } else { angle };
+        let arc = if large {
+            core::f32::consts::TAU - angle
+        } else {
+            angle
+        };
         Arc {
             centre,
             from: [p0[0] - centre[0], p0[1] - centre[1]],
@@ -296,7 +351,11 @@ struct Frame {
 }
 
 impl Frame {
-    const IDENTITY: Frame = Frame { to: [[1.0, 0.0], [0.0, 1.0]], back: [[1.0, 0.0], [0.0, 1.0]], up: 1.0 };
+    const IDENTITY: Frame = Frame {
+        to: [[1.0, 0.0], [0.0, 1.0]],
+        back: [[1.0, 0.0], [0.0, 1.0]],
+        up: 1.0,
+    };
 
     fn new(p0: Point, p1: Point, radius_x: f32, radius_y: f32, rotation: f32) -> Option<Frame> {
         let ratio = radius_x / radius_y;
@@ -309,14 +368,23 @@ impl Frame {
         let (s, c) = (-rotation.to_radians()).sin_cos();
         let rot = [[c, -s], [s, c]];
         Some(Frame {
-            to: [[rot[0][0] / up, rot[0][1] / up], [rot[1][0] / up * ratio, rot[1][1] / up * ratio]],
-            back: [[rot[1][1] * up, -rot[0][1] / ratio * up], [-rot[1][0] * up, rot[0][0] / ratio * up]],
+            to: [
+                [rot[0][0] / up, rot[0][1] / up],
+                [rot[1][0] / up * ratio, rot[1][1] / up * ratio],
+            ],
+            back: [
+                [rot[1][1] * up, -rot[0][1] / ratio * up],
+                [-rot[1][0] * up, rot[0][0] / ratio * up],
+            ],
             up,
         })
     }
 
     fn apply(m: &[[f32; 2]; 2], p: Point) -> Point {
-        [p[0] * m[0][0] + p[1] * m[0][1], p[0] * m[1][0] + p[1] * m[1][1]]
+        [
+            p[0] * m[0][0] + p[1] * m[0][1],
+            p[0] * m[1][0] + p[1] * m[1][1],
+        ]
     }
 
     fn to(&self, p: Point) -> Point {

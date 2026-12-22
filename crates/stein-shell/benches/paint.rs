@@ -177,7 +177,10 @@ fn bench_screen(c: &mut Criterion, gw: usize) {
         b.iter(|| {
             for q in black_box(&quads) {
                 let (x, y) = (q.rect.min[0] as usize, q.rect.min[1] as usize);
-                let (u, v) = ((q.uv[0] * aw as f32) as usize, (q.uv[1] * aw as f32) as usize);
+                let (u, v) = (
+                    (q.uv[0] * aw as f32) as usize,
+                    (q.uv[1] * aw as f32) as usize,
+                );
                 for r in 0..gh {
                     let d = (y + r) * w + x;
                     let s = (v + r) * aw + u;

@@ -12,13 +12,17 @@ fn raster() -> Raster {
 
 fn mask(doc: &Doc, size: u32) -> Vec<u8> {
     let mut out = vec![0u8; (size * size) as usize];
-    raster().mask(doc, [size, size], &mut out, size as usize).expect("drawn");
+    raster()
+        .mask(doc, [size, size], &mut out, size as usize)
+        .expect("drawn");
     out
 }
 
 fn rgba(doc: &Doc, size: u32) -> Vec<u8> {
     let mut out = vec![0u8; (size * size * 4) as usize];
-    raster().rgba(doc, [size, size], &mut out, size as usize * 4).expect("drawn");
+    raster()
+        .rgba(doc, [size, size], &mut out, size as usize * 4)
+        .expect("drawn");
     out
 }
 
@@ -35,7 +39,17 @@ fn px(img: &[u8], size: u32, x: u32, y: u32) -> [u8; 4] {
 /// A circle of radius 12 around (16, 16) as two half circle arcs.
 fn disc() -> Build {
     let mut b = Build::new(32, 32).unwrap();
-    b.fill(BLACK, &[([4.0, 16.0], &[circle(12.0, false, false, [28.0, 16.0]), circle(12.0, false, false, [4.0, 16.0])])]).unwrap();
+    b.fill(
+        BLACK,
+        &[(
+            [4.0, 16.0],
+            &[
+                circle(12.0, false, false, [28.0, 16.0]),
+                circle(12.0, false, false, [4.0, 16.0]),
+            ],
+        )],
+    )
+    .unwrap();
     b
 }
 
@@ -45,7 +59,10 @@ fn an_arc_disc_has_the_area_of_a_circle_at_any_size() {
     let one = area(&mask(&doc, 32));
     assert!((one - PI * 144.0).abs() < PI * 144.0 * 0.005, "{one}");
     let two = area(&mask(&doc, 64));
-    assert!((two - 4.0 * one).abs() < one * 0.01, "{two} at twice the size");
+    assert!(
+        (two - 4.0 * one).abs() < one * 0.01,
+        "{two} at twice the size"
+    );
 }
 
 #[test]
@@ -63,14 +80,26 @@ fn a_cubic_circle_matches_the_arc_one() {
     b.fill(BLACK, &[([cx + r, cy], &nodes)]).unwrap();
     let cubics = mask(&b.round_trip(), 32);
     let arcs = mask(&disc().round_trip(), 32);
-    let worst = cubics.iter().zip(&arcs).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+    let worst = cubics
+        .iter()
+        .zip(&arcs)
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap_or(0);
     assert!(worst <= 3, "differ by {worst} of 255");
 }
 
 #[test]
 fn a_line_has_round_caps_and_its_width() {
     let mut b = Build::new(32, 32).unwrap();
-    b.polygon(Kind::DrawLineStrip, BLACK, BLACK, 4.0, &[[8.0, 16.0], [24.0, 16.0]]).unwrap();
+    b.polygon(
+        Kind::DrawLineStrip,
+        BLACK,
+        BLACK,
+        4.0,
+        &[[8.0, 16.0], [24.0, 16.0]],
+    )
+    .unwrap();
     let a = area(&mask(&b.round_trip(), 32));
     let want = 16.0 * 4.0 + PI * 4.0;
     assert!((a - want).abs() < 0.3, "{a} vs {want}");
@@ -79,7 +108,14 @@ fn a_line_has_round_caps_and_its_width() {
 #[test]
 fn a_hairline_draws_one_pixel_wide() {
     let mut b = Build::new(32, 32).unwrap();
-    b.polygon(Kind::DrawLineStrip, BLACK, BLACK, 0.0625, &[[-4.0, 8.5], [40.0, 8.5]]).unwrap();
+    b.polygon(
+        Kind::DrawLineStrip,
+        BLACK,
+        BLACK,
+        0.0625,
+        &[[-4.0, 8.5], [40.0, 8.5]],
+    )
+    .unwrap();
     let m = mask(&b.round_trip(), 32);
     for x in 0..32 {
         let column: u32 = (0..32).map(|y| u32::from(m[y * 32 + x])).sum();
@@ -91,7 +127,15 @@ fn a_hairline_draws_one_pixel_wide() {
 fn a_translucent_polyline_does_not_darken_at_its_joints() {
     let mut b = Build::new(32, 32).unwrap();
     let half = b.color([0.0, 0.0, 0.0, 0.5]).unwrap();
-    b.stroke(half, 3.0, &[([4.0, 4.0], &[line(28.0, 4.0), line(28.0, 28.0), line(4.0, 16.0)])]).unwrap();
+    b.stroke(
+        half,
+        3.0,
+        &[(
+            [4.0, 4.0],
+            &[line(28.0, 4.0), line(28.0, 28.0), line(4.0, 16.0)],
+        )],
+    )
+    .unwrap();
     let m = mask(&b.round_trip(), 32);
     assert_eq!(m.iter().max(), Some(&128));
     // The corner pixel is inside both segments' caps.
@@ -102,7 +146,8 @@ fn a_translucent_polyline_does_not_darken_at_its_joints() {
 fn colours_leave_as_straight_alpha_and_the_mask_is_their_alpha() {
     let mut b = Build::new(16, 16).unwrap();
     let red = b.color([1.0, 0.0, 0.0, 0.5]).unwrap();
-    b.rects(Kind::FillRects, red, BLACK, 0.0, &[[4.0, 4.0, 8.0, 8.0]]).unwrap();
+    b.rects(Kind::FillRects, red, BLACK, 0.0, &[[4.0, 4.0, 8.0, 8.0]])
+        .unwrap();
     let doc = b.round_trip();
     let img = rgba(&doc, 16);
     assert_eq!(px(&img, 16, 8, 8), [255, 0, 0, 128]);
@@ -118,8 +163,10 @@ fn later_commands_paint_over_earlier_ones() {
     let mut b = Build::new(16, 16).unwrap();
     let red = b.color([1.0, 0.0, 0.0, 1.0]).unwrap();
     let blue = b.color([0.0, 0.0, 1.0, 1.0]).unwrap();
-    b.rects(Kind::FillRects, red, BLACK, 0.0, &[[0.0, 0.0, 10.0, 10.0]]).unwrap();
-    b.rects(Kind::FillRects, blue, BLACK, 0.0, &[[6.0, 6.0, 10.0, 10.0]]).unwrap();
+    b.rects(Kind::FillRects, red, BLACK, 0.0, &[[0.0, 0.0, 10.0, 10.0]])
+        .unwrap();
+    b.rects(Kind::FillRects, blue, BLACK, 0.0, &[[6.0, 6.0, 10.0, 10.0]])
+        .unwrap();
     let img = rgba(&b.round_trip(), 16);
     assert_eq!(px(&img, 16, 3, 3), [255, 0, 0, 255]);
     assert_eq!(px(&img, 16, 8, 8), [0, 0, 255, 255]);
@@ -130,10 +177,17 @@ fn gradients_blend_in_linear_light() {
     let mut b = Build::new(64, 4).unwrap();
     b.doc.colors[0] = [0.0, 0.0, 0.0, 1.0];
     b.color([1.0, 1.0, 1.0, 1.0]).unwrap();
-    let lin = Style::Linear(Gradient { from: [0.0, 0.0], to: [64.0, 0.0], colors: [0, 1] });
-    b.rects(Kind::FillRects, lin, BLACK, 0.0, &[[0.0, 0.0, 64.0, 4.0]]).unwrap();
+    let lin = Style::Linear(Gradient {
+        from: [0.0, 0.0],
+        to: [64.0, 0.0],
+        colors: [0, 1],
+    });
+    b.rects(Kind::FillRects, lin, BLACK, 0.0, &[[0.0, 0.0, 64.0, 4.0]])
+        .unwrap();
     let mut out = vec![0u8; 64 * 4 * 4];
-    raster().rgba(&b.round_trip(), [64, 4], &mut out, 256).expect("drawn");
+    raster()
+        .rgba(&b.round_trip(), [64, 4], &mut out, 256)
+        .expect("drawn");
     // Halfway in linear light is 0.5 ^ (1 / 2.2) in sRGB, not 128.
     let mid = out[32 * 4];
     let want = (0.5f32 * 64.5 / 64.0).powf(1.0 / 2.2) * 255.0;
@@ -146,12 +200,20 @@ fn gradients_blend_in_linear_light() {
 fn a_radial_gradient_runs_from_its_centre_out_to_its_radius() {
     let mut b = Build::new(32, 32).unwrap();
     b.color([1.0, 1.0, 1.0, 1.0]).unwrap();
-    let rad = Style::Radial(Gradient { from: [16.0, 16.0], to: [24.0, 16.0], colors: [1, 0] });
-    b.rects(Kind::FillRects, rad, BLACK, 0.0, &[[0.0, 0.0, 32.0, 32.0]]).unwrap();
+    let rad = Style::Radial(Gradient {
+        from: [16.0, 16.0],
+        to: [24.0, 16.0],
+        colors: [1, 0],
+    });
+    b.rects(Kind::FillRects, rad, BLACK, 0.0, &[[0.0, 0.0, 32.0, 32.0]])
+        .unwrap();
     let img = rgba(&b.round_trip(), 32);
     assert!(px(&img, 32, 16, 16)[0] > 240, "white in the middle");
     assert_eq!(px(&img, 32, 2, 2)[0], 0, "black past the radius");
-    assert!(px(&img, 32, 20, 16)[0] > px(&img, 32, 22, 16)[0], "falls outward");
+    assert!(
+        px(&img, 32, 20, 16)[0] > px(&img, 32, 22, 16)[0],
+        "falls outward"
+    );
 }
 
 #[test]
@@ -159,7 +221,14 @@ fn an_outlined_rectangle_has_its_fill_inside_and_its_line_on_the_edge() {
     let mut b = Build::new(32, 32).unwrap();
     let fill = b.color([0.0, 1.0, 0.0, 1.0]).unwrap();
     let edge = b.color([1.0, 0.0, 1.0, 1.0]).unwrap();
-    b.rects(Kind::OutlineFillRects, fill, edge, 2.0, &[[8.0, 8.0, 16.0, 16.0]]).unwrap();
+    b.rects(
+        Kind::OutlineFillRects,
+        fill,
+        edge,
+        2.0,
+        &[[8.0, 8.0, 16.0, 16.0]],
+    )
+    .unwrap();
     let img = rgba(&b.round_trip(), 32);
     assert_eq!(px(&img, 32, 16, 16), [0, 255, 0, 255]);
     assert_eq!(px(&img, 32, 8, 16), [255, 0, 255, 255]);
@@ -171,7 +240,8 @@ fn a_path_with_a_hole_is_cut_by_the_even_odd_rule() {
     let mut b = Build::new(32, 32).unwrap();
     let outer = [hor(28.0), ver(28.0), hor(4.0), close()];
     let inner = [hor(20.0), ver(20.0), hor(12.0), close()];
-    b.fill(BLACK, &[([4.0, 4.0], &outer), ([12.0, 12.0], &inner)]).unwrap();
+    b.fill(BLACK, &[([4.0, 4.0], &outer), ([12.0, 12.0], &inner)])
+        .unwrap();
     let m = mask(&b.round_trip(), 32);
     assert_eq!(m[16 * 32 + 16], 0);
     assert_eq!(m[6 * 32 + 6], 255);
@@ -183,12 +253,25 @@ fn outputs_that_are_too_small_are_refused() {
     let doc = disc().round_trip();
     let mut r = raster();
     let mut small = vec![0u8; 100];
-    assert_eq!(r.mask(&doc, [32, 32], &mut small, 32), Err(TvgError::OutputTooSmall { need: 1024, have: 100 }));
+    assert_eq!(
+        r.mask(&doc, [32, 32], &mut small, 32),
+        Err(TvgError::OutputTooSmall {
+            need: 1024,
+            have: 100
+        })
+    );
     let mut out = vec![0u8; 4096];
-    assert_eq!(r.rgba(&doc, [32, 32], &mut out, 64), Err(TvgError::OutputTooSmall { need: 128, have: 64 }));
+    assert_eq!(
+        r.rgba(&doc, [32, 32], &mut out, 64),
+        Err(TvgError::OutputTooSmall {
+            need: 128,
+            have: 64
+        })
+    );
     // A stride wider than a row writes into a part of a bigger image.
     let mut atlas = vec![7u8; 64 * 40];
-    r.mask(&doc, [32, 32], &mut atlas[64 * 4 + 8..], 64).expect("into an atlas");
+    r.mask(&doc, [32, 32], &mut atlas[64 * 4 + 8..], 64)
+        .expect("into an atlas");
     assert_eq!(atlas[0], 7, "outside is untouched");
     assert_eq!(atlas[64 * (4 + 16) + 8 + 16], 255, "the disc's middle");
 }

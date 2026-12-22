@@ -75,7 +75,10 @@ fn pool(ops: &mut Ops<'_>) {
                         assert!(live.iter().all(|(l, _)| l.slot() != h.slot()));
                         let g = h.generation();
                         assert!(g & 1 == 1 && g <= LAST_LIVE, "issued {h:?}");
-                        assert!(dead.iter().all(|d| !p.contains(*d)), "a dead handle revived");
+                        assert!(
+                            dead.iter().all(|d| !p.contains(*d)),
+                            "a dead handle revived"
+                        );
                         live.push((h, v));
                     }
                     Err(back) => {

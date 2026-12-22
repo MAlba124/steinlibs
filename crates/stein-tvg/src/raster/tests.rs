@@ -4,13 +4,17 @@ use crate::flatten::{Lines, Xform};
 const SIZE: [usize; 2] = [16, 16];
 
 fn grids() -> (Vec<f32>, Vec<f32>) {
-    (vec![0.0; (SIZE[0] + 2) * SIZE[1]], vec![0.0; SIZE[0] * SIZE[1]])
+    (
+        vec![0.0; (SIZE[0] + 2) * SIZE[1]],
+        vec![0.0; SIZE[0] * SIZE[1]],
+    )
 }
 
 fn lines(contours: &[&[Point]], width: f32) -> Lines {
     let mut l = Lines::reserve(1024).expect("reserve");
     for c in contours {
-        l.polygon(c, false, width, Xform::new([1.0, 1.0])).expect("ok");
+        l.polygon(c, false, width, Xform::new([1.0, 1.0]))
+            .expect("ok");
     }
     l
 }
@@ -30,8 +34,22 @@ fn square(x0: f32, y0: f32, x1: f32, y1: f32) -> [Point; 4] {
 #[test]
 fn a_square_on_half_pixels_covers_exactly() {
     let (mut acc, mut cover) = grids();
-    let b = fill(&lines(&[&square(2.5, 3.0, 6.5, 7.0)], 0.0), &mut acc, &mut cover, SIZE).expect("drawn");
-    assert_eq!(b, Bbox { x0: 2, y0: 3, x1: 7, y1: 7 });
+    let b = fill(
+        &lines(&[&square(2.5, 3.0, 6.5, 7.0)], 0.0),
+        &mut acc,
+        &mut cover,
+        SIZE,
+    )
+    .expect("drawn");
+    assert_eq!(
+        b,
+        Bbox {
+            x0: 2,
+            y0: 3,
+            x1: 7,
+            y1: 7
+        }
+    );
     assert!((at(&cover, 2, 4) - 0.5).abs() < 1e-5);
     assert!((at(&cover, 4, 4) - 1.0).abs() < 1e-5);
     assert!((at(&cover, 6, 4) - 0.5).abs() < 1e-5);
@@ -55,27 +73,62 @@ fn even_odd_cuts_holes_whichever_way_they_wind() {
 #[test]
 fn a_shape_hanging_off_every_edge_still_covers_what_is_inside() {
     let (mut acc, mut cover) = grids();
-    fill(&lines(&[&square(-5.0, -5.0, 30.0, 30.0)], 0.0), &mut acc, &mut cover, SIZE).expect("drawn");
+    fill(
+        &lines(&[&square(-5.0, -5.0, 30.0, 30.0)], 0.0),
+        &mut acc,
+        &mut cover,
+        SIZE,
+    )
+    .expect("drawn");
     assert!(cover.iter().all(|c| (c - 1.0).abs() < 1e-5));
     let (mut acc, mut cover) = grids();
-    assert!(fill(&lines(&[&square(20.0, 2.0, 30.0, 8.0)], 0.0), &mut acc, &mut cover, SIZE).is_none());
+    assert!(
+        fill(
+            &lines(&[&square(20.0, 2.0, 30.0, 8.0)], 0.0),
+            &mut acc,
+            &mut cover,
+            SIZE
+        )
+        .is_none()
+    );
 }
 
 #[test]
 fn a_stale_grid_does_not_leak_into_the_next_fill() {
     let (mut acc, mut cover) = grids();
-    fill(&lines(&[&square(0.0, 0.0, 16.0, 16.0)], 0.0), &mut acc, &mut cover, SIZE).expect("drawn");
+    fill(
+        &lines(&[&square(0.0, 0.0, 16.0, 16.0)], 0.0),
+        &mut acc,
+        &mut cover,
+        SIZE,
+    )
+    .expect("drawn");
     cover.fill(0.0);
-    fill(&lines(&[&square(4.0, 4.0, 6.0, 6.0)], 0.0), &mut acc, &mut cover, SIZE).expect("drawn");
+    fill(
+        &lines(&[&square(4.0, 4.0, 6.0, 6.0)], 0.0),
+        &mut acc,
+        &mut cover,
+        SIZE,
+    )
+    .expect("drawn");
     assert!((total(&cover) - 4.0).abs() < 1e-4, "{}", total(&cover));
 }
 
 #[test]
 fn capsule_distance_is_exact_on_the_easy_cases() {
     let (a, b) = ([0.0, 0.0], [10.0, 0.0]);
-    assert!((capsule_distance([5.0, 3.0], a, b, 1.0, 1.0) - 2.0).abs() < 1e-5, "beside");
-    assert!((capsule_distance([13.0, 0.0], a, b, 1.0, 1.0) - 2.0).abs() < 1e-5, "past the end");
-    assert!((capsule_distance([5.0, 0.0], a, b, 1.0, 1.0) + 1.0).abs() < 1e-5, "inside");
+    assert!(
+        (capsule_distance([5.0, 3.0], a, b, 1.0, 1.0) - 2.0).abs() < 1e-5,
+        "beside"
+    );
+    assert!(
+        (capsule_distance([13.0, 0.0], a, b, 1.0, 1.0) - 2.0).abs() < 1e-5,
+        "past the end"
+    );
+    assert!(
+        (capsule_distance([5.0, 0.0], a, b, 1.0, 1.0) + 1.0).abs() < 1e-5,
+        "inside"
+    );
     // A cone, radius 1 to 3. Its side's normal leans back by asin(2 / 10),
     // and (5, 10) is beside that side, so the distance is to its line.
     let lean = (2.0f32 / 10.0).asin();
@@ -97,7 +150,11 @@ fn a_line_covers_its_capsule_area() {
     // Coverage from distance treats a curved edge as its tangent, so the
     // round ends cover a little more than their area.
     let want = 24.0 + core::f32::consts::PI * 4.0;
-    assert!((total(&cover) - want).abs() < 0.4, "{} vs {want}", total(&cover));
+    assert!(
+        (total(&cover) - want).abs() < 0.4,
+        "{} vs {want}",
+        total(&cover)
+    );
     // The edge at y 10 runs along a pixel boundary.
     assert_eq!(at(&cover, 8, 9), 1.0);
     assert_eq!(at(&cover, 8, 10), 0.0);
@@ -106,10 +163,17 @@ fn a_line_covers_its_capsule_area() {
 #[test]
 fn overlapping_lines_are_one_shape_not_a_sum() {
     let mut cover = vec![0.0; SIZE[0] * SIZE[1]];
-    let l = lines(&[&[[2.0, 8.0], [14.0, 8.0]], &[[8.0, 2.0], [8.0, 14.0]]], 2.0);
+    let l = lines(
+        &[&[[2.0, 8.0], [14.0, 8.0]], &[[8.0, 2.0], [8.0, 14.0]]],
+        2.0,
+    );
     stroke(&l, &mut cover, SIZE).expect("drawn");
     assert!(cover.iter().all(|c| *c <= 1.0));
     // Two 12 by 2 bars with round ends, less the 2 by 2 crossing counted once.
     let want = 2.0 * (24.0 + core::f32::consts::PI) - 4.0;
-    assert!((total(&cover) - want).abs() < 0.2, "{} vs {want}", total(&cover));
+    assert!(
+        (total(&cover) - want).abs() < 0.2,
+        "{} vs {want}",
+        total(&cover)
+    );
 }

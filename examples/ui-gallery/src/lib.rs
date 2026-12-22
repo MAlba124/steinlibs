@@ -43,7 +43,12 @@ pub mod palette {
     pub const MUTED: u32 = 0xffa1_a1aa;
     pub const ACCENT: u32 = 0xffff_8a4c;
     pub const ARTS: [u32; 6] = [
-        0xff43_38ca, 0xff0f_766e, 0xffc2_410c, 0xff3f_6212, 0xff6d_28d9, 0xffbe_185d,
+        0xff43_38ca,
+        0xff0f_766e,
+        0xffc2_410c,
+        0xff3f_6212,
+        0xff6d_28d9,
+        0xffbe_185d,
     ];
 }
 
@@ -63,7 +68,9 @@ impl fmt::Display for GalleryError {
             GalleryError::Widget(e) => write!(f, "widget: {e:?}"),
             GalleryError::Text(e) => write!(f, "text: {e}"),
             GalleryError::Arena(e) => write!(f, "arena: {e}"),
-            GalleryError::NoFont => write!(f, "no font found, set UI_GALLERY_SANS and UI_GALLERY_MONO"),
+            GalleryError::NoFont => {
+                write!(f, "no font found, set UI_GALLERY_SANS and UI_GALLERY_MONO")
+            }
         }
     }
 }
@@ -106,7 +113,15 @@ pub enum Page {
 }
 
 impl Page {
-    pub const ALL: [Page; 7] = [Page::Shapes, Page::Type, Page::Input, Page::Motion, Page::List, Page::Grid, Page::Layers];
+    pub const ALL: [Page; 7] = [
+        Page::Shapes,
+        Page::Type,
+        Page::Input,
+        Page::Motion,
+        Page::List,
+        Page::Grid,
+        Page::Layers,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -284,7 +299,8 @@ impl Scene for Gallery {
     /// The next whole second while the Input page shows the uptime, so it
     /// ticks without the window building frames in between.
     fn wake_at(&self) -> Option<Instant> {
-        (self.demo.page == Page::Input).then(|| self.started + Duration::from_secs(self.demo.uptime + 1))
+        (self.demo.page == Page::Input)
+            .then(|| self.started + Duration::from_secs(self.demo.uptime + 1))
     }
 
     fn title(&self) -> &str {

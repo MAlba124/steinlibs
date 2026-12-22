@@ -57,7 +57,10 @@ fn run() -> Result<(), RenderError> {
     let mut doc = Doc::reserve(1 << 20)?;
     decode(&bytes, &mut doc)?;
     let size = match plain.get(2).and_then(|s| s.split_once('x')) {
-        Some((w, h)) => [w.parse().map_err(|_| RenderError::Usage)?, h.parse().map_err(|_| RenderError::Usage)?],
+        Some((w, h)) => [
+            w.parse().map_err(|_| RenderError::Usage)?,
+            h.parse().map_err(|_| RenderError::Usage)?,
+        ],
         None => [doc.header.width, doc.header.height],
     };
     let [w, h] = [size[0] as usize, size[1] as usize];
@@ -117,7 +120,11 @@ fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     for b in &out[start..] {
         crc ^= u32::from(*b);
         for _ in 0..8 {
-            crc = if crc & 1 != 0 { 0xedb8_8320 ^ (crc >> 1) } else { crc >> 1 };
+            crc = if crc & 1 != 0 {
+                0xedb8_8320 ^ (crc >> 1)
+            } else {
+                crc >> 1
+            };
         }
     }
     out.extend_from_slice(&(!crc).to_be_bytes());
