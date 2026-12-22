@@ -9,14 +9,21 @@ use rustix::fs::{Mode, OFlags, ResolveFlags};
 use rustix::io::Errno;
 use rustix::net::SocketAddrAny;
 
-use super::slot::{PushMode, Side, Slot, State};
+use super::slot::{Behind, Member, PushMode, Side, Slot, State};
 use super::{
-    BufRingEntry, Cqe, F_BUFFER, F_POSTED, FOREVER, Fd, Groups, Key, Mem, Op, RingFlags, Setup,
+    BufRingEntry, Cqe, F_BUFFER, F_POSTED, FOREVER, Fd, Groups, Key, MAX_SLOTS, Mem, NONE, Op,
+    RingFlags, Setup,
 };
 use crate::error::IoError;
 
-/// User word of the queue's own cancel entries.
+/// User word of the nops that end a chain.
 const OWN: u64 = u64::MAX;
+/// Set on the target's key in the user word of a cancel entry. No slot index has it.
+const CANCEL: u64 = MAX_SLOTS as u64;
+/// Cancels that may miss a chain member after the one before it ended. The submit that
+/// carries the first runs the task work that starts it, so the second finds it. What still
+/// goes missing is a file read or write at the device, which ends on its own.
+const MAX_MISSES: u8 = 3;
 /// Result marking a posted value.
 const POSTED: i32 = i32::MIN;
 /// CQ entries per SQ entry. Multishot posts many.
@@ -35,7 +42,45 @@ pub(super) struct Reap<'q> {
     pub(super) groups: &'q mut Groups,
     pub(super) free: &'q mut u32,
     pub(super) retired: &'q mut u32,
+    /// See [`super::Queue`], cancels to ask again join it.
+    pub(super) behind: &'q mut u32,
     pub(super) draining: bool,
+}
+
+impl Reap<'_> {
+    /// A cancel found nothing to stop. If its target only waits in a chain or just left the
+    /// wait, ask again.
+    #[cold]
+    fn cancel_missed(&mut self, key: Key) {
+        let Some(slot) = self.slots.get_mut(key.slot() as usize) else {
+            return;
+        };
+        if slot.generation != key.generation() || slot.state != State::Flying {
+            return;
+        }
+        match slot.member {
+            Member::Held => slot.member = Member::HeldMissed,
+            Member::Started { misses } if misses < MAX_MISSES => {
+                slot.member = Member::Started { misses: misses + 1 };
+                slot.behind = Behind::Cancel;
+                *self.behind += 1;
+            }
+            _ => {}
+        }
+    }
+
+    /// The member before `next` ended, so the kernel starts `next` or fails it.
+    #[cold]
+    fn start_member(&mut self, next: u32) {
+        let Some(slot) = self.slots.get_mut(next as usize) else {
+            return;
+        };
+        if slot.member == Member::HeldMissed {
+            slot.behind = Behind::Cancel;
+            *self.behind += 1;
+        }
+        slot.member = Member::Started { misses: 0 };
+    }
 }
 
 pub(super) struct Ring {
@@ -144,7 +189,9 @@ impl Ring {
     }
 
     pub(super) fn cancel(&mut self, key: Key) -> Result<(), IoError> {
-        let e = opcode::AsyncCancel::new(key.0).build().user_data(OWN);
+        let e = opcode::AsyncCancel::new(key.0)
+            .build()
+            .user_data(key.0 | CANCEL);
         self.queue(&e)
     }
 
@@ -300,12 +347,18 @@ impl Ring {
                 n += 1;
                 continue;
             }
+            if ud & CANCEL != 0 {
+                if ud != OWN && res == -libc::ENOENT {
+                    at.cancel_missed(Key(ud & !CANCEL));
+                }
+                continue;
+            }
             let key = Key(ud);
             let i = key.slot() as usize;
             let Some(s) = at.slots.get_mut(i) else {
                 continue;
             };
-            if ud == OWN || s.generation != key.generation() || s.state != State::Flying {
+            if s.generation != key.generation() || s.state != State::Flying {
                 continue;
             }
             let more = io_uring::cqueue::more(flags);
@@ -342,8 +395,12 @@ impl Ring {
             }
             // A close is done with its fd whatever `res` says, see `Queue::close`.
             at.groups.ended(&s.op);
+            let next = s.wait_next;
             super::free_slot(at.slots, at.free, at.retired, key.slot());
             freed += 1;
+            if next != NONE {
+                at.start_member(next);
+            }
         }
         (n, freed)
     }

@@ -57,10 +57,12 @@ pub use rustix::fs::{Statx, StatxTimestamp};
 pub use slot::Owned;
 
 use hold::Holds;
-use slot::{Behind, PushMode, Side, Slot, State, Watch};
+use slot::{Behind, Member, PushMode, Side, Slot, State, Watch};
 
 /// No slot, end of a list.
 pub(crate) const NONE: u32 = u32::MAX;
+/// Slots a queue may hold. An index leaves the top bit clear for the ring's cancel tag.
+const MAX_SLOTS: u32 = 1 << 31;
 /// Offset meaning the descriptor's own position.
 pub const POSITION: u64 = u64::MAX;
 /// Dir fd for paths relative to the working directory. `AT_FDCWD`, -100 on Linux and -2
@@ -778,6 +780,9 @@ pub struct Queue {
     /// Slots that may have something waiting behind an open chain, see [`Behind`].
     /// May overcount, a flush counts again.
     behind: u32,
+    /// Slot of the open chain's last member, ring only.
+    #[cfg_attr(not(uring), allow(dead_code))]
+    chain_tail: u32,
     /// Store ring pages handed to groups.
     ring_pages: usize,
     /// In [`Queue::quiesce`], descriptors of discarded completions get closed.
@@ -788,7 +793,8 @@ impl Queue {
     /// Start a queue over `store`. Refuses more slots than a key can name.
     pub fn new(store: Owned, setup: Setup) -> Result<Queue, Refused> {
         let n = store.slots.len();
-        if n == 0 || n >= NONE as usize || store.sides.len() != n || store.timer_heap.len() != n {
+        if n == 0 || n > MAX_SLOTS as usize || store.sides.len() != n || store.timer_heap.len() != n
+        {
             return Err(Refused {
                 store,
                 error: IoError::TooManySlots(n),
@@ -836,6 +842,7 @@ impl Queue {
             chain: Chain::Closed,
             pushes: 0,
             behind: 0,
+            chain_tail: NONE,
             ring_pages: 0,
             draining: false,
         })
@@ -1128,6 +1135,11 @@ impl Queue {
                         r.chain_closed();
                     }
                     self.chain = if link { Chain::Open } else { Chain::Closed };
+                    if linked {
+                        self.slots[self.chain_tail as usize].wait_next = i;
+                        self.slots[i as usize].member = Member::Held;
+                    }
+                    self.chain_tail = i;
                 }
                 pushed
             }
@@ -1338,7 +1350,9 @@ impl Queue {
     /// Request cancellation. The op's own completion reports the outcome. False for stale
     /// keys and for a [`Op::Close`], which always runs, see [`Queue::close`]. While a
     /// [`Queue::link`] chain is open the cancel waits for it to end, and an op still
-    /// waiting behind it never goes out and ends with `ECANCELED`.
+    /// waiting behind it never goes out and ends with `ECANCELED`. A member of a submitted
+    /// chain cannot be stopped before it starts, so its cancel is asked again once the
+    /// member before it ended, by the submit or tick after that completion is reaped.
     pub fn cancel(&mut self, key: Key) -> bool {
         let Some(s) = self.slots.get(key.slot() as usize) else {
             return false;
@@ -1450,6 +1464,7 @@ impl Queue {
                     groups: &mut self.groups,
                     free: &mut self.free,
                     retired: &mut self.retired,
+                    behind: &mut self.behind,
                     draining: self.draining,
                 };
                 let (n, freed) = r.reap(&mut at, out);
@@ -2114,6 +2129,7 @@ impl Groups {
 fn free_slot(slots: &mut [Slot], free: &mut u32, retired: &mut u32, i: u32) {
     let s = &mut slots[i as usize];
     (s.state, s.op, s.behind) = (State::Free, Op::Nop, Behind::None);
+    s.member = Member::Free;
     (s.after_chain, s.void) = (false, false);
     (s.at, s.heap_pos) = (None, NONE);
     s.generation = s.generation.wrapping_add(1);

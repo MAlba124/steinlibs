@@ -38,9 +38,24 @@ pub(super) enum Behind {
     None,
     /// The op itself has not gone out.
     Op,
-    /// The op went out, its cancel has not.
+    /// The op went out, its cancel has not, or has to again, see [`Member`].
     #[cfg(uring)]
     Cancel,
+}
+
+/// Where a member of a ring chain stands. The kernel finds a member to cancel only once it
+/// started, so a cancel that missed one still held goes out again when it starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(uring), allow(dead_code))]
+pub(super) enum Member {
+    /// In no chain, or the first of one.
+    Free,
+    /// Waits for the member before it to end.
+    Held,
+    /// As `Held`, and a cancel has missed it.
+    HeldMissed,
+    /// The member before it ended. Counts the cancels that missed it since.
+    Started { misses: u8 },
 }
 
 /// Structures the kernel reads by address.
@@ -94,7 +109,7 @@ pub(super) struct Slot {
     pub(super) next: u32,
     /// Retry list, readiness only. Apart from `next` since a slot may be on both.
     pub(super) retry_next: u32,
-    /// Per-descriptor wait list, readiness only.
+    /// Per-descriptor wait list on readiness, the next member of its chain on the ring.
     pub(super) wait_next: u32,
     /// Readiness completion result and flags.
     pub(super) res: i32,
@@ -109,8 +124,10 @@ pub(super) struct Slot {
     pub(super) whole: bool,
     /// A close behind a ring chain, pushed as a nop. Its fd closes when the nop lands.
     pub(super) after_chain: bool,
-    /// Waits for an open chain to close, ring only.
+    /// Waits for an open chain to close, or a cancel to ask again, ring only.
     pub(super) behind: Behind,
+    /// Ring only.
+    pub(super) member: Member,
     /// Cancelled before it went out, so a nop goes in its place and it ends with `ECANCELED`.
     pub(super) void: bool,
     /// Submission mode requested by the caller.
@@ -137,6 +154,7 @@ impl Slot {
             whole: false,
             after_chain: false,
             behind: Behind::None,
+            member: Member::Free,
             void: false,
             mode: PushMode::Normal,
         }

@@ -910,6 +910,36 @@ fn check_a_shut_datagram_socket_does_not_spin(back: Backend) {
     }
 }
 
+/// A close of a descriptor that a waiting chain member names runs once the chain got there.
+fn check_a_close_behind_a_waiting_chain_member_runs(back: Backend) {
+    use std::os::unix::net::UnixStream;
+    driver!(io, back, ops = 16, bufs = 16, size = 256);
+    let free = io.available();
+    let (head, mut head_peer) = UnixStream::pair().expect("pair");
+    let (tail, mut tail_peer) = UnixStream::pair().expect("pair");
+    for stream in [&head, &tail] {
+        stream.set_nonblocking(true).expect("nonblocking");
+    }
+    tail_peer.set_nonblocking(true).expect("nonblocking");
+    let (head, tail) = (io.own(head.into()), io.own(tail.into()));
+    io.chain();
+    let head_id = io.recv(head, false).expect("head");
+    io.recv(tail, false).expect("tail");
+    io.tick(Some(Duration::from_millis(5))).expect("tick");
+    assert!(io.close(tail));
+    io.tick(Some(Duration::from_millis(5))).expect("tick");
+    head_peer.write_all(b"go").expect("write");
+    let done = pump(&mut io).expect("head");
+    assert_eq!((done.op, done.result), (head_id, Ok(2)), "{back:?}");
+    io.release(done.buf.expect("buffer"));
+    let start = Instant::now();
+    while !matches!(tail_peer.read(&mut [0u8; 1]), Ok(0)) {
+        assert!(start.elapsed() < LIMIT, "{back:?} the close never ran");
+        io.tick(Some(Duration::from_millis(5))).expect("tick");
+    }
+    assert_eq!(io.available(), free, "{back:?} lost a buffer");
+}
+
 macro_rules! both {
     ($($(#[$m:meta])* $name:ident => $check:ident,)*) => {$(
         $(#[$m])*
@@ -925,6 +955,7 @@ macro_rules! both {
 both! {
     an_empty_datagram_leaves_a_repeating_receive_armed => check_an_empty_datagram_leaves_a_repeating_receive_armed,
     a_shut_datagram_socket_does_not_spin => check_a_shut_datagram_socket_does_not_spin,
+    a_close_behind_a_waiting_chain_member_runs => check_a_close_behind_a_waiting_chain_member_runs,
     socket_options_are_set => check_socket_options_are_set,
     linked_options_run_in_order => check_linked_options_run_in_order,
     a_sized_receive_takes_exactly_its_length => check_a_sized_receive_takes_exactly_its_length,
