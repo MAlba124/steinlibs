@@ -342,3 +342,37 @@ fn existing_mailbox_and_buffered_values_survive_transient_full_queue_rearm() {
     let expected: Vec<u64> = (0..=100u64).collect();
     assert_eq!(received, expected);
 }
+
+/// A deferred poll goes out again on a flush, or when the caller asks for the waker or
+/// mailbox again, not only on a tick. A caller that waits on the fd itself never ticks first.
+#[test]
+fn deferred_polls_rearm_without_a_tick() {
+    let again: [fn(&mut Io); 2] = [
+        |io| io.flush().expect("flush"),
+        |io| {
+            drop(io.waker().expect("waker"));
+            drop(io.mailbox().expect("mailbox"));
+        },
+    ];
+    for back in backends() {
+        for rearm in again {
+            driver!(io, back, ops = 4, bufs = 4, size = 64);
+            let waker = io.waker().expect("waker");
+            drop(io.mailbox().expect("mailbox"));
+            waker.wake();
+            let entry = intercept(&mut io, WAKE);
+            let fillers = fill_queue(&mut io);
+            io.complete(&entry);
+            empty_queue(&mut io, fillers);
+            while io.next_completion().is_some() {}
+            assert!(io.wake_rearm, "{back:?} was not deferred");
+            // As a mailbox poll refused by the same full queue would leave it.
+            io.mail_rearm = io.mail.is_some();
+            rearm(&mut io);
+            assert!(!io.wake_rearm && !io.mail_rearm, "{back:?} still deferred");
+            waker.wake();
+            let done = pump(&mut io).expect("the wake");
+            assert_eq!((done.kind, done.result), (Kind::Wake, Ok(0)), "{back:?}");
+        }
+    }
+}
