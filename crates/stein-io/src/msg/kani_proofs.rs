@@ -75,55 +75,69 @@ fn msg_controls_monotonic_and_bounded() {
     assert!(iter.room.is_empty());
 }
 
+/// The `u32` of the header at `at`.
+fn header_word(raw: &[u8], at: usize) -> u32 {
+    u32::from_ne_bytes([raw[at], raw[at + 1], raw[at + 2], raw[at + 3]])
+}
+
+/// A buffer parses exactly if its payload can start in it, and every field is where the
+/// header says. `raw` is longer than `head`.
+fn check_parsed(raw: &[u8], len: usize, head: usize, parsed: Option<Msg<'_>>) {
+    assert!(parsed.is_some() == (len >= head));
+    let Some(parsed) = parsed else { return };
+    let stated = header_word(raw, 8) as usize;
+    assert!(parsed.payload.as_ptr() == raw[head..].as_ptr());
+    assert!(parsed.payload.len() == stated.min(len - head));
+    assert!(parsed.flags == header_word(raw, 12));
+
+    let control_len = (header_word(raw, 4) as usize).min(CONTROL_ROOM);
+    let room = &raw[head - CONTROL_ROOM..][..control_len];
+    assert!(parsed.controls.room.as_ptr() == room.as_ptr());
+    assert!(parsed.controls.room.len() == room.len());
+    // By place, not byte by byte.
+    let place = |control: Control<'_>| {
+        let Control { level, kind, data } = control;
+        (level, kind, data.as_ptr(), data.len())
+    };
+    assert!(parsed.control.map(place) == first(room).map(place));
+    kani::cover!(!parsed.payload.is_empty() && parsed.control.is_some());
+}
+
 #[kani::proof]
 #[kani::unwind(10)]
-fn msg_parse_no_panic_and_slices_in_bounds() {
+fn msg_parse_returns_what_the_header_says() {
     let raw: [u8; HEAD + 16] = kani::any();
     let len: usize = kani::any();
     kani::assume(len <= raw.len());
-
-    let slice = &raw[..len];
-    let base = slice.as_ptr() as usize;
-    let end = base + slice.len();
-
-    if let Some(parsed) = parse(slice) {
+    let parsed = parse(&raw[..len]);
+    check_parsed(&raw, len, HEAD, parsed);
+    if let Some(parsed) = parsed {
         assert!(parsed.from.is_none());
-        let pay_ptr = parsed.payload.as_ptr() as usize;
-        let pay_end = pay_ptr + parsed.payload.len();
-        assert!(pay_ptr >= base && pay_end <= end);
-        assert!(payload_len(slice) == Some(parsed.payload.len() as u32));
-
-        let mut iter = parsed.controls;
-        while let Some(ctrl) = iter.next() {
-            let data_ptr = ctrl.data.as_ptr() as usize;
-            let data_end = data_ptr + ctrl.data.len();
-            assert!(data_ptr >= base && data_end <= end);
-        }
+        assert!(payload_len(&raw[..len]) == Some(parsed.payload.len() as u32));
     }
 }
 
 #[kani::proof]
 #[kani::unwind(10)]
-fn msg_parse_named_no_panic_and_slices_in_bounds() {
+fn msg_parse_named_returns_what_the_header_says() {
     let raw: [u8; HEAD_NAMED + 16] = kani::any();
     let len: usize = kani::any();
     kani::assume(len <= raw.len());
-
-    let slice = &raw[..len];
-    let base = slice.as_ptr() as usize;
-    let end = base + slice.len();
-
-    if let Some(parsed) = parse_named(slice) {
-        let pay_ptr = parsed.payload.as_ptr() as usize;
-        let pay_end = pay_ptr + parsed.payload.len();
-        assert!(pay_ptr >= base && pay_end <= end);
-        assert!(payload_len_at(slice, HEAD_NAMED) == Some(parsed.payload.len() as u32));
-
-        let mut iter = parsed.controls;
-        while let Some(ctrl) = iter.next() {
-            let data_ptr = ctrl.data.as_ptr() as usize;
-            let data_end = data_ptr + ctrl.data.len();
-            assert!(data_ptr >= base && data_end <= end);
+    let parsed = parse_named(&raw[..len]);
+    check_parsed(&raw, len, HEAD_NAMED, parsed);
+    if let Some(parsed) = parsed {
+        // An IPv4 name, spelled out here. Others only have to agree on the family.
+        let name = &raw[OUT_LEN..];
+        let name_len = (header_word(&raw, 0) as usize).min(NAME_ROOM);
+        let family = i32::from(u16::from_ne_bytes([name[0], name[1]]));
+        if name_len >= 8 && family == libc::AF_INET {
+            let port = u16::from_be_bytes([name[2], name[3]]);
+            let ip = [name[4], name[5], name[6], name[7]];
+            assert!(parsed.from == Some(SocketAddr::from((ip, port))));
         }
+        if name_len == 0 || (family != libc::AF_INET && family != libc::AF_INET6) {
+            assert!(parsed.from.is_none());
+        }
+        kani::cover!(parsed.from.is_some());
     }
 }
