@@ -3,6 +3,32 @@
 use super::*;
 use crate::msg;
 
+/// Where a send or write stands after a completion.
+enum Sent {
+    /// Over, with the count or the error.
+    Ended(Result<u32, Errno>),
+    /// This many bytes went, the rest has to be submitted.
+    Short(u32),
+}
+
+/// Add `res` to what `op` sent before. One stopped after some bytes went ends with their
+/// count, as the peer has them.
+fn sent_so_far(op: &Op, stopping: bool, res: i32) -> Sent {
+    if res < 0 {
+        let error = Errno::from_raw_os_error(-res);
+        let halted = stopping && matches!(error, Errno::CANCELED | Errno::INTR);
+        return Sent::Ended(match halted && op.sent > 0 {
+            true => Ok(op.sent),
+            false => Err(error),
+        });
+    }
+    let sent = op.sent + res as u32;
+    match sent >= op.len || res == 0 || stopping {
+        true => Sent::Ended(Ok(sent)),
+        false => Sent::Short(sent),
+    }
+}
+
 impl Io {
     /// The socket is driver-owned and named by the completion's [`Completion::fd`], or by
     /// [`Io::op_fd`] while the connect is in flight.
@@ -245,7 +271,8 @@ impl Io {
 
     /// Driver owns and releases `buf` from here, caller must not, whatever this returns.
     /// An error frees it, but [`IoError::NotHeld`] when the caller does not hold it.
-    /// Short writes are continued. A `len` past the buffer size is [`IoError::TooLong`].
+    /// Short writes are continued, so a count below `len` means [`Io::stop`] ended it early.
+    /// A `len` past the buffer size is [`IoError::TooLong`].
     pub fn send(&mut self, fd: RawFd, buf: BufId, len: u32) -> Result<OpId, IoError> {
         self.call(|io| io.send_in(fd, buf, len))
     }
@@ -261,19 +288,13 @@ impl Io {
     }
 
     pub(super) fn done_send(&mut self, id: OpId, op: Op, stopping: bool, res: i32) {
+        let sent = match sent_so_far(&op, stopping, res) {
+            Sent::Ended(result) => return self.retire(id, result, None),
+            Sent::Short(sent) => sent,
+        };
         let Some((bid, offset)) = self.ops.arena_buf(id) else {
             return;
         };
-        if res < 0 {
-            return self.retire(id, Err(Errno::from_raw_os_error(-res)), None);
-        }
-        let sent = op.sent + res as u32;
-        if sent >= op.len || res == 0 {
-            return self.retire(id, Ok(sent), None);
-        }
-        if stopping {
-            return self.retire(id, Err(Errno::CANCELED), None);
-        }
         // Short write, submit the rest under the same id.
         self.ops.set_sent(id, sent);
         let mem = self.buffer(bid, sent, op.len - sent);
@@ -298,7 +319,8 @@ impl Io {
 
     /// Send `len` bytes of `data` from `at`, read where they lie, no copy into the arena and
     /// no buffer's size limit. The driver holds `data` until the last completion, or after a
-    /// cancel until the kernel lets go. Short writes are continued. Up to 4 GiB.
+    /// cancel until the kernel lets go. Short writes are continued, as for [`Io::send`]. Up
+    /// to 4 GiB.
     pub fn send_shared(
         &mut self,
         fd: RawFd,
@@ -334,16 +356,10 @@ impl Io {
     }
 
     pub(super) fn done_send_shared(&mut self, id: OpId, op: Op, stopping: bool, res: i32) {
-        if res < 0 {
-            return self.retire(id, Err(Errno::from_raw_os_error(-res)), None);
-        }
-        let sent = op.sent + res as u32;
-        if sent >= op.len || res == 0 {
-            return self.retire(id, Ok(sent), None);
-        }
-        if stopping {
-            return self.retire(id, Err(Errno::CANCELED), None);
-        }
+        let sent = match sent_so_far(&op, stopping, res) {
+            Sent::Ended(result) => return self.retire(id, result, None),
+            Sent::Short(sent) => sent,
+        };
         // Short write, the rest under the same id from the same memory.
         let Some(mem) = self.ops.advance_send_shared(id, sent, op.len - sent) else {
             return self.retire(id, Ok(sent), None);
@@ -697,7 +713,9 @@ impl Io {
     /// End an armed op without dropping in-flight completions, unlike [`Io::cancel`].
     /// True means exactly one final completion follows the deliveries already made,
     /// `ECANCELED` unless it ended on its own. A repeating op whose entry completed before
-    /// the stop reached it delivers that and is not armed again.
+    /// the stop reached it delivers that and is not armed again. A send, write or
+    /// [`Io::recv_into`] that moved some of its bytes ends with their count. On a ring an op
+    /// waiting in an [`Io::chain`] ends only after the one before it did.
     pub fn stop(&mut self, id: OpId) -> bool {
         match self.ops.get(id) {
             Some(SlotState::WaitingRearm { .. }) => {

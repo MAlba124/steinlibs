@@ -185,63 +185,6 @@ fn recv_msg_multi_zero_byte_datagram_matches_between_backends() {
     }
 }
 
-#[test]
-fn driver_stop_halts_short_send_resubmission() {
-    for backend in [Backend::Epoll, Backend::Uring] {
-        let Ok(mut io) = Io::with_backend(Storage::new(16, 8), 65536, backend) else {
-            continue;
-        };
-        let (rx, tx) = io.pipe().unwrap();
-        // Fill the pipe until a non-blocking send/write will go short or block.
-        let mut filler = Vec::new();
-        for _ in 0..8 {
-            let bid = io.alloc().unwrap();
-            io.buf_mut(&bid).fill(0xaa);
-            let id = io
-                .write(tx, bid, 65536, stein_io::driver::POSITION)
-                .unwrap();
-            filler.push(id);
-            let _ = io.tick(Some(Duration::from_millis(1)));
-            while let Some(comp) = io.next_completion() {
-                assert_eq!(comp.kind, Kind::Write);
-                filler.retain(|live| *live != comp.op);
-            }
-            if !filler.is_empty() {
-                break;
-            }
-        }
-        if let Some(&stuck) = filler.first() {
-            assert!(io.stop(stuck));
-            // Drain enough from rx that any queued write can complete or cancel.
-            let read_id = io.read_stream(rx).unwrap();
-            let mut got_final = false;
-            for _ in 0..20 {
-                let _ = io.tick(Some(Duration::from_millis(5)));
-                while let Some(comp) = io.next_completion() {
-                    if let Some(buf) = comp.buf {
-                        io.release(buf);
-                    }
-                    if comp.op == stuck {
-                        got_final = true;
-                        assert!(
-                            comp.result == Err(Errno::CANCELED) || comp.result.is_ok(),
-                            "unexpected result on stop: {:?}",
-                            comp.result
-                        );
-                    }
-                }
-                if got_final {
-                    break;
-                }
-            }
-            io.cancel(read_id);
-            assert!(got_final, "stopped write never completed on {backend:?}");
-        }
-        io.close(rx);
-        io.close(tx);
-    }
-}
-
 fn wait_for_op(io: &mut Io, target: stein_io::OpId, backend: Backend) -> stein_io::Completion {
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     loop {

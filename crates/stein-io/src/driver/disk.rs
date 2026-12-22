@@ -198,7 +198,8 @@ impl Io {
     }
 
     /// Write at `offset`, or the fd position for [`POSITION`]. Driver owns `buf` as for
-    /// [`Io::send`]. Short writes are continued, so completion means all of `len` went out.
+    /// [`Io::send`]. Short writes are continued, so success means all of `len` went out, or
+    /// less once [`Io::stop`] ended it.
     pub fn write(&mut self, fd: RawFd, buf: BufId, len: u32, offset: u64) -> Result<OpId, IoError> {
         self.call(|io| io.write_in(fd, buf, len, offset))
     }
