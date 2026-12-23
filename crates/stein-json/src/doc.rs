@@ -103,37 +103,48 @@ impl<'a> Doc<'a> {
     /// written, or `None` when `i` is not an array, an element is not a
     /// whole number that fits, or `out` is too short.
     pub fn u32s_into(&self, i: u32, out: &mut [u32]) -> Option<usize> {
-        if self.kind(i) != Some(Kind::Array) {
-            return None;
-        }
-        let mut written = 0;
-        for child in self.children(i) {
-            let node = self.node(child)?;
-            if node.kind != Kind::Number {
-                return None;
-            }
-            *out.get_mut(written)? = digits(node.span.of(self.src))?;
-            written += 1;
-        }
-        Some(written)
+        let mut slots = out.iter_mut();
+        self.each_u32(i, |value| {
+            *slots.next()? = value;
+            Some(())
+        })
     }
 
     /// [`Doc::u32s_into`] into a vector, which replaces its contents. On
     /// `None` the vector holds the elements decoded before the trouble.
+    ///
+    /// Once an element decodes, room for every node under the array is
+    /// reserved at once, a quarter of what those nodes take.
     #[cfg(feature = "alloc")]
     pub fn u32s(&self, i: u32, out: &mut alloc::vec::Vec<u32>) -> Option<usize> {
         out.clear();
+        let most = self.node(i)?.end.saturating_sub(i + 1) as usize;
+        self.each_u32(i, |value| {
+            if out.len() == out.capacity() {
+                out.reserve(most - out.len());
+            }
+            out.push(value);
+            Some(())
+        })
+    }
+
+    /// `store` every element of array `i` in order. How many, or `None` at
+    /// the first that is not a `u32` or that `store` refuses.
+    #[inline(always)]
+    fn each_u32(&self, i: u32, mut store: impl FnMut(u32) -> Option<()>) -> Option<usize> {
         if self.kind(i) != Some(Kind::Array) {
             return None;
         }
+        let mut stored = 0;
         for child in self.children(i) {
             let node = self.node(child)?;
             if node.kind != Kind::Number {
                 return None;
             }
-            out.push(digits(node.span.of(self.src))?);
+            store(digits(node.span.of(self.src))?)?;
+            stored += 1;
         }
-        Some(out.len())
+        Some(stored)
     }
 
     /// The whole encoding of a value as written, a string with its quotes.

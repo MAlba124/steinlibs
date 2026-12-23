@@ -79,6 +79,23 @@ fn tokens(c: &mut Criterion) {
     g.throughput(Throughput::Bytes(src.len() as u64));
     g.bench_function("u32s", |b| b.iter(|| doc.u32s(black_box(data), &mut out)));
     g.finish();
+    // Short arrays into a new vector each, as ranges and token deltas come.
+    let mut g = c.benchmark_group("u32s_cold");
+    for count in [5usize, 50, 1000] {
+        let src = format!("[{}7]", "7,".repeat(count - 1));
+        let Ok(doc) = parse_vec(src.as_bytes(), &mut nodes) else {
+            return;
+        };
+        g.throughput(Throughput::Elements(count as u64));
+        g.bench_function(format!("{count}"), |b| {
+            b.iter(|| {
+                let mut fresh = Vec::new();
+                doc.u32s(black_box(ROOT), &mut fresh);
+                fresh
+            })
+        });
+    }
+    g.finish();
 }
 
 fn writing(c: &mut Criterion) {

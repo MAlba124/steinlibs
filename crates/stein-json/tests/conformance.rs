@@ -412,7 +412,7 @@ fn doc_readers_numbers_escaped_keys_and_raw_roundtrip() {
 
 #[test]
 #[cfg(feature = "alloc")]
-fn doc_u32s_does_not_preallocate_for_hostile_nested_array() {
+fn doc_u32s_reserves_once_and_only_after_a_number() {
     let mut src = String::from("[null,[");
     for idx in 0..5000 {
         if idx > 0 {
@@ -428,6 +428,15 @@ fn doc_u32s_does_not_preallocate_for_hostile_nested_array() {
     assert_eq!(doc.u32s(ROOT, &mut out), None);
     assert!(out.is_empty());
     assert_eq!(out.capacity(), 0);
+
+    let inner = doc.index(ROOT, 1).unwrap();
+    assert_eq!(doc.u32s(inner, &mut out), Some(5000));
+    assert_eq!(out.capacity(), 5000, "grew more than once");
+    src.insert_str(src.len() - 2, ",null");
+    let doc = stein_json::parse_vec(src.as_bytes(), &mut nodes).unwrap();
+    let mut late = Vec::new();
+    assert_eq!(doc.u32s(doc.index(ROOT, 1).unwrap(), &mut late), None);
+    assert_eq!((late.len(), late.capacity()), (5000, 5001));
 }
 
 #[test]
