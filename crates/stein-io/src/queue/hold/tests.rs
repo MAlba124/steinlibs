@@ -70,11 +70,14 @@ fn it_matches_a_plain_list() {
     for entries in [1u16, 2, 8, 64] {
         let mut h = holds(entries);
         let mut model: Vec<u16> = Vec::new();
-        let rounds = if cfg!(miri) { 200 } else { 20_000 };
+        let mut removed = 0;
+        let rounds = if cfg!(miri) { 1_000 } else { 20_000 };
+        // Half as many bids again as fit, so most removes hit whatever the size.
+        let bids = u64::from(entries) + u64::from(entries).div_ceil(2);
         for _ in 0..rounds {
             let r = next();
             // Bids clustered so they collide in the table.
-            let bid = ((r >> 8) % 96) as u16 * 64;
+            let bid = ((r >> 8) % bids) as u16 * 64;
             if r & 1 == 0 && model.len() < entries as usize {
                 let fresh = !model.contains(&bid);
                 assert_eq!(h.insert(bid, bid as usize + 1, 1), fresh);
@@ -86,10 +89,12 @@ fn it_matches_a_plain_list() {
                 assert_eq!(h.remove(bid), had.is_some());
                 if let Some(i) = had {
                     model.swap_remove(i);
+                    removed += 1;
                 }
             }
             assert_eq!(h.len(), model.len());
         }
+        assert!(removed > rounds / 8, "only {removed} removes hit");
         for b in &model {
             let at = *b as usize + 1;
             assert!(h.hit(at, at + 1).is_some(), "bid {b} lost");
