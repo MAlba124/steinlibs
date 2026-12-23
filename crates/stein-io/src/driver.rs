@@ -519,14 +519,9 @@ impl Io {
     }
 
     /// Cursor walk since cancel removes from the pool being walked. An fd past `fd_counts`
-    /// has uncounted ops, so it is walked too.
+    /// has uncounted ops, so it is walked too, else the walk ends with the last one.
     fn cancel_ops_on(&mut self, fd: RawFd) {
-        if fd < 0
-            || self
-                .fd_counts
-                .get(fd as usize)
-                .is_some_and(|counts| counts.live == 0)
-        {
+        if fd < 0 || self.has_no_ops(fd) {
             return;
         }
         let mut slot = 0;
@@ -542,8 +537,18 @@ impl Io {
             };
             if names_fd {
                 self.cancel(id);
+                if self.has_no_ops(fd) {
+                    return;
+                }
             }
         }
+    }
+
+    /// `fd` is counted and no live op names it.
+    fn has_no_ops(&self, fd: RawFd) -> bool {
+        self.fd_counts
+            .get(fd as usize)
+            .is_some_and(|counts| counts.live == 0)
     }
 
     /// Lend a caller's buffer to an op, refused for one of another driver.
