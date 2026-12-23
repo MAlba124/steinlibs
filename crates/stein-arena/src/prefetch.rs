@@ -4,11 +4,12 @@
 #[inline(always)]
 pub fn prefetch<T>(slice: &[T], index: usize) {
     let ptr = slice.as_ptr().wrapping_add(index).cast::<i8>();
-    #[cfg(all(not(miri), target_arch = "x86_64"))]
+    #[cfg(target_arch = "x86_64")]
     // SAFETY: a hint, touches no memory and never faults. SSE is x86_64 baseline.
     unsafe {
         core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(ptr);
     }
+    // Miri has no inline asm.
     #[cfg(all(not(miri), target_arch = "aarch64"))]
     // SAFETY: PRFM is a hint, touches no memory or flags and never faults.
     unsafe {
@@ -18,7 +19,7 @@ pub fn prefetch<T>(slice: &[T], index: usize) {
             options(nostack, preserves_flags, readonly),
         );
     }
-    #[cfg(any(miri, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    #[cfg(not(any(target_arch = "x86_64", all(not(miri), target_arch = "aarch64"))))]
     let _ = ptr;
 }
 
@@ -26,8 +27,9 @@ pub fn prefetch<T>(slice: &[T], index: usize) {
 mod tests {
     use super::*;
 
+    /// Only that no index faults. The hint itself has no visible effect.
     #[test]
-    fn any_index_is_harmless() {
+    fn any_index_is_safe() {
         let values = vec![7u32; 1000];
         prefetch(&values, 0);
         prefetch(&values, 999);
