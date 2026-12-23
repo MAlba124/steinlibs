@@ -1,22 +1,24 @@
 //! `cargo xtask check` runs what a change must pass, cheapest first: comments in plain
 //! ASCII but for diagrams, rustfmt, clippy and rustdoc with warnings as errors, a lockfile that is up to date,
 //! the tests (nextest when it is installed, the doctests through cargo test since nextest
-//! runs none), a build of every fuzz target when cargo-fuzz is installed, and what Miri can
-//! run of the crates with raw memory when it is installed. Every feature is on, so the h3
-//! client and the json oracle are checked too. stein-json is also built without its default
+//! runs none), a build of every fuzz target when cargo-fuzz is installed, what Miri can run
+//! of the crates with raw memory when it is installed, and stein-io's proofs when Kani is.
+//! Every feature is on, so the h3 client and the json oracle are checked too. stein-json is also built without its default
 //! features for a target with no standard library, when that target is installed.
 
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
 
 #[derive(Debug)]
 enum XtaskError {
     Usage,
     Spawn(String, std::io::Error),
     Failed(String),
+    Unreached(String),
     Read(PathBuf, std::io::Error),
     NonAscii(Vec<String>),
 }
@@ -27,6 +29,9 @@ impl fmt::Display for XtaskError {
             XtaskError::Usage => write!(f, "usage: cargo xtask check"),
             XtaskError::Spawn(step, e) => write!(f, "{step} did not start, {e}"),
             XtaskError::Failed(step) => write!(f, "{step} failed"),
+            XtaskError::Unreached(step) => {
+                write!(f, "{step} passed without reaching every cover")
+            }
             XtaskError::Read(path, e) => write!(f, "{} {e}", path.display()),
             XtaskError::NonAscii(at) => {
                 write!(
@@ -101,6 +106,7 @@ fn check() -> Result<(), XtaskError> {
         eprintln!("xtask: fuzz build skipped, cargo-fuzz is not installed");
     }
     miri(&root)?;
+    kani(&root)?;
     eprintln!("xtask: all checks passed");
     Ok(())
 }
@@ -131,6 +137,58 @@ fn miri(root: &Path) -> Result<(), XtaskError> {
     cargo(root, "miri stein-io", &lib, None)?;
     let pure = [&test[..], &["stein-io", "--test", "miri_pure"]].concat();
     cargo(root, "miri stein-io miri_pure", &pure, None)
+}
+
+/// Harnesses at once. Each solver takes up to a few gigabytes.
+const KANI_JOBS: &str = "4";
+
+/// stein-io's proofs. Nothing else compiles them, so they break unseen otherwise.
+fn kani(root: &Path) -> Result<(), XtaskError> {
+    if !installed(root, "kani") {
+        eprintln!("xtask: kani skipped, it is not installed");
+        return Ok(());
+    }
+    let step = "kani stein-io";
+    eprintln!("xtask: {step}");
+    let args = ["kani", "-p", "stein-io", "--all-features"];
+    let mut child = Command::new(cargo_bin())
+        .args(args)
+        .args(["--output-format", "terse", "-j", KANI_JOBS])
+        .current_dir(root)
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| XtaskError::Spawn(step.into(), e))?;
+    let mut unreached = false;
+    if let Some(out) = child.stdout.take() {
+        for line in BufReader::new(out).lines().map_while(Result::ok) {
+            unreached |= has_unreached_cover(&line);
+            println!("{line}");
+        }
+    }
+    let status = child
+        .wait()
+        .map_err(|e| XtaskError::Spawn(step.into(), e))?;
+    match (status.success(), unreached) {
+        (true, false) => Ok(()),
+        (true, true) => Err(XtaskError::Unreached(step.into())),
+        (false, _) => Err(XtaskError::Failed(step.into())),
+    }
+}
+
+/// Whether Kani's summary line reports a cover it could not reach, as in
+/// `** 1 of 2 cover properties satisfied`. Kani itself calls that a success.
+fn has_unreached_cover(line: &str) -> bool {
+    let Some(counts) = line
+        .trim()
+        .strip_prefix("** ")
+        .and_then(|rest| rest.split_once(" cover properties satisfied"))
+    else {
+        return false;
+    };
+    match counts.0.split_once(" of ") {
+        Some((reached, all)) => reached != all,
+        None => true,
+    }
 }
 
 /// A target with no standard library, so a `std` that slips into a no_std build fails to build.
@@ -249,7 +307,23 @@ fn ascii(root: &Path, dir: &Path, bad: &mut Vec<String>) -> Result<(), XtaskErro
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
-    use super::{allowed, ascii};
+    use super::{allowed, ascii, has_unreached_cover};
+
+    #[test]
+    fn a_cover_that_was_not_reached_is_seen() {
+        for (line, unreached) in [
+            (" ** 2 of 2 cover properties satisfied", false),
+            (" ** 1 of 2 cover properties satisfied", true),
+            (" ** 0 of 1 cover properties satisfied", true),
+            (" ** 0 of 12 failed (3 unreachable)", false),
+            ("VERIFICATION:- SUCCESSFUL", false),
+        ] {
+            assert_eq!(has_unreached_cover(line), unreached, "{line}");
+        }
+        // With the rest of the line changed, the counts still decide.
+        let worded = " ** 1 of 2 cover properties satisfied (1 unreachable)";
+        assert!(has_unreached_cover(worded));
+    }
 
     #[test]
     fn diagrams_pass_and_other_characters_do_not() {

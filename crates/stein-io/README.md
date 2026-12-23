@@ -64,6 +64,14 @@ Dropping a `Queue` or an `Io` with operations in flight cancels them and waits u
 seconds for the kernel to let go. If it does not, the memory it may still touch is leaked
 on purpose rather than freed.
 
+## Proofs
+
+The buffer pool, the message layout, the group holds and the driver's op table have Kani
+proofs, in the `kani_proofs.rs` next to each. With `cargo install --locked kani-verifier`
+and `cargo kani setup` done once, `cargo kani -p stein-io --all-features` runs them, and so
+does `cargo xtask check` when Kani is there. Written with Kani 0.68, they take about five
+minutes on four cores and up to a few gigabytes each. No other build compiles them.
+
 ## Design choices
 
 These are deliberate, and each has a cost the user should know about.
