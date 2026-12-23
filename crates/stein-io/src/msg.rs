@@ -106,10 +106,9 @@ impl<'a> Iterator for Controls<'a> {
             self.room = &[];
             return None;
         };
-        let step = CMSG_HDR
-            .checked_add(c.data.len())
-            .and_then(|total| total.checked_next_multiple_of(CMSG_ALIGN));
-        self.room = step.and_then(|step| self.room.get(step..)).unwrap_or(&[]);
+        // Header and data lie in `room`, so neither step overflows.
+        let step = (CMSG_HDR + c.data.len()).next_multiple_of(CMSG_ALIGN);
+        self.room = self.room.get(step..).unwrap_or(&[]);
         Some(c)
     }
 }
@@ -181,9 +180,11 @@ pub fn first(room: &[u8]) -> Option<Control<'_>> {
 /// Write one control message into `room`. Returns the [`CMSG_ALIGN`] padded
 /// `msg_controllen`, `None` if it does not fit.
 pub fn encode(room: &mut [u8], c: Control<'_>) -> Option<usize> {
-    let len = CMSG_HDR.checked_add(c.data.len())?;
+    // A slice is at most `isize::MAX` long, so neither sum overflows.
+    let len = CMSG_HDR + c.data.len();
+    let padded = len.next_multiple_of(CMSG_ALIGN);
+    // `cmsg_len` is 32 bits on Apple targets.
     let raw_len = CmsgLen::try_from(len).ok()?;
-    let padded = len.checked_next_multiple_of(CMSG_ALIGN)?;
     let at = LEN;
     room.get_mut(..padded)?.fill(0);
     room[..at].copy_from_slice(&raw_len.to_ne_bytes());
