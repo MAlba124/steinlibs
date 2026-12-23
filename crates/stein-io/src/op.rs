@@ -78,12 +78,14 @@ pub enum Kind {
     Ready,
     /// Put a value into another driver's completion queue.
     Post,
-    /// A posted value. No operation behind it, read with [`Completion::value`].
+    /// A posted value. No operation behind it, read with [`Completion::value`]. An `Err` one
+    /// means the mailbox is gone, and new ones come from [`crate::Io::mailbox`].
     Msg,
     /// From caller memory the driver holds until the last completion. Short writes are
     /// resubmitted.
     SendShared,
     /// [`crate::Waker::wake`] was called, once or more since the last. No operation behind it.
+    /// An `Err` means every waker is dead, and new ones come from [`crate::Io::waker`].
     Wake,
 }
 
@@ -177,7 +179,7 @@ impl Completion {
     }
 
     /// The posted value of a [`Kind::Msg`]. Its `op` is not a real id. `None` for an
-    /// `Err` one, the mailbox's own poll failing.
+    /// `Err` one, see [`Kind::Msg`].
     pub fn value(&self) -> Option<u64> {
         (self.kind == Kind::Msg && self.result.is_ok()).then(|| self.op.to_user_data())
     }

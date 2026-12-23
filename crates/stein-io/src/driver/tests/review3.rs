@@ -162,48 +162,31 @@ fn a_post_to_a_closed_peer_reaches_no_other_descriptor() {
 }
 
 /// Finding 4, a waker poll that could not be pushed again was ignored, so every later
-/// wake was lost. The failure is delivered and the next waker starts over.
-fn check_a_waker_that_cannot_rearm_says_so(back: Backend) {
+/// wake was lost. It waits for room instead, and asking for another waker needs none.
+fn check_a_waker_poll_waits_for_room(back: Backend) {
     driver!(io, back, ops = 4, bufs = 4, size = 64);
-    let w = io.waker().expect("waker");
-    w.wake();
-    let c = intercept(&mut io, WAKE);
-    let keys = fill_queue(&mut io);
-    io.complete(&c);
-    let got = io.next_completion().expect("a wake");
-    assert_eq!(got.kind, Kind::Wake);
-    assert!(got.result.is_err(), "{back:?} a lost re-arm read as a wake");
-    empty_queue(&mut io, keys);
+    let waker = io.waker().expect("waker");
+    waker.wake();
+    let entry = intercept(&mut io, WAKE);
+    let fillers = fill_queue(&mut io);
+    io.complete(&entry);
+    let woke = io.next_completion().expect("the wake that came");
+    assert_eq!((woke.kind, woke.result), (Kind::Wake, Ok(0)), "{back:?}");
+    let descriptor = io.wake.as_ref().map(AsRawFd::as_raw_fd);
+    let another = io.waker().expect("a waker while the queue is full");
+    assert!(io.wake_rearm, "{back:?} the poll does not wait for room");
+    assert_eq!(io.wake.as_ref().map(AsRawFd::as_raw_fd), descriptor);
+    // Woken while nothing polls, which must not be lost once there is room.
+    another.wake();
+    empty_queue(&mut io, fillers);
     while io.next_completion().is_some() {}
-    let w = io.waker().expect("waker again");
-    w.wake();
-    let c = pump(&mut io).expect("a wake after starting over");
-    assert_eq!(c.kind, Kind::Wake, "{back:?}");
-    assert_eq!(c.result, Ok(0), "{back:?}");
-}
-
-/// Finding 4, as for the waker, a mailbox poll that could not be pushed again lost
-/// every later value. Epoll only, a ring mailbox needs no poll.
-#[test]
-fn a_mailbox_that_cannot_rearm_says_so() {
-    driver!(io, Backend::READINESS, ops = 4, bufs = 4, size = 64);
-    driver!(sender, Backend::READINESS, ops = 4, bufs = 4, size = 64);
-    let p = sender.peer(io.mailbox().expect("mailbox"));
-    sender.post(p, 7).expect("post");
-    let c = intercept(&mut io, MAIL);
-    let keys = fill_queue(&mut io);
-    io.complete(&c);
-    let first = io.next_completion().expect("the value");
-    assert_eq!((first.kind, first.op.to_user_data()), (Kind::Msg, 7));
-    let failed = io.next_completion().expect("the failure");
-    assert_eq!(failed.kind, Kind::Msg);
-    assert!(failed.result.is_err(), "a lost re-arm went unsaid");
-    empty_queue(&mut io, keys);
-    while io.next_completion().is_some() {}
-    let p = sender.peer(io.mailbox().expect("mailbox again"));
-    sender.post(p, 8).expect("post");
-    let c = pump(&mut io).expect("a value after starting over");
-    assert_eq!((c.kind, c.op.to_user_data()), (Kind::Msg, 8));
+    assert!(io.pending(), "{back:?} pending missed the waiting poll");
+    for waker in [&waker, &another] {
+        let woke = pump(&mut io).expect("a wake");
+        assert_eq!((woke.kind, woke.result), (Kind::Wake, Ok(0)), "{back:?}");
+        assert!(!io.wake_rearm, "{back:?} the poll still waits");
+        waker.wake();
+    }
 }
 
 /// Finding 4, a failed waker poll dropped its eventfd without `forget`, so epoll kept the
@@ -255,42 +238,9 @@ fn a_refused_connect_closes_its_socket() {
 }
 
 #[test]
-fn a_waker_that_cannot_rearm_says_so() {
-    for b in backends() {
-        check_a_waker_that_cannot_rearm_says_so(b);
-    }
-}
-
-fn check_existing_waker_survives_transient_full_queue_rearm(back: Backend) {
-    driver!(io, back, ops = 4, bufs = 4, size = 64);
-    let waker = io.waker().expect("waker");
-    let existing_clone = waker.clone();
-    waker.wake();
-    let entry = intercept(&mut io, WAKE);
-    let fillers = fill_queue(&mut io);
-    io.complete(&entry);
-    let failed = io.next_completion().expect("deferred wake completion");
-    assert_eq!(failed.kind, Kind::Wake);
-    assert_eq!(failed.result, Err(Errno::NOBUFS));
-    assert!(io.wake.is_some(), "{back:?} dropped wake fd on full queue");
-    assert!(io.wake_rearm, "{back:?} did not mark wake for rearm");
-    // Wake while unarmed must not be lost once queue space returns.
-    existing_clone.wake();
-    empty_queue(&mut io, fillers);
-    while io.next_completion().is_some() {}
-    assert!(io.pending(), "{back:?} pending missed deferred wake rearm");
-    let recovered = pump(&mut io).expect("existing waker wake lost");
-    assert_eq!((recovered.kind, recovered.result), (Kind::Wake, Ok(0)));
-    assert!(!io.wake_rearm, "{back:?} wake rearm stayed pending");
-    existing_clone.wake();
-    let next_wake = pump(&mut io).expect("subsequent wake lost");
-    assert_eq!((next_wake.kind, next_wake.result), (Kind::Wake, Ok(0)));
-}
-
-#[test]
-fn existing_waker_survives_transient_full_queue_rearm() {
+fn a_waker_poll_waits_for_room() {
     for back in backends() {
-        check_existing_waker_survives_transient_full_queue_rearm(back);
+        check_a_waker_poll_waits_for_room(back);
     }
 }
 
@@ -308,18 +258,10 @@ fn existing_mailbox_and_buffered_values_survive_transient_full_queue_rearm() {
     let fillers = fill_queue(&mut io);
     io.complete(&entry);
     let mut received = Vec::new();
-    let mut saw_error = false;
     while let Some(completion) = io.next_completion() {
-        assert_eq!(completion.kind, Kind::Msg);
-        match completion.value() {
-            Some(value) => received.push(value),
-            None => {
-                assert_eq!(completion.result, Err(Errno::NOBUFS));
-                saw_error = true;
-            }
-        }
+        assert_eq!((completion.kind, completion.result), (Kind::Msg, Ok(0)));
+        received.push(completion.value().expect("a posted value"));
     }
-    assert!(saw_error, "deferred mailbox rearm error missing");
     assert!(
         !received.is_empty() && received.len() < 100,
         "expected partial read leaving buffered values in pipe, got {}",
@@ -327,6 +269,7 @@ fn existing_mailbox_and_buffered_values_survive_transient_full_queue_rearm() {
     );
     assert!(io.mail.is_some(), "dropped mailbox pipe on full queue");
     assert!(io.mail_rearm, "did not mark mailbox for rearm");
+    drop(io.mailbox().expect("a mailbox while the queue is full"));
     // Original peer still works while target poll is deferred.
     let extra_id = sender.post(peer, 100).expect("post while unarmed");
     let extra_done = pump(&mut sender).expect("extra post completion");
@@ -343,36 +286,27 @@ fn existing_mailbox_and_buffered_values_survive_transient_full_queue_rearm() {
     assert_eq!(received, expected);
 }
 
-/// A deferred poll goes out again on a flush, or when the caller asks for the waker or
-/// mailbox again, not only on a tick. A caller that waits on the fd itself never ticks first.
+/// A deferred poll goes out again on a flush, not only on a tick. A caller that waits on
+/// the fd itself never ticks first.
 #[test]
-fn deferred_polls_rearm_without_a_tick() {
-    let again: [fn(&mut Io); 2] = [
-        |io| io.flush().expect("flush"),
-        |io| {
-            drop(io.waker().expect("waker"));
-            drop(io.mailbox().expect("mailbox"));
-        },
-    ];
+fn deferred_polls_rearm_on_a_flush() {
     for back in backends() {
-        for rearm in again {
-            driver!(io, back, ops = 4, bufs = 4, size = 64);
-            let waker = io.waker().expect("waker");
-            drop(io.mailbox().expect("mailbox"));
-            waker.wake();
-            let entry = intercept(&mut io, WAKE);
-            let fillers = fill_queue(&mut io);
-            io.complete(&entry);
-            empty_queue(&mut io, fillers);
-            while io.next_completion().is_some() {}
-            assert!(io.wake_rearm, "{back:?} was not deferred");
-            // As a mailbox poll refused by the same full queue would leave it.
-            io.mail_rearm = io.mail.is_some();
-            rearm(&mut io);
-            assert!(!io.wake_rearm && !io.mail_rearm, "{back:?} still deferred");
-            waker.wake();
-            let done = pump(&mut io).expect("the wake");
-            assert_eq!((done.kind, done.result), (Kind::Wake, Ok(0)), "{back:?}");
-        }
+        driver!(io, back, ops = 4, bufs = 4, size = 64);
+        let waker = io.waker().expect("waker");
+        drop(io.mailbox().expect("mailbox"));
+        waker.wake();
+        let entry = intercept(&mut io, WAKE);
+        let fillers = fill_queue(&mut io);
+        io.complete(&entry);
+        empty_queue(&mut io, fillers);
+        while io.next_completion().is_some() {}
+        assert!(io.wake_rearm, "{back:?} was not deferred");
+        // As a mailbox poll refused by the same full queue would leave it.
+        io.mail_rearm = io.mail.is_some();
+        io.flush().expect("flush");
+        assert!(!io.wake_rearm && !io.mail_rearm, "{back:?} still deferred");
+        waker.wake();
+        let done = pump(&mut io).expect("the wake");
+        assert_eq!((done.kind, done.result), (Kind::Wake, Ok(0)), "{back:?}");
     }
 }

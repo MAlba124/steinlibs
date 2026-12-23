@@ -71,8 +71,6 @@ impl Io {
         }
         if self.mail.is_none() {
             self.start_mail()?;
-        } else if self.mail_rearm {
-            self.ensure_mail_armed()?;
         }
         let Some((_, tx)) = &self.mail else {
             return Err(IoError::Kernel(Errno::BADF));
@@ -117,14 +115,15 @@ impl Io {
     }
 
     /// A waker for this driver, its wake descriptor made and polled on the first call.
+    ///
+    /// While a full queue holds the poll back, a wake shows on the [`Io::tick`] or
+    /// [`Io::flush`] after an op ended.
     pub fn waker(&mut self) -> Result<Waker, IoError> {
         if self.wake.is_none() {
             let fd = fds::waker().map_err(IoError::Kernel)?;
             self.arm_wake(fd.as_raw_fd())?;
             self.wake = Some(fd);
             self.wake_rearm = false;
-        } else if self.wake_rearm {
-            self.ensure_wake_armed()?;
         }
         let Some(fd) = &self.wake else {
             return Err(IoError::Kernel(Errno::BADF));
@@ -216,12 +215,13 @@ impl Io {
         fds::drain(wake_fd.as_fd());
         let result = match self.arm_wake(raw_fd) {
             Ok(()) => Ok(0),
+            // This wake arrived, only the next poll has to wait for room.
+            Err(err) if is_transient_arm_error(&err) => {
+                self.wake_rearm = true;
+                Ok(0)
+            }
             Err(err) => {
-                if is_transient_arm_error(&err) {
-                    self.wake_rearm = true;
-                } else {
-                    self.drop_wake();
-                }
+                self.drop_wake();
                 Err(errno_of(err))
             }
         };
@@ -305,9 +305,9 @@ impl Io {
         if let Err(err) = self.arm_mail(fd) {
             if is_transient_arm_error(&err) {
                 self.mail_rearm = true;
-            } else {
-                self.drop_mail();
+                return;
             }
+            self.drop_mail();
             self.deliver_mail(MAIL, Err(errno_of(err)));
         }
     }

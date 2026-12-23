@@ -1490,6 +1490,7 @@ mod indices;
 mod mail;
 mod open2;
 mod path_bytes;
+mod rearm_stress;
 mod review;
 mod review2;
 mod review3;
