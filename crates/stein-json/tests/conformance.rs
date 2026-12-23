@@ -107,40 +107,41 @@ fn rfc8259_valid_scalars_escapes_and_surrogates() {
 
 #[test]
 fn rfc8259_invalid_whitespace_bom_and_punctuation() {
-    let invalid_docs: &[(&[u8], ErrorKind)] = &[
-        (b"", ErrorKind::Truncated),
-        (b"   \t\r\n", ErrorKind::Truncated),
-        (b"\xef\xbb\xbf{}", ErrorKind::BadByte),
-        (b"\x0b1", ErrorKind::BadByte),
-        (b"\x0c1", ErrorKind::BadByte),
-        (b"\xc2\xa01", ErrorKind::BadByte),
-        (b"'hello'", ErrorKind::BadByte),
-        (b"{a:1}", ErrorKind::BadKey),
-        (b"{'a':1}", ErrorKind::BadKey),
-        (b"{\"a\":1,}", ErrorKind::BadKey),
-        (b"[1,]", ErrorKind::BadByte),
-        (b"[,1]", ErrorKind::BadByte),
-        (b"[1,,2]", ErrorKind::BadByte),
-        (b"{\"a\":1 \"b\":2}", ErrorKind::BadByte),
-        (b"{\"a\":}", ErrorKind::BadByte),
-        (b"{\"a\"}", ErrorKind::BadByte),
-        (b"// comment\n1", ErrorKind::BadByte),
-        (b"/* comment */1", ErrorKind::BadByte),
-        (b"1 2", ErrorKind::Trailing),
-        (b"true false", ErrorKind::Trailing),
-        (b"null\x00", ErrorKind::Trailing),
-        (b"NaN", ErrorKind::BadByte),
-        (b"Infinity", ErrorKind::BadByte),
-        (b"-Infinity", ErrorKind::BadNumber),
-        (b"trve", ErrorKind::BadLiteral),
-        (b"[falsy]", ErrorKind::BadLiteral),
-        (b"nul1", ErrorKind::BadLiteral),
-        (b"TRUE", ErrorKind::BadByte),
-        (b"NULL", ErrorKind::BadByte),
+    let invalid_docs: &[(&[u8], ErrorKind, u32)] = &[
+        (b"", ErrorKind::Truncated, 0),
+        (b"   \t\r\n", ErrorKind::Truncated, 6),
+        (b"\xef\xbb\xbf{}", ErrorKind::BadByte, 0),
+        (b"\x0b1", ErrorKind::BadByte, 0),
+        (b"\x0c1", ErrorKind::BadByte, 0),
+        (b"\xc2\xa01", ErrorKind::BadByte, 0),
+        (b"'hello'", ErrorKind::BadByte, 0),
+        (b"{a:1}", ErrorKind::BadKey, 1),
+        (b"{'a':1}", ErrorKind::BadKey, 1),
+        (b"{\"a\":1,}", ErrorKind::BadKey, 7),
+        (b"[1,]", ErrorKind::BadByte, 3),
+        (b"[,1]", ErrorKind::BadByte, 1),
+        (b"[1,,2]", ErrorKind::BadByte, 3),
+        (b"{\"a\":1 \"b\":2}", ErrorKind::BadByte, 7),
+        (b"{\"a\":}", ErrorKind::BadByte, 5),
+        (b"{\"a\"}", ErrorKind::BadByte, 4),
+        (b"// comment\n1", ErrorKind::BadByte, 0),
+        (b"/* comment */1", ErrorKind::BadByte, 0),
+        (b"1 2", ErrorKind::Trailing, 2),
+        (b"true false", ErrorKind::Trailing, 5),
+        (b"null\x00", ErrorKind::Trailing, 4),
+        (b"NaN", ErrorKind::BadByte, 0),
+        (b"Infinity", ErrorKind::BadByte, 0),
+        (b"-Infinity", ErrorKind::BadNumber, 0),
+        (b"trve", ErrorKind::BadLiteral, 0),
+        (b"[falsy]", ErrorKind::BadLiteral, 1),
+        (b"nul1", ErrorKind::BadLiteral, 0),
+        (b"tru", ErrorKind::Truncated, 0),
+        (b"[nul]", ErrorKind::BadLiteral, 1),
+        (b"TRUE", ErrorKind::BadByte, 0),
+        (b"NULL", ErrorKind::BadByte, 0),
     ];
-    for (sample, expected_kind) in invalid_docs {
-        let err = parse_owned(sample).unwrap_err();
-        assert_eq!(err.kind(), *expected_kind, "sample={sample:?}");
+    for (sample, kind, at) in invalid_docs {
+        assert_eq!(error_of(sample), (*kind, *at), "sample={sample:?}");
     }
 }
 
@@ -181,22 +182,64 @@ fn rfc8259_mismatched_and_unclosed_brackets() {
 
 #[test]
 fn rfc8259_invalid_numbers() {
-    let bad_numbers: &[&[u8]] = &[
-        b"-", b"--1", b"+1", b"+0", b".5", b"-.5", b"01", b"-01", b"00", b"-00", b"1.", b"-1.",
-        b"0.", b"1.e1", b"1.E-1", b"1e", b"1E", b"1e+", b"1e-", b"1e+a", b"0x10", b"1_000",
-        b"1..2", b"1e1.5", b"1e1e1",
+    // Broken inside the token, so the error is at its start.
+    let broken = [
+        "-",
+        "--1",
+        "-.5",
+        "-Infinity",
+        "1.",
+        "-1.",
+        "0.",
+        "1.e1",
+        "1.E-1",
+        "1e",
+        "1E",
+        "1e+",
+        "1e-",
+        "1e+a",
+        "1..2",
     ];
-    for sample in bad_numbers {
-        assert!(parse_owned(sample).is_err(), "root should fail: {sample:?}");
-        let mut wrapped = Vec::with_capacity(sample.len() + 2);
-        wrapped.push(b'[');
-        wrapped.extend_from_slice(sample);
-        wrapped.push(b']');
-        assert!(
-            parse_owned(&wrapped).is_err(),
-            "array should fail: {sample:?}"
+    // A whole number up to the byte at the offset, which cannot follow it.
+    let cut_short = [
+        ("01", 1),
+        ("-01", 2),
+        ("00", 1),
+        ("-00", 2),
+        ("0x10", 1),
+        ("1_000", 1),
+        ("1e1.5", 3),
+        ("1e1e1", 3),
+    ];
+    let no_number = ["+1", "+0", ".5"];
+    let samples = broken
+        .iter()
+        .map(|sample| (*sample, ErrorKind::BadNumber, ErrorKind::BadNumber, 0))
+        .chain(
+            cut_short
+                .iter()
+                .map(|(sample, at)| (*sample, ErrorKind::Trailing, ErrorKind::BadByte, *at)),
+        )
+        .chain(
+            no_number
+                .iter()
+                .map(|sample| (*sample, ErrorKind::BadByte, ErrorKind::BadByte, 0)),
+        );
+    for (sample, at_root, in_array, at) in samples {
+        assert_eq!(error_of(sample.as_bytes()), (at_root, at), "{sample}");
+        let wrapped = format!("[{sample}]");
+        assert_eq!(
+            error_of(wrapped.as_bytes()),
+            (in_array, at + 1),
+            "{wrapped}"
         );
     }
+}
+
+/// The kind and offset of the error in `src`.
+fn error_of(src: &[u8]) -> (ErrorKind, u32) {
+    let error = parse_owned(src).unwrap_err();
+    (error.kind(), error.at())
 }
 
 #[test]
@@ -209,7 +252,6 @@ fn rfc8259_invalid_strings_escapes_and_utf8() {
     }
 
     let bad_escapes: &[&[u8]] = &[
-        b"\"\\\"",
         b"\"\\'\"",
         b"\"\\a\"",
         b"\"\\0\"",
@@ -234,14 +276,15 @@ fn rfc8259_invalid_strings_escapes_and_utf8() {
         b"\"\\ud800\\udc0g\"",
     ];
     for sample in bad_escapes {
-        let err = parse_owned(sample).unwrap_err();
-        // An escaped quote closes nothing, so that one runs off the end.
-        let want = match *sample {
-            b"\"\\\"" => ErrorKind::Truncated,
-            _ => ErrorKind::BadEscape,
-        };
-        assert_eq!(err.kind(), want, "sample={sample:?}");
+        // At the backslash of the escape, the first one of a pair.
+        assert_eq!(error_of(sample), (ErrorKind::BadEscape, 1), "{sample:?}");
+        let mut later = b"[\"ab\\n".to_vec();
+        later.extend_from_slice(&sample[1..]);
+        later.push(b']');
+        assert_eq!(error_of(&later), (ErrorKind::BadEscape, 6), "{later:?}");
     }
+    // An escaped quote closes nothing, so the string runs off the end.
+    assert_eq!(error_of(b"\"\\\""), (ErrorKind::Truncated, 3));
 
     let bad_utf8: &[(&[u8], u32)] = &[
         (b"\"\x80\"", 1),
@@ -293,7 +336,9 @@ fn mixed_container_nesting_enforces_exact_max_depth() {
 
     let past_limit = build_nested(MAX_DEPTH + 1);
     let err = parse_owned(past_limit.as_bytes()).unwrap_err();
-    assert_eq!(err.kind(), ErrorKind::TooDeep);
+    // Every object level is five bytes and every array level one.
+    let too_deep = (MAX_DEPTH / 2 * 6) as u32;
+    assert_eq!((err.kind(), err.at()), (ErrorKind::TooDeep, too_deep));
 }
 
 #[test]

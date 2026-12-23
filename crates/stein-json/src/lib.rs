@@ -198,9 +198,10 @@ pub enum ErrorKind {
     Truncated,
     /// A byte that starts no value, or is not the punctuation expected.
     BadByte,
-    /// `tru`, `nul` and the like.
+    /// A misspelled literal, `trve` or `nul1`.
     BadLiteral,
-    /// A number that breaks the grammar: `01`, `1.`, `-`, `1e`.
+    /// A number that breaks the grammar: `1.`, `-`, `1e`. The second digit of `01`
+    /// is an unexpected byte or trailing data instead.
     BadNumber,
     /// A raw control byte in a string, which must be escaped.
     Control,
