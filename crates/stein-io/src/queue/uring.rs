@@ -62,8 +62,10 @@ impl Reap<'_> {
             Member::Held => slot.member = Member::HeldMissed,
             Member::Started { misses } if misses < MAX_MISSES => {
                 slot.member = Member::Started { misses: misses + 1 };
-                slot.behind = Behind::Cancel;
-                *self.behind += 1;
+                if slot.behind != Behind::Cancel {
+                    slot.behind = Behind::Cancel;
+                    *self.behind += 1;
+                }
             }
             _ => {}
         }
@@ -75,11 +77,20 @@ impl Reap<'_> {
         let Some(slot) = self.slots.get_mut(next as usize) else {
             return;
         };
-        if slot.member == Member::HeldMissed {
-            slot.behind = Behind::Cancel;
-            *self.behind += 1;
+        if slot.state != State::Flying {
+            return;
         }
-        slot.member = Member::Started { misses: 0 };
+        match slot.member {
+            Member::Held => slot.member = Member::Started { misses: 0 },
+            Member::HeldMissed => {
+                if slot.behind != Behind::Cancel {
+                    slot.behind = Behind::Cancel;
+                    *self.behind += 1;
+                }
+                slot.member = Member::Started { misses: 0 };
+            }
+            _ => {}
+        }
     }
 }
 
@@ -857,7 +868,11 @@ fn name(side: &mut super::slot::Side, to: std::net::SocketAddr) -> libc::socklen
 }
 
 fn errno_of(err: std::io::Error) -> IoError {
-    IoError::Kernel(Errno::from_raw_os_error(err.raw_os_error().unwrap_or(5)))
+    let code = err
+        .raw_os_error()
+        .filter(|code| (1..4096).contains(code))
+        .unwrap_or(libc::EIO);
+    IoError::Kernel(Errno::from_raw_os_error(code))
 }
 
 /// Retry a non-waiting submit on `EINTR`, propagating all other errors.

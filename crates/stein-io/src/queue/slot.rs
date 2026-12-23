@@ -354,7 +354,14 @@ const NO_MEMORY: IoError = IoError::Kernel(Errno::NOMEM);
 #[cold]
 fn refused(error: ArenaError) -> IoError {
     match error {
-        ArenaError::Map(code) => IoError::Kernel(Errno::from_raw_os_error(code)),
+        ArenaError::Map(code) => {
+            let errno = if (1..4096).contains(&code) {
+                Errno::from_raw_os_error(code)
+            } else {
+                Errno::IO
+            };
+            IoError::Kernel(errno)
+        }
         _ => NO_MEMORY,
     }
 }

@@ -391,7 +391,7 @@ impl Io {
             SlotState::Retired { .. } => self.ops.free_retired(id),
             SlotState::WaitingStat { .. } | SlotState::WaitingRearm { .. } => {
                 if let Some(ended) = self.ops.free_active(id) {
-                    self.give_up_on(ended);
+                    self.give_up_on(id.slot(), ended);
                 }
                 true
             }
@@ -694,13 +694,13 @@ impl Io {
 
     fn abort_push(&mut self, id: OpId) {
         if let Some(ended) = self.ops.free_active(id) {
-            self.give_up_on(ended);
+            self.give_up_on(id.slot(), ended);
         }
     }
 
     /// Give back everything an op that ended still held.
-    fn give_up_on(&mut self, ended: Ended) {
-        self.release_payload(ended.payload);
+    fn give_up_on(&mut self, slot: u32, ended: Ended) {
+        self.release_payload(slot, ended.payload);
         self.let_go(ended.fds, ended.chained);
     }
 
@@ -756,7 +756,8 @@ impl Io {
         let Some((kind, chained_fds, payload)) = self.ops.reap_quarantined(cqe.user) else {
             return;
         };
-        self.release_payload(payload);
+        let slot = OpId::from_user_data(cqe.user).slot();
+        self.release_payload(slot, payload);
         if chained_fds[0] >= 0 || chained_fds[1] >= 0 {
             self.release_chained(chained_fds);
         }
@@ -768,18 +769,18 @@ impl Io {
     }
 
     /// Single cleanup funnel for per-slot payloads on retire, abort, or quarantine reap.
-    fn release_payload(&mut self, payload: Payload) {
+    fn release_payload(&mut self, slot: u32, payload: Payload) {
         match payload {
             Payload::None => {}
             Payload::ArenaBuf { bid, .. } => self.free_buf(bid),
             Payload::Shared(held) => drop(held),
-            Payload::Region(span) => self.remove_span(span),
+            Payload::Region(span) => self.remove_span(slot, span),
         }
     }
 
     /// O(1) swap-remove of a region span from `span_slots`.
-    fn remove_span(&mut self, span: Span) {
-        detach_span(&mut self.ops, &mut self.span_slots, span);
+    fn remove_span(&mut self, slot: u32, span: Span) {
+        detach_span(&mut self.ops, &mut self.span_slots, slot, span);
     }
 
     fn apply(&mut self, id: OpId, op: Op, stopping: bool, cqe: &Cqe) {
@@ -830,7 +831,7 @@ impl Io {
         let r = if res == -Errno::TIME.raw_os_error() || res >= 0 {
             Ok(0)
         } else {
-            Err(Errno::from_raw_os_error(-res))
+            Err(errno_of_res(res))
         };
         self.retire(id, r, None);
     }
@@ -878,7 +879,7 @@ impl Io {
     ) {
         // A buffer handed to the caller is no longer the op's.
         if buf.is_none() {
-            self.release_payload(ended.payload);
+            self.release_payload(id.slot(), ended.payload);
         }
         self.let_go(ended.fds, ended.chained);
         self.done.push_back(Completion {
@@ -1139,9 +1140,16 @@ fn gives_fd(kind: Kind) -> bool {
     matches!(kind, Kind::Open | Kind::Open2 | Kind::Accept)
 }
 
+/// Convert a negative kernel result to an [`Errno`], clamping invalid values to `EIO`.
+pub(super) fn errno_of_res(res: i32) -> Errno {
+    res.checked_neg()
+        .filter(|code| (1..4096).contains(code))
+        .map_or(Errno::IO, Errno::from_raw_os_error)
+}
+
 fn result_of(res: i32) -> Result<u32, Errno> {
     if res < 0 {
-        Err(Errno::from_raw_os_error(-res))
+        Err(errno_of_res(res))
     } else {
         Ok(res as u32)
     }
@@ -1176,9 +1184,9 @@ pub const POSITION: u64 = queue::POSITION;
 const FD_ROOM: usize = 8192;
 
 /// O(1) swap-remove of a region span from `span_slots`, keeping moved slot positions in sync.
-fn detach_span(ops: &mut Table, span_slots: &mut Vec<u32>, span: Span) {
+fn detach_span(ops: &mut Table, span_slots: &mut Vec<u32>, expected_slot: u32, span: Span) {
     let pos = span.pos() as usize;
-    if pos >= span_slots.len() {
+    if span_slots.get(pos) != Some(&expected_slot) {
         return;
     }
     let slot_index = span_slots.swap_remove(pos);
@@ -1200,11 +1208,18 @@ fn range_conflicts(
     end: usize,
     write: bool,
 ) -> bool {
+    if at >= end {
+        return false;
+    }
     span_slots.iter().any(|&slot_index| {
         let Some(span) = ops.slot_span(slot_index) else {
             return false;
         };
-        span.region() == region && span.at < end && at < span.end() && (write || span.writes())
+        span.region() == region
+            && span.len > 0
+            && span.at < end
+            && at < span.end()
+            && (write || span.writes())
     })
 }
 

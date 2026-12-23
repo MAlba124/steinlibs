@@ -381,6 +381,9 @@ impl Io {
         len: u32,
         qop: queue::Op,
     ) -> Result<OpId, IoError> {
+        if self.span_slots.len() > table::SPAN_POS_MASK as usize {
+            return Err(IoError::OpsFull);
+        }
         let pos = self.span_slots.len() as u32;
         let span = Span::new(region.0, op.kind == Kind::ReadMem, at, len, pos);
         let id = self.insert_with(op, Payload::Region(span))?;
@@ -648,7 +651,7 @@ impl Io {
     pub(super) fn done_open(&mut self, id: OpId, res: i32) {
         let waiting_stat = self.ops.waiting_stat(id);
         if res < 0 {
-            let err = Errno::from_raw_os_error(-res);
+            let err = errno_of_res(res);
             // Named its directory while in flight, a failed one reports no descriptor.
             self.set_fd(id, -1);
             self.retire(id, Err(err), None);
@@ -675,7 +678,7 @@ impl Io {
     /// File read or stat. One buffer, one delivery.
     pub(super) fn done_file(&mut self, id: OpId, op: Op, res: i32) {
         if res < 0 {
-            return self.retire(id, Err(Errno::from_raw_os_error(-res)), None);
+            return self.retire(id, Err(errno_of_res(res)), None);
         }
         let Some(bid) = self.ops.take_arena_buf(id) else {
             return;

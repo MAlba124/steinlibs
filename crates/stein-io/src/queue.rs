@@ -2252,15 +2252,18 @@ pub fn ring_pages(entries: usize) -> usize {
 
 /// [`ring_pages`] on an OS with pages of `page_bytes`.
 pub const fn ring_pages_for(entries: usize, page_bytes: usize) -> usize {
+    if page_bytes == 0 {
+        return 0;
+    }
     match page_bytes / RING_ENTRY {
-        0 => entries,
+        0 => entries.saturating_mul(RING_ENTRY).div_ceil(page_bytes),
         per_page => entries.div_ceil(per_page),
     }
 }
 
 /// Whether `entries` is a valid provided buffer ring entry count (power of two, 1..=32768).
 fn valid_ring_entries(entries: u16) -> bool {
-    entries != 0 && entries.is_power_of_two() && entries <= 1 << 15
+    entries.is_power_of_two()
 }
 
 /// Whether `addr` and `entries` satisfy provided buffer ring alignment and size rules
@@ -2294,7 +2297,19 @@ fn plan_ring_slice(
             buffer: 0,
         });
     }
+    if page_bytes < PAGE || !page_bytes.is_power_of_two() {
+        return Err(IoError::BadArena {
+            bytes: page_bytes,
+            buffer: PAGE,
+        });
+    }
     let pages = ring_pages_for(entries as usize, page_bytes);
+    let Some(byte_len) = pages.checked_mul(page_bytes) else {
+        return Err(IoError::BadArena {
+            bytes: total_pages.saturating_mul(page_bytes),
+            buffer: entries as usize * RING_ENTRY,
+        });
+    };
     let end_pages = used_pages.checked_add(pages);
     if end_pages.is_none_or(|end| end > total_pages) {
         return Err(IoError::BadArena {
@@ -2305,7 +2320,7 @@ fn plan_ring_slice(
     Ok(RingSlice {
         page_offset: used_pages,
         pages,
-        byte_len: pages.saturating_mul(page_bytes),
+        byte_len,
     })
 }
 

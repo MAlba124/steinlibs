@@ -1,38 +1,54 @@
-use core::mem::ManuallyDrop;
 use core::ptr::NonNull;
 
 use super::*;
 use crate::pinned::Pinned;
-use crate::queue::hold::Holds;
+use crate::queue::kani_proofs::empty_groups;
 
 struct MockDrainState {
     queued: u8,
     taskrun: bool,
     taskrun_checked: bool,
     taskrun_flushed: u8,
+    taskrun_eintr: bool,
+    taskrun_err: bool,
     drain_progress_calls: u8,
     eintr_budget: u8,
     eintr_retries: u8,
     zero_progress_hit: bool,
-    scripted_error: Option<i32>,
+    scripted_errno: Option<Errno>,
+    scripted_non_os_err: bool,
 }
 
 impl MockDrainState {
     fn submit(&mut self) -> std::io::Result<usize> {
         let choice: u8 = kani::any();
-        match choice % 5 {
+        kani::assume(choice < 5);
+        match choice {
             0 if self.eintr_budget > 0 => {
                 self.eintr_budget -= 1;
                 self.eintr_retries += 1;
+                if self.taskrun_checked {
+                    self.taskrun_eintr = true;
+                }
                 Err(std::io::Error::from_raw_os_error(libc::EINTR))
             }
             1 => {
-                let raw_err = match kani::any::<u8>() % 3 {
+                let err_choice: u8 = kani::any();
+                kani::assume(err_choice < 4);
+                if self.taskrun_checked {
+                    self.taskrun_err = true;
+                }
+                if err_choice == 3 {
+                    self.scripted_errno = Some(Errno::IO);
+                    self.scripted_non_os_err = true;
+                    return Err(std::io::Error::from(std::io::ErrorKind::Other));
+                }
+                let raw_err = match err_choice {
                     0 => libc::EBUSY,
                     1 => libc::EAGAIN,
                     _ => libc::EBADF,
                 };
-                self.scripted_error = Some(raw_err);
+                self.scripted_errno = Some(Errno::from_raw_os_error(raw_err));
                 Err(std::io::Error::from_raw_os_error(raw_err))
             }
             2 => {
@@ -77,23 +93,27 @@ impl MockDrainState {
 }
 
 #[kani::proof]
-#[kani::unwind(3)]
+#[kani::unwind(4)]
 fn uring_drain_sq_progress_eintr_taskrun_and_errors() {
     let initial_queued: u8 = kani::any();
     kani::assume(initial_queued <= 2);
     let initial_taskrun: bool = kani::any();
-    let initial_eintr_budget: u8 = u8::from(kani::any::<bool>());
+    let initial_eintr_budget: u8 = kani::any();
+    kani::assume(initial_eintr_budget <= 2);
 
     let mut mock = MockDrainState {
         queued: initial_queued,
         taskrun: initial_taskrun,
         taskrun_checked: false,
         taskrun_flushed: 0,
+        taskrun_eintr: false,
+        taskrun_err: false,
         drain_progress_calls: 0,
         eintr_budget: initial_eintr_budget,
         eintr_retries: 0,
         zero_progress_hit: false,
-        scripted_error: None,
+        scripted_errno: None,
+        scripted_non_os_err: false,
     };
 
     let result = drain_sq(
@@ -106,13 +126,12 @@ fn uring_drain_sq_progress_eintr_taskrun_and_errors() {
         },
     );
 
-    assert!(matches!(result, Ok(()) | Err(IoError::Kernel(_))));
     match result {
         Ok(()) => {
             assert!(mock.queued == 0);
             assert!(mock.taskrun_checked);
             assert!(!mock.zero_progress_hit);
-            assert!(mock.scripted_error.is_none());
+            assert!(mock.scripted_errno.is_none());
             if initial_taskrun {
                 assert!(mock.taskrun_flushed == 1);
                 assert!(!mock.taskrun);
@@ -128,18 +147,15 @@ fn uring_drain_sq_progress_eintr_taskrun_and_errors() {
                 assert!(!mock.taskrun_checked);
                 assert!(mock.taskrun_flushed == 0);
             } else {
-                assert!(mock.scripted_error.is_some());
-                if let Some(raw_err) = mock.scripted_error {
-                    assert!(errno == Errno::from_raw_os_error(raw_err));
-                }
+                assert!(mock.scripted_errno == Some(errno));
             }
         }
-        Err(_) => {}
+        Err(_) => assert!(false),
     }
 
     kani::cover!(
-        result.is_ok() && initial_queued > 0 && mock.eintr_retries > 0,
-        "retried eintr and drained"
+        result.is_ok() && initial_queued > 0 && mock.eintr_retries == 2,
+        "retried two eintrs and drained"
     );
     kani::cover!(
         result.is_ok() && initial_queued == 2 && mock.drain_progress_calls == 2,
@@ -154,12 +170,24 @@ fn uring_drain_sq_progress_eintr_taskrun_and_errors() {
         "skipped taskrun flush"
     );
     kani::cover!(
+        result.is_ok() && mock.taskrun_eintr,
+        "retried eintr during taskrun flush"
+    );
+    kani::cover!(
+        result.is_err() && mock.taskrun_err,
+        "propagated error during taskrun flush"
+    );
+    kani::cover!(
         mock.zero_progress_hit && matches!(result, Err(IoError::Kernel(Errno::AGAIN))),
         "zero progress returns eagain"
     );
     kani::cover!(
-        mock.scripted_error.is_some() && result.is_err(),
-        "propagated non-eintr error"
+        mock.scripted_non_os_err && matches!(result, Err(IoError::Kernel(Errno::IO))),
+        "non-os error falls back to eio"
+    );
+    kani::cover!(
+        mock.scripted_errno.is_some() && !mock.scripted_non_os_err && result.is_err(),
+        "propagated non-eintr os error"
     );
 }
 
@@ -168,13 +196,15 @@ fn uring_finish_wait_flush_backpressure_and_errors() {
     let outcome_kind: u8 = kani::any();
     kani::assume(outcome_kind <= 6);
     let other_errno: i32 = kani::any();
-    kani::assume((1..=133).contains(&other_errno));
     kani::assume(
         other_errno != libc::ETIME
             && other_errno != libc::EINTR
             && other_errno != libc::EBUSY
             && other_errno != libc::EAGAIN,
     );
+    let flush_errno_raw: i32 = kani::any();
+    kani::assume((1..=133).contains(&flush_errno_raw));
+    let flush_errno = Errno::from_raw_os_error(flush_errno_raw);
 
     let waited: std::io::Result<usize> = match outcome_kind {
         0 => Ok(kani::any()),
@@ -194,6 +224,7 @@ fn uring_finish_wait_flush_backpressure_and_errors() {
         sq_empty: bool,
         cq_empty: bool,
         flush_fails: bool,
+        flush_errno: Errno,
         flushes: u8,
     }
 
@@ -201,6 +232,7 @@ fn uring_finish_wait_flush_backpressure_and_errors() {
         sq_empty,
         cq_empty,
         flush_fails,
+        flush_errno,
         flushes: 0,
     };
 
@@ -212,7 +244,7 @@ fn uring_finish_wait_flush_backpressure_and_errors() {
         |state| {
             state.flushes += 1;
             if state.flush_fails {
-                Err(IoError::Kernel(Errno::BUSY))
+                Err(IoError::Kernel(state.flush_errno))
             } else {
                 Ok(())
             }
@@ -225,7 +257,7 @@ fn uring_finish_wait_flush_backpressure_and_errors() {
     match outcome_kind {
         0..=2 => {
             if should_flush && flush_fails {
-                assert!(matches!(result, Err(IoError::Kernel(Errno::BUSY))));
+                assert!(matches!(result, Err(IoError::Kernel(errno)) if errno == flush_errno));
             } else {
                 assert!(result.is_ok());
             }
@@ -245,9 +277,12 @@ fn uring_finish_wait_flush_backpressure_and_errors() {
             }
         }
         5 => {
-            assert!(
-                matches!(result, Err(IoError::Kernel(errno)) if errno == Errno::from_raw_os_error(other_errno))
-            );
+            let expected = if (1..4096).contains(&other_errno) {
+                Errno::from_raw_os_error(other_errno)
+            } else {
+                Errno::IO
+            };
+            assert!(matches!(result, Err(IoError::Kernel(errno)) if errno == expected));
         }
         _ => {
             assert!(matches!(result, Err(IoError::Kernel(Errno::IO))));
@@ -256,58 +291,54 @@ fn uring_finish_wait_flush_backpressure_and_errors() {
 
     kani::cover!(should_flush && !flush_fails, "flushed pending sq");
     kani::cover!(should_flush && flush_fails, "flush error propagated");
+    kani::cover!(outcome_kind == 1 && sq_empty, "etime with empty sq");
+    kani::cover!(outcome_kind == 2 && sq_empty, "eintr with empty sq");
+    kani::cover!(outcome_kind == 3 && !cq_empty, "ebusy swallowed with cq");
+    kani::cover!(outcome_kind == 4 && !cq_empty, "eagain swallowed with cq");
     kani::cover!(
-        matches!(outcome_kind, 1 | 2) && sq_empty,
-        "etime or eintr with empty sq"
+        outcome_kind == 3 && cq_empty,
+        "ebusy propagated on empty cq"
     );
     kani::cover!(
-        matches!(outcome_kind, 3 | 4) && !cq_empty,
-        "backpressure swallowed with cq"
+        outcome_kind == 4 && cq_empty,
+        "eagain propagated on empty cq"
     );
     kani::cover!(
-        matches!(outcome_kind, 3 | 4) && cq_empty,
-        "backpressure propagated on empty cq"
+        outcome_kind == 5 && other_errno < 0,
+        "negative raw errno maps to eio"
     );
-    kani::cover!(outcome_kind == 5, "other errno propagated");
+    kani::cover!(
+        outcome_kind == 5 && other_errno >= 4096,
+        "out of range positive errno maps to eio"
+    );
+    kani::cover!(
+        outcome_kind == 5 && (1..4096).contains(&other_errno),
+        "in-range other errno preserved"
+    );
     kani::cover!(outcome_kind == 6, "non-os error falls back to eio");
-}
-
-/// Loop-free construction with no heap allocations in any `Holds`.
-fn empty_groups() -> ManuallyDrop<Groups> {
-    macro_rules! holds64 {
-        ($expr:expr) => {
-            [
-                $expr, $expr, $expr, $expr, $expr, $expr, $expr, $expr, $expr, $expr, $expr, $expr,
-                $expr, $expr, $expr, $expr, $expr, $expr, $expr, $expr, $expr, $expr, $expr, $expr,
-                $expr, $expr, $expr, $expr, $expr, $expr, $expr, $expr, $expr, $expr, $expr, $expr,
-                $expr, $expr, $expr, $expr, $expr, $expr, $expr, $expr, $expr, $expr, $expr, $expr,
-                $expr, $expr, $expr, $expr, $expr, $expr, $expr, $expr, $expr, $expr, $expr, $expr,
-                $expr, $expr, $expr, $expr,
-            ]
-        };
-    }
-    ManuallyDrop::new(Groups {
-        entry: [None; super::super::GROUPS],
-        ops: [0; super::super::GROUPS],
-        holds: holds64!(Holds::new()),
-    })
 }
 
 #[kani::proof]
 fn uring_reap_cancel_missed_ignores_invalid_targets() {
     let mut slots = [Slot::new(), Slot::new()];
-    let target_state = match kani::any::<u8>() % 4 {
+    let state_pick: u8 = kani::any();
+    kani::assume(state_pick < 4);
+    let target_state = match state_pick {
         0 => State::Free,
         1 => State::Flying,
         2 => State::Queued,
         _ => State::Done,
     };
-    let target_member = match kani::any::<u8>() % 4 {
+    let member_pick: u8 = kani::any();
+    kani::assume(member_pick < 4);
+    let init_misses: u8 = kani::any();
+    kani::assume(init_misses <= MAX_MISSES);
+    let target_member = match member_pick {
         0 => Member::Free,
         1 => Member::Held,
         2 => Member::HeldMissed,
         _ => Member::Started {
-            misses: kani::any::<u8>() % (MAX_MISSES + 1),
+            misses: init_misses,
         },
     };
     let slot_gen: u32 = kani::any();
@@ -315,6 +346,12 @@ fn uring_reap_cancel_missed_ignores_invalid_targets() {
     slots[0].generation = slot_gen;
     slots[0].member = target_member;
     slots[0].behind = Behind::None;
+
+    let sibling_gen: u32 = kani::any();
+    slots[1].state = State::Flying;
+    slots[1].generation = sibling_gen;
+    slots[1].member = Member::Held;
+    slots[1].behind = Behind::None;
 
     let key_slot: u32 = kani::any();
     kani::assume(key_slot <= 2);
@@ -324,6 +361,8 @@ fn uring_reap_cancel_missed_ignores_invalid_targets() {
         || target_state != State::Flying
         || target_member == Member::Free;
     kani::assume(is_invalid);
+    // Avoid matching the sibling slot when testing an invalid target for slot 0.
+    kani::assume(key_slot != 1 || key_gen != sibling_gen);
 
     // SAFETY: zero-length view is never dereferenced by `cancel_missed` or `start_member`.
     let sides = unsafe { Pinned::view(NonNull::dangling(), 0) };
@@ -345,12 +384,27 @@ fn uring_reap_cancel_missed_ignores_invalid_targets() {
     reap.cancel_missed(Key::new(key_slot, key_gen));
     assert!(reap.slots[0].member == target_member);
     assert!(reap.slots[0].behind == Behind::None);
+    assert!(reap.slots[1].member == Member::Held);
+    assert!(reap.slots[1].behind == Behind::None);
     assert!(*reap.behind == 0);
 
     // Out-of-bounds `start_member` is also a no-op.
     reap.start_member(2);
     assert!(reap.slots[0].member == target_member);
+    assert!(reap.slots[1].member == Member::Held);
     assert!(*reap.behind == 0);
+
+    // `start_member` on non-flying, free, or already-started slot must be a no-op.
+    let start_is_noop = target_state != State::Flying
+        || matches!(target_member, Member::Free | Member::Started { .. });
+    if start_is_noop {
+        reap.start_member(0);
+        assert!(reap.slots[0].state == target_state);
+        assert!(reap.slots[0].member == target_member);
+        assert!(reap.slots[0].behind == Behind::None);
+        assert!(reap.slots[1].member == Member::Held);
+        assert!(*reap.behind == 0);
+    }
 
     kani::cover!(key_slot == 2, "out of bounds slot");
     kani::cover!(key_slot == 0 && key_gen != slot_gen, "stale generation");
@@ -364,6 +418,16 @@ fn uring_reap_cancel_missed_ignores_invalid_targets() {
             && target_state == State::Flying
             && target_member == Member::Free,
         "free chain member"
+    );
+    kani::cover!(
+        start_is_noop && target_state != State::Flying,
+        "start_member ignores non-flying slot"
+    );
+    kani::cover!(
+        start_is_noop
+            && target_state == State::Flying
+            && matches!(target_member, Member::Started { misses } if misses > 0),
+        "start_member preserves started misses"
     );
 }
 
@@ -398,49 +462,55 @@ fn uring_reap_cancel_missed_and_start_member_state_machine() {
     let mut missed_while_held = false;
     let mut started_misses = 0u8;
     let mut cancel_queued = false;
-    let mut expected_behind = 0u32;
     let mut promoted_held_missed = false;
     let mut hit_miss_cap = false;
     let mut started_without_miss = false;
+    let mut repeated_miss_while_queued = false;
+    let mut redundant_start_after_started = false;
 
     let mut step = 0usize;
     while step < 6 {
         let action: u8 = kani::any();
-        match action % 4 {
+        kani::assume(action < 4);
+        match action {
             0 => {
                 // Matching cancel miss.
                 reap.cancel_missed(Key::new(0, slot_gen));
                 if !started {
                     missed_while_held = true;
                 } else if started_misses < MAX_MISSES {
+                    if cancel_queued {
+                        repeated_miss_while_queued = true;
+                    }
                     started_misses += 1;
                     cancel_queued = true;
-                    expected_behind += 1;
                 } else {
                     hit_miss_cap = true;
                 }
             }
-            1 if !started => {
-                // Predecessor completed, starting this member once.
+            1 => {
+                // Calling `start_member` starts once and is a no-op once already started.
                 reap.start_member(0);
-                if missed_while_held {
-                    cancel_queued = true;
-                    expected_behind += 1;
-                    promoted_held_missed = true;
-                } else {
-                    started_without_miss = true;
+                if !started {
+                    if missed_while_held {
+                        cancel_queued = true;
+                        promoted_held_missed = true;
+                    } else {
+                        started_without_miss = true;
+                    }
+                    started = true;
+                    missed_while_held = false;
+                    started_misses = 0;
+                } else if started_misses > 0 {
+                    redundant_start_after_started = true;
                 }
-                started = true;
-                missed_while_held = false;
-                started_misses = 0;
             }
             2 => {
-                // Model `Queue::flush_behind` draining pending cancels.
+                // Model `Queue::flush_behind` decrementing `behind` by one per cleared slot.
                 if reap.slots[0].behind == Behind::Cancel {
                     reap.slots[0].behind = Behind::None;
-                    *reap.behind = 0;
+                    *reap.behind = reap.behind.saturating_sub(1);
                     cancel_queued = false;
-                    expected_behind = 0;
                 }
             }
             _ => {
@@ -465,7 +535,7 @@ fn uring_reap_cancel_missed_and_start_member_state_machine() {
             assert!(misses <= MAX_MISSES);
         }
         assert!((reap.slots[0].behind == Behind::Cancel) == cancel_queued);
-        assert!(*reap.behind == expected_behind);
+        assert!(*reap.behind == u32::from(cancel_queued));
         step += 1;
     }
 
@@ -475,4 +545,12 @@ fn uring_reap_cancel_missed_and_start_member_state_machine() {
     );
     kani::cover!(started_without_miss, "held starts cleanly without cancel");
     kani::cover!(hit_miss_cap, "started misses bounded by max");
+    kani::cover!(
+        repeated_miss_while_queued,
+        "repeated miss does not overcount behind"
+    );
+    kani::cover!(
+        redundant_start_after_started,
+        "redundant start_member preserves misses"
+    );
 }

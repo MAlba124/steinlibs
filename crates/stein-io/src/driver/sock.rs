@@ -16,10 +16,7 @@ pub(super) enum Sent {
 /// count, as the peer has them.
 pub(super) fn sent_so_far(op: &Op, stopping: bool, res: i32) -> Sent {
     if res < 0 {
-        let error = res
-            .checked_neg()
-            .filter(|code| (1..4096).contains(code))
-            .map_or(Errno::IO, Errno::from_raw_os_error);
+        let error = errno_of_res(res);
         let halted = stopping && matches!(error, Errno::CANCELED | Errno::INTR);
         return Sent::Ended(match halted && op.sent > 0 {
             true => Ok(op.sent),
@@ -31,6 +28,17 @@ pub(super) fn sent_so_far(op: &Op, stopping: bool, res: i32) -> Sent {
         true => Sent::Ended(Ok(sent)),
         false => Sent::Short(sent),
     }
+}
+
+/// Next file write offset after `sent` bytes, keeping [`POSITION`] and rejecting overflow
+/// or aliasing [`POSITION`].
+pub(super) fn next_write_offset(offset: u64, sent: u32) -> Option<u64> {
+    if offset == POSITION {
+        return Some(POSITION);
+    }
+    offset
+        .checked_add(u64::from(sent))
+        .filter(|&next| next != POSITION)
 }
 
 impl Io {
@@ -125,7 +133,7 @@ impl Io {
 
     pub(super) fn done_accept(&mut self, id: OpId, op: Op, stopping: bool, cqe: &Cqe) {
         if cqe.res < 0 {
-            return self.retire(id, Err(Errno::from_raw_os_error(-cqe.res)), None);
+            return self.retire(id, Err(errno_of_res(cqe.res)), None);
         }
         // SAFETY: fresh from the kernel, nothing else has its number.
         let new = unsafe { OwnedFd::from_raw_fd(cqe.res) };
@@ -191,7 +199,7 @@ impl Io {
         };
         if cqe.res < 0 {
             self.free_buf(bid);
-            return self.retire(id, Err(Errno::from_raw_os_error(-cqe.res)), None);
+            return self.retire(id, Err(errno_of_res(cqe.res)), None);
         }
         let count = cqe.res as u32;
         let buf = Some(self.landed(bid, count));
@@ -230,15 +238,16 @@ impl Io {
     }
 
     fn selected_failed(&mut self, id: OpId, stopping: bool, cqe: &Cqe) {
+        let err = errno_of_res(cqe.res);
         // ENOBUFS ends the submission, not the connection. Rearm later.
-        if -cqe.res == Errno::NOBUFS.raw_os_error() {
+        if err == Errno::NOBUFS {
             if self.stopped(id, stopping) {
                 return;
             }
             return self.park_for_rearm(id);
         }
         if !cqe.more() {
-            self.retire(id, Err(Errno::from_raw_os_error(-cqe.res)), None);
+            self.retire(id, Err(err), None);
         }
     }
 
@@ -303,16 +312,12 @@ impl Io {
         let fd = raw(op.fd);
         let rest = match op.kind {
             // Explicit offsets advance, POSITION stays.
-            Kind::Write if offset != POSITION => queue::Op::Write {
-                fd,
-                mem,
-                at: offset + sent as u64,
-            },
-            Kind::Write => queue::Op::Write {
-                fd,
-                mem,
-                at: POSITION,
-            },
+            Kind::Write => {
+                let Some(at) = next_write_offset(offset, sent) else {
+                    return self.retire(id, Err(Errno::FBIG), None);
+                };
+                queue::Op::Write { fd, mem, at }
+            }
             _ => queue::Op::Send { fd, mem },
         };
         let pushed = self.resubmit(id, rest);
@@ -401,7 +406,7 @@ impl Io {
 
     pub(super) fn done_recvfrom(&mut self, id: OpId, op: Op, stopping: bool, cqe: &Cqe) {
         if cqe.res < 0 {
-            return self.retire(id, Err(Errno::from_raw_os_error(-cqe.res)), None);
+            return self.retire(id, Err(errno_of_res(cqe.res)), None);
         }
         let Some(bid) = self.ops.take_arena_buf(id) else {
             return;
@@ -454,7 +459,7 @@ impl Io {
 
     pub(super) fn done_connect(&mut self, id: OpId, op: Op, res: i32) {
         if res < 0 {
-            return self.retire(id, Err(Errno::from_raw_os_error(-res)), None);
+            return self.retire(id, Err(errno_of_res(res)), None);
         }
         // Refused connects are writable too, so check `SO_ERROR`.
         let r = match borrow(&self.owned, op.fd) {
@@ -533,7 +538,7 @@ impl Io {
 
     pub(super) fn done_recv_into(&mut self, id: OpId, op: Op, res: i32) {
         if res < 0 {
-            return self.retire(id, Err(Errno::from_raw_os_error(-res)), None);
+            return self.retire(id, Err(errno_of_res(res)), None);
         }
         let Some(bid) = self.ops.take_arena_buf(id) else {
             return;

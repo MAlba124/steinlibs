@@ -210,7 +210,7 @@ impl Io {
         let raw_fd = wake_fd.as_raw_fd();
         if res < 0 {
             self.drop_wake();
-            return self.deliver_wake(Err(Errno::from_raw_os_error(-res)));
+            return self.deliver_wake(Err(errno_of_res(res)));
         }
         fds::drain(wake_fd.as_fd());
         let result = match self.arm_wake(raw_fd) {
@@ -296,7 +296,7 @@ impl Io {
         if c.res < 0 {
             // Not polled again, so no spin on a poll that fails at once. No value.
             self.drop_mail();
-            return self.deliver_mail(MAIL, Err(Errno::from_raw_os_error(-c.res)));
+            return self.deliver_mail(MAIL, Err(errno_of_res(c.res)));
         }
         self.read_mail();
         let Some(fd) = self.mail.as_ref().map(|(rx, _)| rx.as_raw_fd()) else {

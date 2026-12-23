@@ -28,7 +28,7 @@ pub(super) struct Span {
     meta: u32,
 }
 
-const SPAN_POS_MASK: u32 = (1 << 28) - 1;
+pub(super) const SPAN_POS_MASK: u32 = (1 << 28) - 1;
 const SPAN_REGION_SHIFT: u32 = 28;
 const SPAN_REGION_MASK: u32 = 0x7;
 const SPAN_WRITES_BIT: u32 = 1 << 31;

@@ -132,7 +132,7 @@ fn timer_heap_functional_equivalence_4_slots() {
     let mut hit_full = false;
     let mut hit_absent_remove = false;
     let mut hit_empty_pop = false;
-    let mut hit_tie_break = false;
+    let mut hit_tie_break_sift = false;
 
     // Four ranks cover every total order and tie pattern across 4 slots.
     let mut step = 0usize;
@@ -144,8 +144,15 @@ fn timer_heap_functional_equivalence_4_slots() {
                 let slot_idx: u32 = (kani::any::<u8>() & 3) as u32;
                 let deadline: u8 = kani::any::<u8>() & 3;
                 if model[slot_idx as usize].is_none() {
+                    let beat_larger_tied_root = heap
+                        .first()
+                        .is_some_and(|root| root.at == deadline && slot_idx < root.slot);
                     model[slot_idx as usize] = Some(deadline);
                     timer_heap_push(&mut positions, &mut heap, slot_idx, deadline);
+                    if beat_larger_tied_root {
+                        assert!(heap.first().is_some_and(|root| root.slot == slot_idx));
+                        hit_tie_break_sift = true;
+                    }
                     if heap.len() == 4 {
                         hit_full = true;
                     }
@@ -161,39 +168,74 @@ fn timer_heap_functional_equivalence_4_slots() {
                 }
             }
             _ => {
-                let had_tie = if let Some(first) = heap.first() {
-                    let slice = heap.as_slice();
-                    let mut scan = 1usize;
-                    let mut tied = false;
-                    while scan < slice.len() {
-                        if slice[scan].at == first.at {
-                            tied = true;
-                        }
-                        scan += 1;
-                    }
-                    tied
-                } else {
-                    false
-                };
                 let popped = timer_heap_pop_root(&mut positions, &mut heap);
                 let expected = model_pop_min(&mut model);
                 assert!(popped == expected);
                 if popped.is_none() {
                     hit_empty_pop = true;
                 }
-                if had_tie {
-                    hit_tie_break = true;
-                }
             }
         }
+        check_timer_heap_invariants(&positions, heap.as_slice(), &model);
         step += 1;
     }
 
-    check_timer_heap_invariants(&positions, heap.as_slice(), &model);
     kani::cover!(hit_full, "filled all four slots");
     kani::cover!(hit_absent_remove, "removed absent slot");
     kani::cover!(hit_empty_pop, "popped empty heap");
-    kani::cover!(hit_tie_break, "broke tie by slot index");
+    kani::cover!(hit_tie_break_sift, "smaller slot sifted past tied root");
+}
+
+#[kani::proof]
+#[kani::unwind(5)]
+fn timer_heap_full_4_slots_pop_remove_and_reuse() {
+    let mut positions = [NONE; 4];
+    let mut heap = FixedHeap::<4>::new();
+    let mut model: [Option<u8>; 4] = [None; 4];
+
+    let mut slot_idx = 0u32;
+    while slot_idx < 4 {
+        let deadline: u8 = kani::any::<u8>() & 3;
+        model[slot_idx as usize] = Some(deadline);
+        timer_heap_push(&mut positions, &mut heap, slot_idx, deadline);
+        slot_idx += 1;
+    }
+    check_timer_heap_invariants(&positions, heap.as_slice(), &model);
+
+    // Free one slot from a full 4-slot heap by pop or targeted remove.
+    let use_pop: bool = kani::any();
+    let freed_slot = if use_pop {
+        let popped = timer_heap_pop_root(&mut positions, &mut heap);
+        let expected = model_pop_min(&mut model);
+        assert!(popped == expected);
+        assert!(popped.is_some());
+        popped.unwrap_or(0)
+    } else {
+        let target: u32 = (kani::any::<u8>() & 3) as u32;
+        assert!(timer_heap_remove(&mut positions, &mut heap, target));
+        assert!(model[target as usize].take().is_some());
+        target
+    };
+    check_timer_heap_invariants(&positions, heap.as_slice(), &model);
+
+    // Re-push the freed slot with a fresh deadline and pop root.
+    let new_deadline: u8 = kani::any::<u8>() & 3;
+    model[freed_slot as usize] = Some(new_deadline);
+    timer_heap_push(&mut positions, &mut heap, freed_slot, new_deadline);
+    check_timer_heap_invariants(&positions, heap.as_slice(), &model);
+
+    let popped_after = timer_heap_pop_root(&mut positions, &mut heap);
+    assert!(popped_after == model_pop_min(&mut model));
+    check_timer_heap_invariants(&positions, heap.as_slice(), &model);
+
+    kani::cover!(
+        use_pop && popped_after == Some(freed_slot),
+        "reused popped slot won next min"
+    );
+    kani::cover!(
+        !use_pop && popped_after != Some(freed_slot),
+        "reused removed slot stayed behind min"
+    );
 }
 
 #[kani::proof]

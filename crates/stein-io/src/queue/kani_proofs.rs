@@ -441,16 +441,24 @@ fn queue_free_slot_retirement_and_reuse() {
     let prev_gen: u32 = kani::any();
     let prev_free: u32 = kani::any();
     let prev_retired: u32 = kani::any();
-    kani::assume(prev_retired < u32::MAX);
+    kani::assume(prev_retired < u32::MAX - 1);
 
     let other_gen: u32 = kani::any();
-    let other_index = ((target_index + 1) % 3) as usize;
+    let other_index = if target_index == 2 {
+        0usize
+    } else {
+        (target_index + 1) as usize
+    };
     slots[other_index].generation = other_gen;
     slots[other_index].state = State::Flying;
 
+    let state_pick: u8 = kani::any();
+    kani::assume(state_pick < 3);
+    let member_pick: u8 = kani::any();
+    kani::assume(member_pick < 4);
     let slot = &mut slots[target_index as usize];
     slot.generation = prev_gen;
-    slot.state = match kani::any::<u8>() % 3 {
+    slot.state = match state_pick {
         0 => State::Flying,
         1 => State::Queued,
         _ => State::Done,
@@ -460,7 +468,9 @@ fn queue_free_slot_retirement_and_reuse() {
     };
     #[cfg(uring)]
     {
-        slot.behind = match kani::any::<u8>() % 3 {
+        let behind_pick: u8 = kani::any();
+        kani::assume(behind_pick < 3);
+        slot.behind = match behind_pick {
             0 => Behind::None,
             1 => Behind::Op,
             _ => Behind::Cancel,
@@ -474,7 +484,7 @@ fn queue_free_slot_retirement_and_reuse() {
             Behind::None
         };
     }
-    slot.member = match kani::any::<u8>() % 4 {
+    slot.member = match member_pick {
         0 => Member::Free,
         1 => Member::Held,
         2 => Member::HeldMissed,
@@ -485,6 +495,7 @@ fn queue_free_slot_retirement_and_reuse() {
     slot.heap_pos = kani::any();
     slot.next = kani::any();
 
+    let old_key = Key::new(target_index, prev_gen);
     let mut free = prev_free;
     let mut retired = prev_retired;
     free_slot(&mut slots, &mut free, &mut retired, target_index);
@@ -499,6 +510,7 @@ fn queue_free_slot_retirement_and_reuse() {
     assert!(cleared.heap_pos == NONE);
     assert!(cleared.generation == prev_gen.wrapping_add(1));
 
+    let mut reused_and_retired = false;
     if prev_gen == u32::MAX {
         assert!(cleared.generation == 0);
         assert!(cleared.next == NONE);
@@ -509,6 +521,34 @@ fn queue_free_slot_retirement_and_reuse() {
         assert!(cleared.next == prev_free);
         assert!(free == target_index);
         assert!(retired == prev_retired);
+
+        // Pop the reused slot from the LIFO free list, re-arm, and free a second time.
+        let popped = free;
+        free = slots[popped as usize].next;
+        assert!(popped == target_index);
+        assert!(free == prev_free);
+
+        let reused_gen = slots[popped as usize].generation;
+        let reused_key = Key::new(popped, reused_gen);
+        assert!(reused_key != old_key);
+        slots[popped as usize].state = State::Flying;
+
+        free_slot(&mut slots, &mut free, &mut retired, popped);
+        let second_gen = slots[popped as usize].generation;
+        if prev_gen == u32::MAX - 1 {
+            assert!(second_gen == 0);
+            assert!(slots[popped as usize].next == NONE);
+            assert!(free == prev_free);
+            assert!(retired == prev_retired + 1);
+            reused_and_retired = true;
+        } else {
+            assert!(second_gen == prev_gen + 2);
+            assert!(Key::new(popped, second_gen) != reused_key);
+            assert!(Key::new(popped, second_gen) != old_key);
+            assert!(free == popped);
+            assert!(slots[popped as usize].next == prev_free);
+            assert!(retired == prev_retired);
+        }
     }
 
     // Untouched slot keeps its state and generation.
@@ -516,11 +556,15 @@ fn queue_free_slot_retirement_and_reuse() {
     assert!(slots[other_index].state == State::Flying);
 
     kani::cover!(prev_gen == u32::MAX, "generation wrapped and retired slot");
-    kani::cover!(prev_gen != u32::MAX, "reused slot pushed to free list");
+    kani::cover!(reused_and_retired, "reused once then retired on wrap");
+    kani::cover!(
+        prev_gen < u32::MAX - 1,
+        "reused twice with distinct generations"
+    );
 }
 
 #[kani::proof]
-fn queue_ring_geometry_bounds_and_alignment() {
+fn queue_ring_pages_for_bounds() {
     let raw_page: libc::c_long = kani::any();
     let page_bytes = normalize_page_size(raw_page);
     assert!(page_bytes >= PAGE);
@@ -538,14 +582,26 @@ fn queue_ring_geometry_bounds_and_alignment() {
 
     let entries: u16 = kani::any();
     let entries_ok = valid_ring_entries(entries);
-    assert!(entries_ok == (entries != 0 && entries.is_power_of_two() && entries <= 1 << 15));
+    assert!(entries_ok == (entries != 0 && entries.is_power_of_two()));
 
-    // Check `ring_pages_for` on both normalized page sizes and arbitrary tiny/zero page sizes.
+    // Check `ring_pages_for` on arbitrary page sizes including zero and sub-entry sizes.
     let any_entries: usize = kani::any();
     let any_page: usize = kani::any();
     let pages_any = ring_pages_for(any_entries, any_page);
-    if any_page < RING_ENTRY {
-        assert!(pages_any == any_entries);
+    if any_page == 0 {
+        assert!(pages_any == 0);
+    } else if any_page < RING_ENTRY
+        && let Some(need_bytes) = any_entries.checked_mul(RING_ENTRY)
+    {
+        if need_bytes == 0 {
+            assert!(pages_any == 0);
+        } else {
+            assert!(pages_any >= 1);
+            let upper = (pages_any as u128) * (any_page as u128);
+            let lower = ((pages_any - 1) as u128) * (any_page as u128);
+            assert!(lower < need_bytes as u128);
+            assert!(need_bytes as u128 <= upper);
+        }
     }
 
     let pages_norm = ring_pages_for(any_entries, page_bytes);
@@ -555,41 +611,82 @@ fn queue_ring_geometry_bounds_and_alignment() {
         assert!(pages_norm == 0);
     } else {
         assert!(pages_norm >= 1);
-        let lower = u128::from((pages_norm - 1) as u64) * u128::from(per_page as u64);
-        let upper = u128::from(pages_norm as u64) * u128::from(per_page as u64);
-        assert!(lower < u128::from(any_entries as u64));
-        assert!(u128::from(any_entries as u64) <= upper);
-    }
-
-    let addr: usize = kani::any();
-    let group_ok = valid_ring_group(addr, entries, page_bytes);
-    assert!(group_ok == (addr != 0 && entries_ok && addr.is_multiple_of(page_bytes)));
-
-    let used_pages: usize = kani::any();
-    let total_pages: usize = kani::any();
-    let planned = plan_ring_slice(used_pages, total_pages, entries, page_bytes);
-    let need_pages = ring_pages_for(entries as usize, page_bytes);
-    let fits = entries_ok
-        && used_pages
-            .checked_add(need_pages)
-            .is_some_and(|end| end <= total_pages);
-    assert!(planned.is_ok() == fits);
-    if let Ok(slice) = planned {
-        assert!(slice.page_offset == used_pages);
-        assert!(slice.pages == need_pages);
-        assert!(slice.pages >= 1);
-        assert!(slice.page_offset + slice.pages <= total_pages);
-        assert!(slice.byte_len == slice.pages * page_bytes);
-        assert!(slice.byte_len.is_multiple_of(page_bytes));
-        assert!(slice.byte_len >= entries as usize * RING_ENTRY);
+        let lower = ((pages_norm - 1) as u128) * (per_page as u128);
+        let upper = (pages_norm as u128) * (per_page as u128);
+        assert!(lower < any_entries as u128);
+        assert!(any_entries as u128 <= upper);
     }
 
     kani::cover!(page_bytes > PAGE, "non-4k power of two page size");
+    kani::cover!(any_page == 0, "zero page size handled");
+    kani::cover!(
+        any_page > 0 && any_page < RING_ENTRY && any_entries > 0,
+        "sub-entry page size rounds up"
+    );
+    kani::cover!(!entries_ok, "invalid ring entries rejected");
+}
+
+#[kani::proof]
+fn queue_ring_slice_and_group_validation() {
+    let entries: u16 = kani::any();
+    let entries_ok = valid_ring_entries(entries);
+    let any_page: usize = kani::any();
+    let valid_any_page = any_page >= PAGE && any_page.is_power_of_two();
+
+    let addr: usize = kani::any();
+    let group_ok = valid_ring_group(addr, entries, any_page);
+    assert!(
+        group_ok == (addr != 0 && entries_ok && valid_any_page && addr.is_multiple_of(any_page))
+    );
+
+    let used_pages: usize = kani::any();
+    let total_pages: usize = kani::any();
+    let planned = plan_ring_slice(used_pages, total_pages, entries, any_page);
+    let expected_pages = if valid_any_page {
+        (entries as usize).div_ceil(any_page / RING_ENTRY)
+    } else {
+        0
+    };
+    let expected_bytes = expected_pages.checked_mul(any_page);
+    let fits = entries_ok
+        && valid_any_page
+        && expected_bytes.is_some()
+        && used_pages
+            .checked_add(expected_pages)
+            .is_some_and(|end| end <= total_pages);
+    assert!(planned.is_ok() == fits);
+    match planned {
+        Ok(slice) => {
+            assert!(slice.page_offset == used_pages);
+            assert!(slice.pages == expected_pages);
+            assert!(slice.pages >= 1);
+            assert!(slice.page_offset + slice.pages <= total_pages);
+            assert!(Some(slice.byte_len) == expected_bytes);
+            assert!(slice.byte_len.is_multiple_of(any_page));
+            assert!(slice.byte_len >= entries as usize * RING_ENTRY);
+        }
+        Err(IoError::BadArena { bytes, buffer }) => {
+            if !entries_ok {
+                assert!(bytes == entries as usize && buffer == 0);
+            } else if !valid_any_page {
+                assert!(bytes == any_page && buffer == PAGE);
+            } else {
+                assert!(bytes == total_pages.saturating_mul(any_page));
+                assert!(buffer == entries as usize * RING_ENTRY);
+            }
+        }
+        Err(_) => assert!(false),
+    }
+
+    kani::cover!(
+        entries_ok && !valid_any_page && planned.is_err(),
+        "invalid page size rejected by plan_ring_slice"
+    );
     kani::cover!(group_ok, "valid ring group");
     kani::cover!(planned.is_ok(), "planned ring slice");
     kani::cover!(!entries_ok, "invalid ring entries rejected");
     kani::cover!(
-        entries_ok && planned.is_err(),
+        entries_ok && valid_any_page && planned.is_err(),
         "insufficient ring pages rejected"
     );
 }
@@ -597,6 +694,13 @@ fn queue_ring_geometry_bounds_and_alignment() {
 #[kani::proof]
 fn queue_value_types_mem_key_and_cqe() {
     let base_addr: usize = kani::any();
+    let raw_len: usize = kani::any();
+    // SAFETY: pointer is never dereferenced in this value-type proof.
+    let raw_mem = unsafe { Mem::raw(core::ptr::without_provenance_mut(base_addr), raw_len) };
+    assert!(raw_mem.ptr() == core::ptr::without_provenance_mut(base_addr));
+    assert!(raw_mem.len() == raw_len.min(u32::MAX as usize));
+    assert!(raw_mem.fixed().is_none());
+
     let mem_len: u32 = kani::any();
     let fixed: u16 = kani::any();
     let tag: u64 = kani::any();
@@ -606,6 +710,7 @@ fn queue_value_types_mem_key_and_cqe() {
         fixed,
         tag,
     };
+    assert!(mem.fixed() == (fixed != u16::MAX).then_some(fixed));
 
     let at: usize = kani::any();
     let req_len: usize = kani::any();
@@ -619,11 +724,26 @@ fn queue_value_types_mem_key_and_cqe() {
     assert!(sub.fixed() == mem.fixed());
     assert!(sub.tag == tag);
 
+    // Composition law: a subslice of a subslice stays within the parent slice.
+    let inner_at: usize = kani::any();
+    let inner_req: usize = kani::any();
+    let inner = sub.part(inner_at, inner_req);
+    let inner_clamped_at = inner_at.min(sub.len());
+    let inner_clamped_len = inner_req.min(sub.len() - inner_clamped_at);
+    assert!(inner.ptr() == sub.ptr().wrapping_add(inner_clamped_at));
+    assert!(inner.len() == inner_clamped_len);
+    assert!(clamped_at + inner_clamped_at + inner.len() <= mem.len());
+    assert!(inner.fixed() == mem.fixed());
+    assert!(inner.tag == tag);
+
     let slot_idx: u32 = kani::any();
     let generation: u32 = kani::any();
     let key = Key::new(slot_idx, generation);
     assert!(key.slot() == slot_idx);
     assert!(key.generation() == generation);
+    if slot_idx < MAX_SLOTS {
+        assert!(key.0 & (MAX_SLOTS as u64) == 0);
+    }
     let raw_key: u64 = kani::any();
     let roundtrip = Key(raw_key);
     assert!(Key::new(roundtrip.slot(), roundtrip.generation()) == roundtrip);
@@ -657,6 +777,9 @@ fn queue_value_types_mem_key_and_cqe() {
         }
     }
 
+    kani::cover!(raw_len > u32::MAX as usize, "mem raw clamps len to u32 max");
+    kani::cover!(mem.fixed().is_some(), "mem fixed index present");
+    kani::cover!(mem.fixed().is_none(), "mem unfixed sentinel");
     kani::cover!(res == i32::MIN, "cqe i32 min maps to eio");
     kani::cover!(res == -4096, "cqe out of range negative maps to eio");
     kani::cover!(res < 0 && res > -4096, "cqe valid negated errno");
@@ -664,9 +787,13 @@ fn queue_value_types_mem_key_and_cqe() {
     kani::cover!(cqe.buffer().is_some() && cqe.more(), "cqe buffer with more");
     kani::cover!(cqe.is_posted(), "cqe posted");
     kani::cover!(at > mem_len as usize, "mem part offset clamped");
+    kani::cover!(
+        slot_idx < MAX_SLOTS && generation == u32::MAX,
+        "valid slot clear of cancel bit"
+    );
 }
 
-fn empty_groups() -> core::mem::ManuallyDrop<Groups> {
+pub(super) fn empty_groups() -> core::mem::ManuallyDrop<Groups> {
     macro_rules! holds64 {
         ($expr:expr) => {
             [
@@ -692,29 +819,47 @@ fn queue_groups_ended_and_drop_index() {
     let mut groups = empty_groups();
 
     let group_idx: usize = if kani::any() { 0 } else { GROUPS - 1 };
+    // Fixed index 1 is always distinct from both 0 and GROUPS - 1.
+    const SIBLING_IDX: usize = 1;
     let initial_ops: u32 = kani::any();
     kani::assume(initial_ops <= 2);
+    let has_entry: bool = kani::any();
     let removed: bool = kani::any();
 
-    groups.entry[group_idx] = Some(GroupEntry {
-        ring: core::ptr::null_mut(),
-        entries: 2,
-        tail: 0,
-        head: 0,
-        removed,
-    });
+    if has_entry {
+        groups.entry[group_idx] = Some(GroupEntry {
+            ring: core::ptr::null_mut(),
+            entries: 2,
+            tail: 0,
+            head: 0,
+            removed,
+        });
+    }
     groups.ops[group_idx] = initial_ops;
     groups.holds[group_idx].reset(2);
     assert!(groups.holds[group_idx].insert(7, 0x1000, 16));
 
-    // Non-group ops and out-of-range group ids are no-ops.
-    groups.ended(&Op::Nop);
-    groups.ended(&Op::RecvMulti {
+    // Sibling group must remain completely untouched across all operations.
+    groups.entry[SIBLING_IDX] = Some(GroupEntry {
+        ring: core::ptr::null_mut(),
+        entries: 2,
+        tail: 0,
+        head: 0,
+        removed: false,
+    });
+    groups.ops[SIBLING_IDX] = 1;
+
+    // Non-group ops and out-of-range group ids are no-ops for both `ended` and `handed_back`.
+    let oob_op = Op::RecvMulti {
         fd: Fd::Raw(0),
         group: Group(GROUPS as u16),
-    });
+    };
+    groups.ended(&Op::Nop);
+    groups.ended(&oob_op);
+    groups.handed_back(&Op::Nop, 7);
+    groups.handed_back(&oob_op, 7);
     assert!(groups.ops[group_idx] == initial_ops);
-    assert!(groups.entry[group_idx].is_some());
+    assert!(groups.entry[group_idx].is_some() == has_entry);
     assert!(groups.holds[group_idx].len() == 1);
 
     let op = if kani::any() {
@@ -731,21 +876,50 @@ fn queue_groups_ended_and_drop_index() {
         }
     };
 
+    // Exercise `handed_back` with both an absent bid and optionally the present bid.
+    groups.handed_back(&op, 8);
+    assert!(groups.holds[group_idx].len() == 1);
+    let return_bid: bool = kani::any();
+    if return_bid {
+        groups.handed_back(&op, 7);
+        assert!(groups.holds[group_idx].len() == 0);
+    }
+    let expected_holds_if_kept = usize::from(!return_bid);
+
     groups.ended(&op);
     let after_first = initial_ops.saturating_sub(1);
     assert!(groups.ops[group_idx] == after_first);
 
-    let dropped_after_first = removed && after_first == 0;
-    assert!(groups.entry[group_idx].is_none() == dropped_after_first);
-    assert!(groups.holds[group_idx].len() == usize::from(!dropped_after_first));
+    let dropped_after_first = has_entry && removed && after_first == 0;
+    assert!(groups.entry[group_idx].is_none() == (!has_entry || dropped_after_first));
+    assert!(
+        groups.holds[group_idx].len()
+            == if dropped_after_first {
+                0
+            } else {
+                expected_holds_if_kept
+            }
+    );
 
     // Second op ending drops a removed group that started with 2 ops.
     if initial_ops == 2 {
         groups.ended(&op);
         assert!(groups.ops[group_idx] == 0);
-        assert!(groups.entry[group_idx].is_none() == removed);
-        assert!(groups.holds[group_idx].len() == usize::from(!removed));
+        let dropped_after_second = has_entry && removed;
+        assert!(groups.entry[group_idx].is_none() == (!has_entry || dropped_after_second));
+        assert!(
+            groups.holds[group_idx].len()
+                == if dropped_after_second {
+                    0
+                } else {
+                    expected_holds_if_kept
+                }
+        );
     }
+
+    // Sibling group stayed intact throughout.
+    assert!(groups.ops[SIBLING_IDX] == 1);
+    assert!(groups.entry[SIBLING_IDX].is_some());
 
     // Drop the single allocated `Holds` entry without looping over 64 empty entries.
     drop(core::mem::replace(
@@ -754,12 +928,20 @@ fn queue_groups_ended_and_drop_index() {
     ));
 
     kani::cover!(
-        removed && initial_ops == 2,
-        "removed group waits for last op"
+        has_entry && removed && initial_ops == 2 && !return_bid,
+        "removed group clears holds on last op"
     );
-    kani::cover!(removed && initial_ops == 0, "zero ops does not underflow");
     kani::cover!(
-        !removed && initial_ops == 1,
+        has_entry && removed && initial_ops == 0,
+        "zero ops does not underflow"
+    );
+    kani::cover!(
+        has_entry && !removed && initial_ops == 1,
         "active group retained at zero ops"
     );
+    kani::cover!(
+        !has_entry && initial_ops == 1,
+        "missing entry handled safely"
+    );
+    kani::cover!(return_bid, "handed_back removes held buffer");
 }

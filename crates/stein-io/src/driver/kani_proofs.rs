@@ -1,5 +1,5 @@
 use super::*;
-use crate::driver::sock::{Sent, sent_so_far};
+use crate::driver::sock::{Sent, next_write_offset, sent_so_far};
 
 #[kani::proof]
 fn driver_ring_size_bounds_and_power_of_two() {
@@ -13,15 +13,18 @@ fn driver_ring_size_bounds_and_power_of_two() {
         assert!(size.is_power_of_two());
         assert!(size <= 1 << 15);
         assert!((size as usize) <= count / 2);
-        assert!((size as usize) <= count);
         if size < (1 << 15) {
             assert!((size as usize) * 2 > count / 2);
         }
     }
 
-    kani::cover!(count < 8 && size == 0, "below minimum");
-    kani::cover!(count >= 8 && size == 4, "minimum non-zero ring");
-    kani::cover!(size == (1 << 15), "capped at 32768");
+    kani::cover!(count == 7 && size == 0, "just below minimum");
+    kani::cover!(count == 8 && size == 4, "exact minimum non-zero ring");
+    kani::cover!(
+        count == (1 << 16) - 1 && size == (1 << 14),
+        "just below max cap"
+    );
+    kani::cover!(count == (1 << 16) && size == (1 << 15), "exact max cap");
     kani::cover!(count == usize::MAX, "usize max count");
 }
 
@@ -62,8 +65,24 @@ fn driver_sent_so_far_progress_stopping_and_overflows() {
     kani::cover!(res == i32::MIN, "i32 min maps to eio");
     kani::cover!(res == -4096, "out of range negative maps to eio");
     kani::cover!(
-        res < 0 && stopping && op.sent > 0 && matches!(outcome, Sent::Ended(Ok(_))),
-        "stopping with partial bytes returns sent"
+        res == -libc::EINTR && stopping && op.sent > 0,
+        "stopping eintr with partial bytes returns sent"
+    );
+    kani::cover!(
+        res == -libc::ECANCELED && stopping && op.sent > 0,
+        "stopping ecanceled with partial bytes returns sent"
+    );
+    kani::cover!(
+        res == -libc::ECANCELED && stopping && op.sent == 0,
+        "stopping ecanceled with zero sent returns error"
+    );
+    kani::cover!(
+        res == -libc::ECANCELED && !stopping && op.sent > 0,
+        "non-stopping ecanceled returns error"
+    );
+    kani::cover!(
+        res < 0 && stopping && op.sent > 0 && matches!(outcome, Sent::Ended(Err(_))),
+        "stopping non-cancel error returns error"
     );
     kani::cover!(res == 0 && op.sent < op.len, "zero bytes ends short send");
     kani::cover!(
@@ -80,10 +99,54 @@ fn driver_sent_so_far_progress_stopping_and_overflows() {
     );
 }
 
-fn check_span_bijection(ops: &Table, span_slots: &[u32], total_slots: usize) {
+#[kani::proof]
+fn driver_next_write_offset_bounds() {
+    let offset: u64 = kani::any();
+    let sent: u32 = kani::any();
+    let next = next_write_offset(offset, sent);
+
+    if offset == POSITION {
+        assert!(next == Some(POSITION));
+    } else {
+        let wide = u128::from(offset) + u128::from(sent);
+        if wide >= u128::from(POSITION) {
+            assert!(next.is_none());
+        } else {
+            assert!(next == Some(wide as u64));
+            if let Some(advanced) = next {
+                assert!(advanced != POSITION);
+                assert!(advanced >= offset);
+            }
+        }
+    }
+
+    kani::cover!(
+        offset == POSITION && sent > 0,
+        "position sentinel preserved"
+    );
+    kani::cover!(
+        offset != POSITION && sent > 0 && next.is_some(),
+        "offset advances cleanly"
+    );
+    kani::cover!(
+        offset != POSITION && offset.checked_add(u64::from(sent)) == Some(POSITION),
+        "sum aliasing position rejected"
+    );
+    kani::cover!(
+        offset != POSITION && offset.checked_add(u64::from(sent)).is_none(),
+        "u64 overflow rejected"
+    );
+}
+
+fn check_span_bijection(
+    ops: &Table,
+    span_slots: &[u32],
+    total_slots: usize,
+    expected_spans: &[Option<(u16, bool, usize, u32)>; 3],
+) {
     assert!(span_slots.len() <= total_slots);
 
-    let mut seen = [false; 4];
+    let mut seen = [false; 3];
     let mut pos = 0usize;
     while pos < span_slots.len() {
         let slot_index = span_slots[pos] as usize;
@@ -94,6 +157,14 @@ fn check_span_bijection(ops: &Table, span_slots: &[u32], total_slots: usize) {
         assert!(span.is_some());
         if let Some(span) = span {
             assert!(span.pos() == pos as u32);
+            if let Some((exp_region, exp_writes, exp_at, exp_len)) = expected_spans[slot_index] {
+                assert!(span.region() == exp_region);
+                assert!(span.writes() == exp_writes);
+                assert!(span.at == exp_at);
+                assert!(span.len == exp_len);
+            } else {
+                assert!(false);
+            }
         }
         pos += 1;
     }
@@ -103,12 +174,14 @@ fn check_span_bijection(ops: &Table, span_slots: &[u32], total_slots: usize) {
         match ops.slot_span(slot_index as u32) {
             Some(span) => {
                 assert!(seen[slot_index]);
+                assert!(expected_spans[slot_index].is_some());
                 let pos = span.pos() as usize;
                 assert!(pos < span_slots.len());
                 assert!(span_slots[pos] == slot_index as u32);
             }
             None => {
                 assert!(!seen[slot_index]);
+                assert!(expected_spans[slot_index].is_none());
             }
         }
         slot_index += 1;
@@ -122,12 +195,19 @@ fn driver_span_slots_swap_remove_bijection() {
     let mut span_slots: Vec<u32> = Vec::with_capacity(3);
     let mut handles: [Option<OpId>; 3] = [None; 3];
     let mut quarantined: [Option<u64>; 3] = [None; 3];
+    let mut expected_spans: [Option<(u16, bool, usize, u32)>; 3] = [None; 3];
 
+    let region_base: u16 = kani::any();
+    kani::assume((region_base as usize) < REGIONS);
     let mut idx = 0usize;
     while idx < 3 {
+        let region = (region_base + idx as u16) & ((REGIONS as u16) - 1);
+        let writes: bool = idx % 2 == 0;
+        let offset = idx * 16;
+        let len = 8u32;
         let pos = span_slots.len() as u32;
-        let span = Span::new(0, idx % 2 == 0, idx * 16, 8, pos);
-        let kind = if idx % 2 == 0 {
+        let span = Span::new(region, writes, offset, len, pos);
+        let kind = if writes {
             Kind::ReadMem
         } else {
             Kind::WriteMem
@@ -135,48 +215,95 @@ fn driver_span_slots_swap_remove_bijection() {
         let id = ops.insert_in_flight(Op::new(kind, 4), Payload::Region(span));
         assert!(id.is_some());
         if let Some(id) = id {
-            span_slots.push(id.slot());
+            let slot_idx = id.slot();
+            span_slots.push(slot_idx);
             handles[idx] = Some(id);
+            expected_spans[slot_idx as usize] = Some((region, writes, offset, len));
         }
         idx += 1;
     }
+    check_span_bijection(&ops, &span_slots, 3, &expected_spans);
 
-    // Cancel head or tail into Quarantine so its span stays pinned in `span_slots`.
-    let cancel_pick: usize = if kani::any() { 0 } else { 2 };
+    // Detaching with a mismatched slot index must be a no-op.
+    let mut stale_noop = false;
+    if let Some(first_id) = handles[0]
+        && let Some(first_span) = ops.slot_span(first_id.slot())
+    {
+        let wrong_slot = if first_id.slot() == 0 { 1 } else { 0 };
+        let prev_len = span_slots.len();
+        detach_span(&mut ops, &mut span_slots, wrong_slot, first_span);
+        assert!(span_slots.len() == prev_len);
+        stale_noop = true;
+    }
+    check_span_bijection(&ops, &span_slots, 3, &expected_spans);
+
+    // Cancel any slot into Quarantine so its span stays pinned in `span_slots`.
+    let cancel_pick: usize = kani::any();
+    kani::assume(cancel_pick < 3);
+    let mut quarantined_slot = u32::MAX;
     if let Some(id) = handles[cancel_pick].take() {
         assert!(ops.cancel_in_flight(id).is_some());
         quarantined[cancel_pick] = Some(id.to_user_data());
+        quarantined_slot = id.slot();
     }
 
-    // Retire and detach a different symbolic op, possibly swap-moving the quarantined slot.
+    // Retire and detach a symbolic op, checking both middle swap-remove and tail removal.
     let drop_pick: usize = kani::any();
     kani::assume(drop_pick < 3);
-    let mut detached_middle = false;
+    let mut moved_quarantined = false;
+    let mut detached_tail_directly = false;
     if let Some(id) = handles[drop_pick].take()
         && let Some(ended) = ops.retire_plain(id)
         && let Payload::Region(span) = ended.payload
     {
         assert!(ops.free_retired(id));
-        detached_middle = (span.pos() as usize) + 1 < span_slots.len();
-        detach_span(&mut ops, &mut span_slots, span);
+        let prev_pos = ops.slot_span(quarantined_slot).map(Span::pos);
+        detached_tail_directly = (span.pos() as usize) + 1 == span_slots.len();
+        detach_span(&mut ops, &mut span_slots, id.slot(), span);
+        expected_spans[id.slot() as usize] = None;
+        let next_pos = ops.slot_span(quarantined_slot).map(Span::pos);
+        moved_quarantined = prev_pos != next_pos;
     }
-    check_span_bijection(&ops, &span_slots, 3);
+    check_span_bijection(&ops, &span_slots, 3, &expected_spans);
 
     // Reap the quarantined op and verify `detach_span` uses its updated `pos`.
     if let Some(user) = quarantined[cancel_pick].take() {
         let reaped = ops.reap_quarantined(user);
         assert!(reaped.is_some());
         if let Some((_, _, Payload::Region(span))) = reaped {
-            detach_span(&mut ops, &mut span_slots, span);
+            let slot_idx = OpId::from_user_data(user).slot();
+            detach_span(&mut ops, &mut span_slots, slot_idx, span);
+            expected_spans[slot_idx as usize] = None;
         }
     }
-    check_span_bijection(&ops, &span_slots, 3);
+    check_span_bijection(&ops, &span_slots, 3, &expected_spans);
+
+    // Drain every remaining live span down to `len == 0`.
+    let mut drain_idx = 0usize;
+    while drain_idx < 3 {
+        if let Some(id) = handles[drain_idx].take()
+            && let Some(ended) = ops.retire_plain(id)
+            && let Payload::Region(span) = ended.payload
+        {
+            assert!(ops.free_retired(id));
+            detach_span(&mut ops, &mut span_slots, id.slot(), span);
+            expected_spans[id.slot() as usize] = None;
+        }
+        drain_idx += 1;
+    }
+    check_span_bijection(&ops, &span_slots, 3, &expected_spans);
+    assert!(span_slots.is_empty());
 
     kani::cover!(
-        detached_middle,
-        "swap-removed non-tail span with quarantined entry"
+        moved_quarantined,
+        "swap-removed non-tail span moved quarantined entry"
     );
+    kani::cover!(detached_tail_directly, "removed tail span directly");
     kani::cover!(drop_pick == cancel_pick, "skipped already-quarantined slot");
+    kani::cover!(
+        stale_noop && span_slots.is_empty(),
+        "drained all spans to zero"
+    );
 }
 
 #[kani::proof]
@@ -207,9 +334,10 @@ fn driver_range_conflicts_overlap_soundness() {
     };
     let id_a = ops.insert_in_flight(Op::new(kind_a, 4), Payload::Region(span_a));
     assert!(id_a.is_some());
+    let quarantined_a: bool = kani::any();
     if let Some(id_a) = id_a {
         span_slots.push(id_a.slot());
-        if kani::any() {
+        if quarantined_a {
             // Cancelled span remains quarantined and must still block conflicting ranges.
             assert!(ops.cancel_in_flight(id_a).is_some());
         }
@@ -243,25 +371,86 @@ fn driver_range_conflicts_overlap_soundness() {
         query_write,
     );
 
+    let end_a = at_a + len_a as usize;
+    let end_b = at_b + len_b as usize;
     let conflict_a = region_a == query_region
-        && at_a < query_end
-        && query_at < at_a + len_a as usize
-        && (query_write || writes_a);
+        && (query_write || writes_a)
+        && query_at < query_end
+        && len_a > 0
+        && at_a.max(query_at) < end_a.min(query_end);
     let conflict_b = region_b == query_region
-        && at_b < query_end
-        && query_at < at_b + len_b as usize
-        && (query_write || writes_b);
+        && (query_write || writes_b)
+        && query_at < query_end
+        && len_b > 0
+        && at_b.max(query_at) < end_b.min(query_end);
     let expected = conflict_a || conflict_b;
     assert!(got == expected);
 
+    // Byte-level witness check independent of endpoint inequalities.
+    let probe_byte: usize = kani::any();
+    let probe_in_query = query_at <= probe_byte && probe_byte < query_end;
+    let probe_hits_a = probe_in_query
+        && region_a == query_region
+        && (query_write || writes_a)
+        && at_a <= probe_byte
+        && probe_byte < end_a;
+    let probe_hits_b = probe_in_query
+        && region_b == query_region
+        && (query_write || writes_b)
+        && at_b <= probe_byte
+        && probe_byte < end_b;
+    if probe_hits_a || probe_hits_b {
+        assert!(got);
+    }
+    if !got {
+        assert!(!probe_hits_a && !probe_hits_b);
+    }
+
     kani::cover!(got && !query_write, "read view blocked by ReadMem");
     kani::cover!(
-        !got && !query_write && region_a == query_region && !writes_a,
+        !got && !query_write
+            && region_a == query_region
+            && !writes_a
+            && len_a > 0
+            && query_at < query_end
+            && at_a.max(query_at) < end_a.min(query_end),
         "read view allowed over overlapping WriteMem"
     );
     kani::cover!(
         got && query_write && !writes_a && !writes_b,
         "write view blocked by WriteMem"
     );
-    kani::cover!(!got && query_write, "write view allowed on disjoint range");
+    kani::cover!(
+        !got && query_write && region_a == query_region && len_a > 0 && query_at < query_end,
+        "write view allowed on disjoint same-region range"
+    );
+    kani::cover!(
+        !got && len_a == 0
+            && region_a == query_region
+            && query_write
+            && query_at < at_a
+            && at_a < query_end,
+        "zero-length span inside non-empty query ignored"
+    );
+    kani::cover!(
+        !got && query_at == query_end
+            && len_a > 0
+            && region_a == query_region
+            && query_write
+            && at_a < query_at
+            && query_at < end_a,
+        "zero-length query inside non-empty span ignored"
+    );
+    kani::cover!(
+        !got && len_a > 0
+            && query_at < query_end
+            && region_a == query_region
+            && query_write
+            && (end_a == query_at || query_end == at_a),
+        "adjacent ranges do not conflict"
+    );
+    kani::cover!(
+        got && quarantined_a && !conflict_b,
+        "quarantined span alone blocks conflicting range"
+    );
 }

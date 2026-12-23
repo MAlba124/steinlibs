@@ -918,6 +918,7 @@ fn timer_heap_push<S: HeapPos, K: Ord + Copy, B: TimerStorage<K>>(
     slot_idx: u32,
     at: K,
 ) {
+    debug_assert_eq!(*slots[slot_idx as usize].heap_pos_mut(), NONE);
     let pos = heap.len();
     heap.push(TimerEntry { at, slot: slot_idx });
     timer_sift_up(slots, heap.as_mut_slice(), pos);
