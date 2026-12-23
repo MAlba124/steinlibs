@@ -32,6 +32,7 @@ pub fn string(out: &mut [u8], at: usize, s: &str) -> Result<usize, Full> {
 /// [`string`] at `level`.
 #[inline]
 pub(crate) fn string_at(level: Level, out: &mut [u8], at: usize, s: &str) -> Result<usize, Full> {
+    // Quotes outside the dispatch, inside it a short string costs half as much again.
     let n = put(out, at, b"\"")?;
     let n = dispatch!(level, simd => body(simd, out, n, s.as_bytes()))?;
     emit(out, n, b"\"")
@@ -151,15 +152,36 @@ fn emit(out: &mut [u8], at: usize, b: &[u8]) -> Result<usize, Full> {
 
 /// An array of strings, `["a","b"]`.
 pub fn string_array(out: &mut [u8], at: usize, items: &[&str]) -> Result<usize, Full> {
-    let level = crate::simd_level();
-    let mut pos = put(out, at, b"[")?;
+    string_array_at(crate::simd_level(), out, at, items)
+}
+
+/// [`string_array`] at `level`, dispatched once for all of the items.
+#[inline]
+pub(crate) fn string_array_at(
+    level: Level,
+    out: &mut [u8],
+    at: usize,
+    items: &[&str],
+) -> Result<usize, Full> {
+    if at > out.len() {
+        return Err(Full);
+    }
+    dispatch!(level, simd => array(simd, out, at, items))
+}
+
+/// `items` between brackets, for an `at` already within `out`.
+#[inline(always)]
+fn array<S: Simd>(simd: S, out: &mut [u8], at: usize, items: &[&str]) -> Result<usize, Full> {
+    let mut pos = emit(out, at, b"[")?;
     for (idx, item) in items.iter().enumerate() {
         if idx > 0 {
-            pos = put(out, pos, b",")?;
+            pos = emit(out, pos, b",")?;
         }
-        pos = string_at(level, out, pos, item)?;
+        pos = emit(out, pos, b"\"")?;
+        pos = body(simd, out, pos, item.as_bytes())?;
+        pos = emit(out, pos, b"\"")?;
     }
-    put(out, pos, b"]")
+    emit(out, pos, b"]")
 }
 
 #[cfg(test)]
@@ -167,6 +189,7 @@ mod tests {
     use super::*;
     use std::string::String;
     use std::vec;
+    use std::vec::Vec;
 
     fn w(s: &str) -> String {
         let mut out = [0u8; 64];
@@ -265,6 +288,35 @@ mod tests {
             assert_eq!(string_array(&mut out, at, &["x"]), Err(Full), "{at}");
         }
         assert_eq!(put(&mut out, 8, b""), Ok(8));
+    }
+
+    /// Items of every length around a block, some with escapes, at every level
+    /// and into every buffer size that is too small.
+    #[test]
+    fn string_arrays_match_the_byte_form() {
+        let texts: Vec<String> = [0usize, 1, 7, 31, 32, 33, 64, 65]
+            .iter()
+            .flat_map(|&len| {
+                [
+                    String::from("x").repeat(len),
+                    String::from("\"\n").repeat(len),
+                ]
+            })
+            .collect();
+        let items: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let quoted: Vec<String> = items.iter().map(|item| byte_form(item)).collect();
+        let want = std::format!("[{}]", quoted.join(","));
+        for level in crate::test_levels() {
+            let mut out = vec![0u8; want.len() + 3];
+            let end = string_array_at(level, &mut out, 3, &items);
+            assert_eq!(end, Ok(want.len() + 3), "{level:?}");
+            assert_eq!(&out[3..], want.as_bytes(), "{level:?}");
+            for short in 0..want.len() {
+                let full = string_array_at(level, &mut out[..short], 0, &items);
+                assert_eq!(full, Err(Full), "{level:?} {short}");
+            }
+            assert_eq!(string_array_at(level, &mut out, 0, &[]), Ok(2), "{level:?}");
+        }
     }
 
     #[test]

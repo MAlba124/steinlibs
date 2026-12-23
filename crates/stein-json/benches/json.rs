@@ -115,6 +115,11 @@ fn writing(c: &mut Criterion) {
     g.bench_function("escapes", |b| {
         b.iter(|| stein_json::write::string(&mut out, 0, black_box(&noisy)))
     });
+    let items = ["foreach", "a", "main.rs", "workspace"].repeat(250);
+    g.throughput(Throughput::Elements(items.len() as u64));
+    g.bench_function("short_array", |b| {
+        b.iter(|| stein_json::write::string_array(&mut out, 0, black_box(&items)))
+    });
     g.finish();
 }
 
