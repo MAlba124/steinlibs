@@ -20,6 +20,11 @@ fn msg_encode_round_trip_and_zero_padding() {
     let result = encode(&mut room[..room_len], ctrl);
     let expected_padded = (CMSG_HDR + data_len).next_multiple_of(CMSG_ALIGN);
 
+    kani::cover!(result.is_none(), "no room");
+    kani::cover!(
+        result.is_some_and(|padded| padded > CMSG_HDR + data_len),
+        "padded"
+    );
     match result {
         Some(padded) => {
             assert!(padded == expected_padded);
@@ -73,6 +78,7 @@ fn msg_controls_monotonic_and_bounded() {
         assert!(data_ptr >= base && data_end <= end);
     }
     assert!(iter.room.is_empty());
+    kani::cover!(steps >= 2, "two controls");
 }
 
 /// The `u32` of the header at `at`.

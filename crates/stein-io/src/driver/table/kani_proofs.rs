@@ -129,6 +129,11 @@ fn table_lifecycle_cancel_quarantine_reap_invariants() {
         let cancelled = table.cancel_in_flight(handle_a);
         assert!(cancelled.is_some_and(|hit| hit.key == queue::Key(10) && hit.op.kind == kind_a));
         assert!(table.quarantined == u32::from(must_wait));
+        kani::cover!(!must_wait, "freed at once");
+        kani::cover!(
+            pins && !has_payload && !creates_fd,
+            "held for its descriptor alone"
+        );
         assert!(!table.is_live(handle_a));
         check_table_invariants(&table);
 
@@ -467,4 +472,72 @@ fn table_shared_payload_outlives_the_kernels_use() {
     assert!(Arc::strong_count(&data) == 1);
     check_table_invariants(&table);
     kani::cover!(cancel && sent == 2, "cancelled halfway");
+}
+
+/// What the script of the other proofs leaves out, one op through any three changes.
+#[kani::proof]
+#[kani::unwind(5)]
+fn table_any_three_changes_keep_the_invariants() {
+    let mut table = made_table(1, 1);
+    let read = table.insert_in_flight(Op::new(Kind::Read, 4), Payload::None);
+    assert!(read.is_some());
+    let Some(read) = read else { return };
+    // Without a key, as before its push, there is nothing to stop.
+    let submitted: bool = kani::any();
+    if submitted {
+        assert!(table.mark_submitted(read, queue::Key(10), false).is_none());
+    }
+    let mut waiting = false;
+    let mut unparked = false;
+    let mut buffer = None;
+    let mut live = true;
+    let mut step = 0usize;
+    while step < 3 {
+        match kani::any::<u8>() % 7 {
+            0 if buffer.is_none() => {
+                assert!(table.park_rearm(read) == (live && !waiting));
+                waiting = live;
+            }
+            1 => {
+                assert!(table.unpark_rearm(read).is_some() == (live && waiting));
+                // It goes out again under a new key.
+                unparked |= live && waiting;
+                waiting = false;
+            }
+            2 if buffer.is_none() => {
+                let bid: u16 = kani::any();
+                table.set_arena_buf(read, bid);
+                buffer = (live && !waiting).then_some(bid);
+            }
+            3 => {
+                assert!(table.take_arena_buf(read) == buffer.take());
+            }
+            4 => {
+                assert!(
+                    table.mark_stopping(read).is_some()
+                        == (live && !waiting && submitted && !unparked)
+                );
+            }
+            5 => {
+                let must_wait = buffer.is_some();
+                let hit = table.cancel_in_flight(read).is_some();
+                assert!(hit == (live && !waiting));
+                if hit {
+                    assert!(table.quarantined == u32::from(must_wait));
+                    kani::cover!(must_wait, "cancelled with a buffer");
+                    (live, buffer) = (false, None);
+                }
+            }
+            _ => {
+                assert!(table.free_active(read).is_some() == live);
+                (live, waiting, buffer) = (false, false, None);
+            }
+        }
+        assert!(table.is_live(read) == live);
+        assert!(table.first_rearm() == (live && waiting).then_some(read));
+        check_table_invariants(&table);
+        step += 1;
+    }
+    kani::cover!(live && waiting, "ends waiting");
+    kani::cover!(live && buffer.is_some(), "ends with a buffer");
 }

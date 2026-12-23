@@ -76,7 +76,7 @@ fn bufs_partition_and_ownership_transitions() {
         let prev_state = bufs.state[target as usize];
         let is_ring = target < bufs.reserved;
 
-        match action % 7 {
+        match action % 8 {
             0 => {
                 // Only returns !ring_at(i) && FREE -> CALLER.
                 let was_empty = bufs.free_len == 0;
@@ -125,11 +125,17 @@ fn bufs_partition_and_ownership_transitions() {
                 }
             }
             4 => {
-                // Pops non-ring FREE -> KERNEL.
-                if let Ok(index) = bufs.take_lent() {
-                    assert!(!bufs.ring_at(index));
-                    assert!(bufs.state[index as usize] == KERNEL);
+                // Pops non-ring FREE -> KERNEL, and only refuses when none is free.
+                let was_empty = bufs.free_len == 0;
+                match bufs.take_lent() {
+                    Ok(index) => {
+                        assert!(!was_empty);
+                        assert!(!bufs.ring_at(index));
+                        assert!(bufs.state[index as usize] == KERNEL);
+                    }
+                    Err(_) => assert!(was_empty),
                 }
+                kani::cover!(was_empty, "no buffer to lend");
             }
             5 => {
                 // Transitions KERNEL -> CALLER and leaves other states unchanged.
@@ -140,6 +146,14 @@ fn bufs_partition_and_ownership_transitions() {
                 } else {
                     assert!(bufs.state[target as usize] == prev_state);
                 }
+            }
+            6 => {
+                // Whoever holds it, CALLER or KERNEL -> FREE, once.
+                let freed = bufs.free(target);
+                assert!(freed == (prev_state != FREE));
+                assert!(bufs.state[target as usize] == FREE);
+                kani::cover!(prev_state == KERNEL, "taken back from the kernel");
+                kani::cover!(!freed, "a second free");
             }
             _ => {
                 // Succeeds iff all 0..count are FREE and new_reserved <= count.

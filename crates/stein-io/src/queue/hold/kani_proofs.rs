@@ -137,6 +137,7 @@ fn verify_holds_sequence<const CAP: usize, const STEPS: usize>(entries: u16, bid
         }
         step += 1;
     }
+    kani::cover!(holds.len as usize == max_entries, "full");
     check_invariants(&holds, &model);
 }
 
@@ -174,9 +175,13 @@ fn holds_shift_back_wraparound_cap8() {
 
     // Remove a symbolic bid and verify backward-shift wrap-around preserves all invariants.
     let drop_bid = pick_wrap_bid();
+    let at_zero = holds.table[0];
     let removed = holds.remove(drop_bid);
     let expected_removed = model_remove(&mut model, drop_bid);
     assert!(removed == expected_removed);
+    let moved = at_zero.used && at_zero.bid != drop_bid && holds.table[0].bid != at_zero.bid;
+    kani::cover!(moved, "an entry moved back across the wrap");
+    kani::cover!(!removed, "a bid that is not held");
 
     check_invariants(&holds, &model);
 }
@@ -210,23 +215,27 @@ fn holds_hit_overlap_soundness() {
     let result = holds.hit(lo, hi);
 
     let mut expected_any = false;
+    let mut is_an_entry = false;
     let mut idx = 0usize;
     while idx < model.len() {
         if let Some((_, addr, len)) = model[idx] {
-            let span_len = len as usize;
-            if lo < hi && span_len > 0 && addr < hi && lo < addr.saturating_add(span_len) {
-                expected_any = true;
-            }
+            // The bytes in both ranges, in numbers too wide to wrap.
+            let first = lo.max(addr) as u128;
+            let end = (hi as u128).min(addr as u128 + u128::from(len));
+            expected_any |= first < end;
+            is_an_entry |= result == Some((addr, len as usize));
         }
         idx += 1;
     }
 
     assert!(result.is_some() == expected_any);
     if let Some((hit_addr, hit_len)) = result {
-        assert!(lo < hi);
+        assert!(is_an_entry);
         assert!(hit_len > 0);
-        assert!(hit_addr < hi && lo < hit_addr.saturating_add(hit_len));
+        assert!(hit_addr < hi && lo as u128 <= hit_addr as u128 + hit_len as u128 - 1);
     }
+    kani::cover!(result.is_some() && model[1].is_some(), "a hit among two");
+    kani::cover!(result.is_none() && model[1].is_some(), "two missed");
 }
 
 #[kani::proof]
