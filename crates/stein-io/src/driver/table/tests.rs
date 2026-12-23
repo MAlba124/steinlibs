@@ -120,6 +120,7 @@ fn assert_invariants(table: &Table) {
         table.slots.len(),
         "slot partition equation broken"
     );
+    assert!(table.slots.len() <= table.most as usize, "too many slots");
 }
 
 /// Review 2 finding 7, a slot whose generation wraps would hand a stale id its op back.
@@ -511,5 +512,32 @@ fn randomized_state_machine_transitions_preserve_all_invariants() {
     assert_eq!(table.len(), 0);
     assert_eq!(table.in_flight(), 0);
     assert_eq!(table.quarantined, 0);
+    assert_invariants(&table);
+}
+
+/// Slots are made as they are first needed and never move, so a large table costs what is
+/// used of it.
+#[test]
+fn slots_are_made_on_first_use_and_stay_put() {
+    let mut table = Table::with_quarantine(64, 32);
+    assert!(table.slots.is_empty());
+    let first = table.insert_in_flight(op(), Payload::None).expect("slot");
+    let place = table.slots.as_ptr();
+    table.free_active(first).expect("live");
+    for _ in 0..10 {
+        let again = table.insert_in_flight(op(), Payload::None).expect("slot");
+        assert_eq!(again.slot(), first.slot());
+        table.free_active(again).expect("live");
+    }
+    assert_eq!(table.slots.len(), 1);
+    // Fill it past `max_live` with ops the kernel still holds.
+    for _ in 0..32 {
+        let read = Payload::ArenaBuf { bid: 1, extra: 0 };
+        let held = table.insert_in_flight(Op::new(Kind::Read, 1), read);
+        table.cancel_in_flight(held.expect("slot")).expect("cancel");
+    }
+    while table.insert_in_flight(op(), Payload::None).is_some() {}
+    assert_eq!((table.len(), table.slots.len()), (64, 96));
+    assert_eq!(table.slots.as_ptr(), place, "the table moved");
     assert_invariants(&table);
 }

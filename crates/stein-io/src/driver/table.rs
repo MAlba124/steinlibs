@@ -203,8 +203,12 @@ pub(super) struct Slot {
 const _: () = assert!(size_of::<Slot>() == 64 && align_of::<Slot>() == 64);
 
 pub(super) struct Table {
-    slots: Box<[Slot]>,
-    /// Stack of free slot indices. Live entries are `free[..free_len]`.
+    /// Slots used so far. One is added when none is free, so the rest of the reserved room
+    /// stays untouched. Never past `most`, so it never moves.
+    slots: Vec<Slot>,
+    most: u32,
+    /// Stack of free slot indices, with room for `most`. Live entries are `free[..free_len]`,
+    /// the rest is zeroed memory nothing touched.
     free: Box<[u32]>,
     free_len: u32,
     /// Maximum user-visible active ops (`InFlight` + `WaitingRearm` + `WaitingStat` + `Retired`).
@@ -215,8 +219,6 @@ pub(super) struct Table {
     quarantined: u32,
     /// `Retired` slots whose completion is still queued in `done`.
     retired_done: u32,
-    /// Upper bound of slot indices ever allocated.
-    high_water: u32,
     /// Ends of the list through `WaitingRearm` slots, oldest first.
     rearm_head: u32,
     rearm_tail: u32,
@@ -232,25 +234,16 @@ impl Table {
     /// Table supporting `max_live` active ops plus `quarantine_room` quarantined slots.
     pub(super) fn with_quarantine(max_live: usize, quarantine_room: usize) -> Table {
         let max_live = max_live.min(u32::MAX as usize) as u32;
-        let total = max_live.saturating_add(quarantine_room.min(u32::MAX as usize) as u32);
-        let slots = (0..total)
-            .map(|_| Slot {
-                generation: 0,
-                state: SlotState::Free,
-            })
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
-        // Descending so inserts fill slot 0 first.
-        let free = (0..total).rev().collect::<Vec<_>>().into_boxed_slice();
+        let most = max_live.saturating_add(quarantine_room.min(u32::MAX as usize) as u32);
         Table {
-            slots,
-            free,
-            free_len: total,
+            slots: Vec::with_capacity(most as usize),
+            most,
+            free: vec![0; most as usize].into_boxed_slice(),
+            free_len: 0,
             max_live,
             active: 0,
             quarantined: 0,
             retired_done: 0,
-            high_water: 0,
             rearm_head: NO_SLOT,
             rearm_tail: NO_SLOT,
         }
@@ -324,17 +317,35 @@ impl Table {
     /// Take a free slot, its state for the caller to write.
     #[inline(always)]
     fn claim(&mut self) -> Option<(OpId, &mut SlotState)> {
-        if self.active >= self.max_live || self.free_len == 0 {
+        if self.active >= self.max_live {
             return None;
         }
-        self.free_len -= 1;
-        let slot_index = self.free[self.free_len as usize];
+        let slot_index = match self.free_len {
+            0 => self.add_slot()?,
+            _ => {
+                self.free_len -= 1;
+                self.free[self.free_len as usize]
+            }
+        };
         let slot = &mut self.slots[slot_index as usize];
         // Odd is active.
         slot.generation = slot.generation.wrapping_add(1);
         self.active += 1;
-        self.high_water = self.high_water.max(slot_index + 1);
         Some((id(slot_index as usize, slot.generation), &mut slot.state))
+    }
+
+    /// The first slot never used, `None` once all are.
+    #[cold]
+    fn add_slot(&mut self) -> Option<u32> {
+        let slot_index = self.slots.len() as u32;
+        if slot_index >= self.most {
+            return None;
+        }
+        self.slots.push(Slot {
+            generation: 0,
+            state: SlotState::Free,
+        });
+        Some(slot_index)
     }
 
     fn contains(&self, handle: OpId) -> bool {
@@ -793,6 +804,11 @@ impl Table {
         Some(ended)
     }
 
+    fn push_free(&mut self, slot_index: u32) {
+        self.free[self.free_len as usize] = slot_index;
+        self.free_len += 1;
+    }
+
     /// Return a slot that was active to `free`, unless its generation wrapped to 0.
     fn end_active(&mut self, slot_index: u32) {
         self.active -= 1;
@@ -800,8 +816,7 @@ impl Table {
         // Even is free. Wrapping to 0 retires the slot permanently to prevent ABA.
         slot.generation = slot.generation.wrapping_add(1);
         if slot.generation != 0 {
-            self.free[self.free_len as usize] = slot_index;
-            self.free_len += 1;
+            self.push_free(slot_index);
         }
     }
 
@@ -859,8 +874,7 @@ impl Table {
             };
             self.quarantined += 1;
         } else if slot.generation != 0 {
-            self.free[self.free_len as usize] = slot_index as u32;
-            self.free_len += 1;
+            self.push_free(slot_index as u32);
         }
         Some(CancelledInFlight {
             op,
@@ -891,8 +905,7 @@ impl Table {
         };
         self.quarantined -= 1;
         if slot.generation != 0 {
-            self.free[self.free_len as usize] = slot_index as u32;
-            self.free_len += 1;
+            self.push_free(slot_index as u32);
         }
         Some((kind, chained_fds, payload))
     }
@@ -900,11 +913,7 @@ impl Table {
     /// First live handle at or after `from`.
     pub(super) fn next_live(&self, from: u32) -> Option<OpId> {
         let start = from as usize;
-        let limit = self.high_water as usize;
-        if start >= limit {
-            return None;
-        }
-        for (offset, slot) in self.slots[start..limit].iter().enumerate() {
+        for (offset, slot) in self.slots.get(start..)?.iter().enumerate() {
             if matches!(
                 slot.state,
                 SlotState::InFlight { .. }
@@ -920,8 +929,7 @@ impl Table {
 
     /// Visit all live and chained fds currently tracked in the table (for table growth).
     pub(super) fn visit_fds(&self, mut visit: impl FnMut(RawFd, bool)) {
-        let limit = self.high_water as usize;
-        for slot in &self.slots[..limit] {
+        for slot in &self.slots {
             match &slot.state {
                 SlotState::InFlight { op, chained, .. }
                 | SlotState::InFlightShared { op, chained, .. } => {
@@ -975,8 +983,7 @@ impl Table {
 
     /// Leak every kernel-referenced `Shared` payload when drop quiesce times out.
     pub(super) fn leak_payloads(&mut self) {
-        let limit = self.high_water as usize;
-        for slot in &mut self.slots[..limit] {
+        for slot in &mut self.slots {
             match core::mem::replace(&mut slot.state, SlotState::Free) {
                 SlotState::InFlightShared { held, .. } => core::mem::forget(held),
                 SlotState::Quarantined {

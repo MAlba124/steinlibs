@@ -3,10 +3,10 @@ use crate::op::Kind;
 
 fn check_table_invariants(table: &Table) {
     let total = table.slots.len();
+    assert!(total <= table.most as usize);
     assert!(table.free_len as usize <= total);
     assert!(table.active <= table.max_live);
     assert!(table.retired_done <= table.active);
-    assert!(table.high_water as usize <= total);
 
     let mut in_free = [false; 4];
     let mut free_idx = 0usize;
@@ -69,6 +69,20 @@ fn check_table_invariants(table: &Table) {
     assert!(
         active as usize + quarantined as usize + table.free_len as usize + wrapped_retired == total
     );
+}
+
+/// A table with every slot made and free, slot 0 next. The solver then never follows a
+/// `Vec` that grows, which takes it tens of gigabytes. The proofs of a lifecycle and of a
+/// shared payload start from an empty table instead.
+fn made_table(max_live: usize, quarantine_room: usize) -> Table {
+    let mut table = Table::with_quarantine(max_live, quarantine_room);
+    while table.add_slot().is_some() {}
+    let mut slot_index = table.most;
+    while slot_index > 0 {
+        slot_index -= 1;
+        table.push_free(slot_index);
+    }
+    table
 }
 
 /// Spelled out, as `==` on arrays goes byte by byte.
@@ -154,7 +168,7 @@ fn table_lifecycle_cancel_quarantine_reap_invariants() {
 #[kani::proof]
 #[kani::unwind(4)]
 fn table_rearm_and_waiting_stat_invariants() {
-    let mut table = Table::with_quarantine(2, 1);
+    let mut table = made_table(2, 1);
 
     // WaitingRearm lifecycle through unpark, stop, or cancel.
     let recv = table.insert_in_flight(Op::new(Kind::Recv, 4), Payload::None);
@@ -217,7 +231,7 @@ fn table_rearm_and_waiting_stat_invariants() {
 #[kani::proof]
 #[kani::unwind(5)]
 fn table_waiting_receives_stay_in_order() {
-    let mut table = Table::with_quarantine(3, 0);
+    let mut table = made_table(3, 0);
     let mut waiting = [None; 3];
     for entry in &mut waiting {
         let recv = table.insert_in_flight(Op::new(Kind::Recv, 4), Payload::None);
@@ -245,11 +259,21 @@ fn table_waiting_receives_stay_in_order() {
     }
 }
 
+// Two proofs and not one symbolic choice, which takes the solver tens of gigabytes.
 #[kani::proof]
 #[kani::unwind(6)]
-fn table_aba_prevention_and_wrap_to_zero_retirement() {
-    let via_quarantine: bool = kani::any();
-    let mut table = Table::with_quarantine(1, 1);
+fn table_generation_wrap_retires_a_freed_slot() {
+    check_generation_wrap(false);
+}
+
+#[kani::proof]
+#[kani::unwind(6)]
+fn table_generation_wrap_retires_a_quarantined_slot() {
+    check_generation_wrap(true);
+}
+
+fn check_generation_wrap(via_quarantine: bool) {
+    let mut table = made_table(1, 1);
 
     // Seed slot 0 near u32::MAX so the second lifecycle wraps generation to 0.
     table.slots[0].generation = u32::MAX - 3;
@@ -329,7 +353,7 @@ fn table_span_bitpacking_roundtrip() {
 #[kani::proof]
 #[kani::unwind(6)]
 fn table_next_live_yields_smallest_live_slot() {
-    let mut table = Table::with_quarantine(3, 1);
+    let mut table = made_table(3, 1);
     let mut is_slot_live = [false; 4];
     let mut idx = 0usize;
     while idx < 3 {
