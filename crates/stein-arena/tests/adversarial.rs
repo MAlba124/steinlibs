@@ -61,19 +61,21 @@ fn allocator_grow_from_mut_slice_reborrow() {
 }
 
 #[test]
-fn alloc_slice_zero_sized_type_does_not_hang_or_consume_space() {
+fn alloc_slice_of_a_zero_sized_type_neither_loops_nor_moves_the_cursor() {
     #[derive(Clone, Copy)]
     #[repr(align(8192))]
     struct AlignedZst;
 
     let bump = Bump::reserve(4096).unwrap();
-    let units = bump.alloc_slice(1_000_000, ()).unwrap();
-    assert_eq!(units.len(), 1_000_000);
-    assert_eq!(bump.len(), 0);
+    // Off every alignment, so padding for one would show at any base address.
+    bump.alloc_bytes(1).unwrap();
+    let units = bump.alloc_slice(usize::MAX, ()).unwrap();
+    assert_eq!(units.len(), usize::MAX);
+    assert_eq!(bump.len(), 1);
     let aligned = bump.alloc_slice(16, AlignedZst).unwrap();
     assert_eq!(aligned.len(), 16);
     assert_eq!(aligned.as_ptr().addr() % 8192, 0);
-    assert_eq!(bump.len(), 0);
+    assert_eq!(bump.len(), 1);
 }
 
 #[test]
