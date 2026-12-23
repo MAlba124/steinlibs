@@ -1,5 +1,5 @@
 //! `cargo xtask check` runs what a change must pass, cheapest first: comments in plain
-//! ASCII, rustfmt, clippy and rustdoc with warnings as errors, a lockfile that is up to date,
+//! ASCII but for diagrams, rustfmt, clippy and rustdoc with warnings as errors, a lockfile that is up to date,
 //! the tests (nextest when it is installed, the doctests through cargo test since nextest
 //! runs none), a build of every fuzz target when cargo-fuzz is installed, and what Miri can
 //! run of the crates with raw memory when it is installed. Every feature is on, so the h3
@@ -29,7 +29,10 @@ impl fmt::Display for XtaskError {
             XtaskError::Failed(step) => write!(f, "{step} failed"),
             XtaskError::Read(path, e) => write!(f, "{} {e}", path.display()),
             XtaskError::NonAscii(at) => {
-                write!(f, "comments with non-ASCII characters:")?;
+                write!(
+                    f,
+                    "comments with characters that are not ASCII or a diagram's:"
+                )?;
                 at.iter().try_for_each(|a| write!(f, "\n  {a}"))
             }
         }
@@ -199,8 +202,13 @@ fn installed(root: &Path, sub: &str) -> bool {
     c.output().is_ok_and(|o| o.status.success())
 }
 
-/// Comment lines with a non-ASCII character in the sources and manifests under `dir`, as
-/// `path:line`. Test data in strings may be any UTF-8, a comment may not. Links are not
+/// Whether a comment may hold `character`, ASCII or an arrow, line or shape of a diagram.
+fn allowed(character: char) -> bool {
+    matches!(character, '\0'..='\x7f' | '\u{2190}'..='\u{21ff}' | '\u{2500}'..='\u{25ff}')
+}
+
+/// Comment lines with a character that is not [`allowed`] in the sources and manifests
+/// under `dir`, as `path:line`. Test data in strings may be any UTF-8. Links are not
 /// followed, one to a parent would never end.
 fn ascii(root: &Path, dir: &Path, bad: &mut Vec<String>) -> Result<(), XtaskError> {
     let entries = fs::read_dir(dir).map_err(|e| XtaskError::Read(dir.into(), e))?;
@@ -229,7 +237,7 @@ fn ascii(root: &Path, dir: &Path, bad: &mut Vec<String>) -> Result<(), XtaskErro
         };
         let text = fs::read_to_string(&path).map_err(|e| XtaskError::Read(path.clone(), e))?;
         for (n, line) in text.lines().enumerate() {
-            if line.trim_start().starts_with(mark) && !line.is_ascii() {
+            if line.trim_start().starts_with(mark) && !line.chars().all(allowed) {
                 let rel = path.strip_prefix(root).unwrap_or(&path);
                 bad.push(format!("{}:{}", rel.display(), n + 1));
             }
@@ -241,7 +249,26 @@ fn ascii(root: &Path, dir: &Path, bad: &mut Vec<String>) -> Result<(), XtaskErro
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
-    use super::ascii;
+    use super::{allowed, ascii};
+
+    #[test]
+    fn diagrams_pass_and_other_characters_do_not() {
+        assert!(
+            "//! frame \u{2500}\u{25ba} 1/2 \u{2192} 1/4"
+                .chars()
+                .all(allowed)
+        );
+        for refused in [
+            '\u{2014}',
+            '\u{2013}',
+            '\u{2019}',
+            '\u{2026}',
+            '\u{e9}',
+            '\u{1f600}',
+        ] {
+            assert!(!allowed(refused), "{refused:?}");
+        }
+    }
 
     #[cfg(unix)]
     #[test]
