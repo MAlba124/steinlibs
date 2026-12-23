@@ -252,7 +252,7 @@ impl<'a> BlockPool<'a> {
         let Some(meta) = self.meta.get_mut(id.index as usize) else {
             return Err(BlockError::NotHeld(id));
         };
-        if id.generation & 1 == 0 || meta.generation != id.generation {
+        if meta.generation != id.generation {
             return Err(BlockError::NotHeld(id));
         }
         // Held is odd and at most RETIRED - 1, so no overflow.
@@ -274,9 +274,6 @@ impl<'a> BlockPool<'a> {
     /// Cursors of the block `id` names, while `id` holds it. `None` for a released,
     /// reacquired or out of range id, so no accessor reaches another owner's bytes.
     fn held(&self, id: BlockId) -> Option<BlockMeta> {
-        if id.generation & 1 == 0 {
-            return None;
-        }
         self.meta
             .get(id.index as usize)
             .copied()
@@ -336,9 +333,6 @@ impl<'a> BlockPool<'a> {
     /// [`BlockError::NotHeld`] when `id` does not hold its block,
     /// [`BlockError::Overconsumed`] when it holds fewer bytes.
     pub fn consume(&mut self, id: BlockId, count: usize) -> Result<(), BlockError> {
-        if id.generation & 1 == 0 {
-            return Err(BlockError::NotHeld(id));
-        }
         let Some(meta) = self
             .meta
             .get_mut(id.index as usize)
