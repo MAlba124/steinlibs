@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use rustix::io::Errno;
 
 use super::poller::sys as os;
-use super::slot::{Blocks, List, PushMode, Slot, State, Watch};
+use super::slot::{Blocks, List, PushMode, Slot, State, Timer, Watch};
 use super::{Cqe, F_BUFFER, F_MORE, FOREVER, Fd, Mem, NONE, Op, POSITION, Queue, ring_entry};
 use crate::error::IoError;
 
@@ -83,8 +83,7 @@ impl Queue {
                     return self.finish(i, -Errno::INVAL.raw_os_error(), 0, true);
                 };
                 let prev_earliest = self.earliest();
-                self.slots[i as usize].at = Some(deadline);
-                self.timer_push(i);
+                self.timer_push(i, deadline);
                 if self.earliest() != prev_earliest {
                     self.arm_timer();
                 }
@@ -593,11 +592,7 @@ impl Queue {
     }
 
     pub(super) fn earliest(&self) -> Option<Instant> {
-        if self.timers == 0 {
-            return None;
-        }
-        let root_slot = *self.timer_heap.first()?;
-        self.slots.get(root_slot as usize)?.at
+        self.timer_heap.first().map(|timer| timer.at)
     }
 
     fn arm_timer(&mut self) {
@@ -621,9 +616,9 @@ impl Queue {
     /// Fire due timeouts earliest first and clear the poller's timer.
     fn fire_timers(&mut self, fired: bool) {
         let expired = fired && self.poller().is_some_and(|poller| poller.expired());
-        let waiting = self.timers;
+        let waiting = self.timer_heap.len();
         self.fire_due();
-        if expired || self.timers != waiting {
+        if expired || self.timer_heap.len() != waiting {
             self.arm_timer();
         }
     }
@@ -644,63 +639,32 @@ impl Queue {
         }
     }
 
-    fn timer_push(&mut self, slot_idx: u32) {
-        let pos = self.timers as usize;
-        if pos >= self.timer_heap.len() {
-            return;
-        }
-        self.timer_heap[pos] = slot_idx;
-        self.slots[slot_idx as usize].heap_pos = pos as u32;
-        self.timers += 1;
+    /// Never past the slots, which the heap has room for.
+    fn timer_push(&mut self, slot_idx: u32, at: Instant) {
+        let pos = self.timer_heap.len();
+        self.timer_heap.push(Timer { at, slot: slot_idx });
         timer_sift_up(&mut self.slots, &mut self.timer_heap, pos);
     }
 
     pub(super) fn timer_remove(&mut self, slot_idx: u32) -> bool {
-        let pos = self.slots[slot_idx as usize].heap_pos;
-        if pos == NONE {
+        let slot = &mut self.slots[slot_idx as usize];
+        let pos = core::mem::replace(&mut slot.heap_pos, NONE) as usize;
+        if pos >= self.timer_heap.len() {
             return false;
         }
-        let pos = pos as usize;
-        let count = self.timers as usize;
-        self.slots[slot_idx as usize].heap_pos = NONE;
-        self.slots[slot_idx as usize].at = None;
-        if count == 0 || pos >= count || count > self.timer_heap.len() {
-            return false;
-        }
-        let last_pos = count - 1;
-        self.timers -= 1;
-        let moved_slot = self.timer_heap[last_pos];
-        self.timer_heap[last_pos] = NONE;
-        if pos == last_pos {
-            return true;
-        }
-        self.timer_heap[pos] = moved_slot;
-        self.slots[moved_slot as usize].heap_pos = pos as u32;
-        let landed = timer_sift_up(&mut self.slots, &mut self.timer_heap, pos);
-        if landed == pos {
-            timer_sift_down(&mut self.slots, &mut self.timer_heap, last_pos, pos);
+        self.timer_heap.swap_remove(pos);
+        // The last one took its place, unless it was the last.
+        if pos < self.timer_heap.len()
+            && timer_sift_up(&mut self.slots, &mut self.timer_heap, pos) == pos
+        {
+            timer_sift_down(&mut self.slots, &mut self.timer_heap, pos);
         }
         true
     }
 
     fn timer_pop_root(&mut self) -> Option<u32> {
-        let count = self.timers as usize;
-        if count == 0 || count > self.timer_heap.len() {
-            return None;
-        }
-        let root_slot = self.timer_heap[0];
-        let last_pos = count - 1;
-        self.timers -= 1;
-        self.slots[root_slot as usize].at = None;
-        self.slots[root_slot as usize].heap_pos = NONE;
-        let moved_slot = self.timer_heap[last_pos];
-        self.timer_heap[last_pos] = NONE;
-        if last_pos == 0 {
-            return Some(root_slot);
-        }
-        self.timer_heap[0] = moved_slot;
-        self.slots[moved_slot as usize].heap_pos = 0;
-        timer_sift_down(&mut self.slots, &mut self.timer_heap, last_pos, 0);
+        let root_slot = self.timer_heap.first()?.slot;
+        self.timer_remove(root_slot);
         Some(root_slot)
     }
 
@@ -910,59 +874,45 @@ impl Queue {
     }
 }
 
-/// Order timer slots by ascending deadline, breaking ties by slot index.
-#[inline]
-fn timer_less(slots: &[Slot], left_slot: u32, right_slot: u32) -> bool {
-    match (slots[left_slot as usize].at, slots[right_slot as usize].at) {
-        (Some(left_at), Some(right_at)) => (left_at, left_slot) < (right_at, right_slot),
-        (Some(_), None) => true,
-        (None, _) => false,
-    }
-}
-
-fn timer_sift_up(slots: &mut [Slot], heap: &mut [u32], start_pos: usize) -> usize {
-    let slot_idx = heap[start_pos];
+fn timer_sift_up(slots: &mut [Slot], heap: &mut [Timer], start_pos: usize) -> usize {
+    let timer = heap[start_pos];
     let mut pos = start_pos;
     while pos > 0 {
         let parent_pos = (pos - 1) / 2;
-        let parent_slot = heap[parent_pos];
-        if !timer_less(slots, slot_idx, parent_slot) {
+        let parent = heap[parent_pos];
+        if timer >= parent {
             break;
         }
-        heap[pos] = parent_slot;
-        slots[parent_slot as usize].heap_pos = pos as u32;
+        heap[pos] = parent;
+        slots[parent.slot as usize].heap_pos = pos as u32;
         pos = parent_pos;
     }
-    heap[pos] = slot_idx;
-    slots[slot_idx as usize].heap_pos = pos as u32;
+    heap[pos] = timer;
+    slots[timer.slot as usize].heap_pos = pos as u32;
     pos
 }
 
-fn timer_sift_down(slots: &mut [Slot], heap: &mut [u32], heap_len: usize, start_pos: usize) {
-    let slot_idx = heap[start_pos];
+fn timer_sift_down(slots: &mut [Slot], heap: &mut [Timer], start_pos: usize) {
+    let timer = heap[start_pos];
     let mut pos = start_pos;
     loop {
         let left_pos = pos * 2 + 1;
-        if left_pos >= heap_len {
+        let Some(&left) = heap.get(left_pos) else {
+            break;
+        };
+        let (child_pos, child) = match heap.get(left_pos + 1) {
+            Some(&right) if right < left => (left_pos + 1, right),
+            _ => (left_pos, left),
+        };
+        if child >= timer {
             break;
         }
-        let right_pos = left_pos + 1;
-        let child_pos =
-            if right_pos < heap_len && timer_less(slots, heap[right_pos], heap[left_pos]) {
-                right_pos
-            } else {
-                left_pos
-            };
-        let child_slot = heap[child_pos];
-        if !timer_less(slots, child_slot, slot_idx) {
-            break;
-        }
-        heap[pos] = child_slot;
-        slots[child_slot as usize].heap_pos = pos as u32;
+        heap[pos] = child;
+        slots[child.slot as usize].heap_pos = pos as u32;
         pos = child_pos;
     }
-    heap[pos] = slot_idx;
-    slots[slot_idx as usize].heap_pos = pos as u32;
+    heap[pos] = timer;
+    slots[timer.slot as usize].heap_pos = pos as u32;
 }
 
 /// Descriptor an op waits on, and on which of its lists.
@@ -1430,7 +1380,6 @@ mod tests {
     use rustix::io::Errno;
 
     use super::super::{Cqe, Key, NONE, Op, Owned, Queue, Setup, Want};
-    use super::timer_less;
 
     fn ready_queue(ops: usize) -> Queue {
         Queue::new(Owned::new(ops, 0), Setup::new(Want::READINESS)).expect("readiness queue")
@@ -1447,41 +1396,27 @@ mod tests {
             .expect("push timeout");
         let slot_idx = key.slot();
         assert!(queue.timer_remove(slot_idx));
-        queue.slots[slot_idx as usize].at = Some(deadline);
-        queue.timer_push(slot_idx);
+        queue.timer_push(slot_idx, deadline);
         key
     }
 
     fn assert_heap_valid(queue: &Queue) {
-        let count = queue.timers as usize;
-        assert!(count <= queue.timer_heap.len());
+        let heap = &queue.timer_heap;
+        assert!(heap.len() <= queue.slots.len());
         let mut seen = vec![false; queue.slots.len()];
-        for pos in 0..count {
-            let slot_idx = queue.timer_heap[pos];
-            assert!((slot_idx as usize) < queue.slots.len());
-            assert!(!seen[slot_idx as usize], "duplicate slot in timer heap");
-            seen[slot_idx as usize] = true;
-            assert_eq!(queue.slots[slot_idx as usize].heap_pos, pos as u32);
-            assert!(queue.slots[slot_idx as usize].at.is_some());
+        for (pos, timer) in heap.iter().enumerate() {
+            let slot_idx = timer.slot as usize;
+            assert!(!seen[slot_idx], "duplicate slot in timer heap");
+            seen[slot_idx] = true;
+            assert_eq!(queue.slots[slot_idx].heap_pos, pos as u32);
             if pos > 0 {
-                let parent_pos = (pos - 1) / 2;
-                let parent_slot = queue.timer_heap[parent_pos];
-                assert!(
-                    !timer_less(&queue.slots, slot_idx, parent_slot),
-                    "heap order violated"
-                );
+                assert!(heap[(pos - 1) / 2] < *timer, "heap order violated");
             }
         }
-        for pos in count..queue.timer_heap.len() {
-            assert_eq!(queue.timer_heap[pos], NONE);
+        for (slot, seen) in queue.slots.iter().zip(seen) {
+            assert_eq!(slot.heap_pos == NONE, !seen);
         }
-        for (slot_idx, slot) in queue.slots.iter().enumerate() {
-            if !seen[slot_idx] {
-                assert_eq!(slot.heap_pos, NONE);
-                assert!(slot.at.is_none());
-            }
-        }
-        let expected_min = queue.slots.iter().filter_map(|slot| slot.at).min();
+        let expected_min = heap.iter().map(|timer| timer.at).min();
         assert_eq!(queue.earliest(), expected_min);
     }
 
@@ -1572,7 +1507,7 @@ mod tests {
                 (60, Err(Errno::TIME)),
             ]
         );
-        assert_eq!(queue.timers, 0);
+        assert_eq!(queue.timer_heap.len(), 0);
         assert_eq!(queue.in_flight(), 0);
         assert_heap_valid(&queue);
     }
@@ -1643,7 +1578,7 @@ mod tests {
         assert_eq!(queue.earliest(), Some(base + Duration::from_millis(15)));
 
         // Cancel current tail.
-        let tail_slot = queue.timer_heap[queue.timers as usize - 1];
+        let tail_slot = queue.timer_heap[queue.timer_heap.len() - 1].slot;
         let tail_key = keys
             .iter()
             .copied()
@@ -1725,7 +1660,7 @@ mod tests {
                 let cutoff = base + Duration::from_millis(cutoff_ms);
                 drain_due_expected(&mut queue, cutoff, &mut active, &mut expected);
             }
-            assert_eq!(queue.timers as usize, expected.len());
+            assert_eq!(queue.timer_heap.len(), expected.len());
             assert_eq!(queue.earliest(), expected.first().map(|entry| entry.0));
             if step % 16 == 0 {
                 assert_heap_valid(&queue);
@@ -1738,7 +1673,7 @@ mod tests {
             &mut active,
             &mut expected,
         );
-        assert_eq!(queue.timers, 0);
+        assert_eq!(queue.timer_heap.len(), 0);
         assert_eq!(queue.in_flight(), 0);
         assert_heap_valid(&queue);
     }
@@ -1756,7 +1691,7 @@ mod tests {
         assert_eq!(store.ops(), 32);
         let mut reused =
             Queue::new(store, Setup::new(Want::READINESS)).expect("reused readiness queue");
-        assert_eq!(reused.timers, 0);
+        assert_eq!(reused.timer_heap.len(), 0);
         assert_eq!(reused.earliest(), None);
         assert_heap_valid(&reused);
 

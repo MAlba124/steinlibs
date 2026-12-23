@@ -57,7 +57,7 @@ pub use rustix::fs::{Statx, StatxTimestamp};
 pub use slot::Owned;
 
 use hold::Holds;
-use slot::{Behind, Member, PushMode, Side, Slot, State, Watch};
+use slot::{Behind, Member, PushMode, Side, Slot, State, Timer, Watch};
 
 /// No slot, end of a list.
 pub(crate) const NONE: u32 = u32::MAX;
@@ -764,10 +764,9 @@ pub struct Queue {
     done: slot::List,
     /// Multishot ops to retry. An edge may have had more data than they took.
     retry: slot::List,
-    /// Pending readiness timeouts.
-    timers: u32,
-    /// Indexed min-heap of slot indices with active readiness timeouts.
-    timer_heap: Box<[u32]>,
+    /// Min-heap of the pending readiness timeouts, with room for one a slot. The slots
+    /// know their place in it.
+    timer_heap: Vec<Timer>,
     regions: [Option<RegionEntry>; REGIONS],
     groups: Groups,
     /// Store taken or abandoned, the drop leaves it alone.
@@ -791,9 +790,16 @@ pub struct Queue {
 
 impl Queue {
     /// Start a queue over `store`. Refuses more slots than a key can name.
+    #[expect(
+        clippy::result_large_err,
+        reason = "it hands the store back, and a queue is larger still"
+    )]
     pub fn new(store: Owned, setup: Setup) -> Result<Queue, Refused> {
         let n = store.slots.len();
-        if n == 0 || n > MAX_SLOTS as usize || store.sides.len() != n || store.timer_heap.len() != n
+        if n == 0
+            || n > MAX_SLOTS as usize
+            || store.sides.len() != n
+            || store.timer_heap.capacity() < n
         {
             return Err(Refused {
                 store,
@@ -817,7 +823,7 @@ impl Queue {
         }
         // Registrations belong to the epoll a store came from, not this queue's.
         watches.fill(Watch::EMPTY);
-        timer_heap.fill(NONE);
+        timer_heap.clear();
         Ok(Queue {
             engine,
             sides: Pinned::new(sides),
@@ -829,7 +835,6 @@ impl Queue {
             retired: 0,
             done: slot::List::EMPTY,
             retry: slot::List::EMPTY,
-            timers: 0,
             timer_heap,
             regions: [None; REGIONS],
             groups: Groups {
@@ -2147,7 +2152,7 @@ fn free_slot(slots: &mut [Slot], free: &mut u32, retired: &mut u32, i: u32) {
     (s.state, s.op, s.behind) = (State::Free, Op::Nop, Behind::None);
     s.member = Member::Free;
     (s.after_chain, s.void) = (false, false);
-    (s.at, s.heap_pos) = (None, NONE);
+    s.heap_pos = NONE;
     s.generation = s.generation.wrapping_add(1);
     if s.generation == 0 {
         s.next = NONE;

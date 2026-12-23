@@ -114,8 +114,6 @@ pub(super) struct Slot {
     /// Readiness completion result and flags.
     pub(super) res: i32,
     pub(super) flags: u32,
-    /// Readiness timeout deadline.
-    pub(super) at: Option<Instant>,
     /// Position in the readiness timer heap, or `NONE`.
     pub(super) heap_pos: u32,
     /// Bytes a readiness [`Op::RecvAll`] or whole [`Op::Send`] has moved so far.
@@ -148,7 +146,6 @@ impl Slot {
             wait_next: NONE,
             res: 0,
             flags: 0,
-            at: None,
             heap_pos: NONE,
             progress: 0,
             whole: false,
@@ -233,13 +230,21 @@ impl Watch {
     };
 }
 
+/// A pending readiness timeout, ordered by deadline and then slot. The deadline is here and
+/// not in the slot, so a sift compares without loading any.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Timer {
+    pub(super) at: Instant,
+    pub(super) slot: u32,
+}
+
 /// Storage a queue owns, made once here. Returned by [`super::Queue::into_store`].
 pub struct Owned {
     pub(super) slots: Box<[Slot]>,
     pub(super) sides: Box<[Side]>,
     pub(super) watches: Box<[Watch]>,
     pub(super) rings: PinnedPages,
-    pub(super) timer_heap: Box<[u32]>,
+    pub(super) timer_heap: Vec<Timer>,
 }
 
 impl Owned {
@@ -268,7 +273,7 @@ impl Owned {
             sides: (0..ops).map(|_| Side::new()).collect(),
             watches: vec![Watch::EMPTY; fds].into_boxed_slice(),
             rings: PinnedPages::new(pages, super::page_size()),
-            timer_heap: vec![NONE; ops].into_boxed_slice(),
+            timer_heap: Vec::with_capacity(ops),
         }
     }
 
