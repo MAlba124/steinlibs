@@ -48,7 +48,7 @@ unsafe impl Allocator for &Bump {
     ) -> Result<NonNull<[u8]>, AllocError> {
         if old_layout.size() > 0 && new_layout.align() <= old_layout.align() {
             let more = new_layout.size() - old_layout.size();
-            if let Some(grown) = self.grow_last_from(ptr.as_ptr(), old_layout.size(), more) {
+            if let Some(grown) = self.grow_last(ptr.as_ptr(), old_layout.size(), more) {
                 return Ok(NonNull::slice_from_raw_parts(grown, new_layout.size()));
             }
         }

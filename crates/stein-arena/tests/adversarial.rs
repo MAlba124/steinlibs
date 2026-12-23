@@ -81,7 +81,7 @@ fn free_last_after_growing_zero_sized_raw_region() {
     let bump = Bump::reserve(4096).unwrap();
     let first = bump.alloc_raw(16, 1).unwrap();
     let second = bump.alloc_raw(0, 1).unwrap();
-    assert!(bump.grow_last(second.as_ptr(), 16));
+    assert_eq!(bump.grow_last(second.as_ptr(), 0, 16), Some(second));
     assert_eq!(bump.len(), 32);
     // SAFETY: `second` began at offset 16 and grew to 16 bytes; caller owns it exclusively.
     let freed = unsafe { bump.free_last(second.as_ptr(), 16) };

@@ -47,21 +47,14 @@ fn raw_allocations_are_aligned_and_disjoint() {
 fn only_the_newest_region_grows_in_place() {
     let b = Bump::reserve(1 << 16).unwrap();
     let a = b.alloc_raw(16, 8).unwrap();
-    let a_end = a.as_ptr().wrapping_add(16);
-    assert!(b.grow_last(a_end, 48), "the newest region should grow");
+    assert_eq!(b.grow_last(a.as_ptr(), 16, 48), Some(a));
     assert_eq!(b.len(), a.as_ptr().addr() - base(&b) + 64);
     let c = b.alloc_raw(8, 8).unwrap();
-    assert!(
-        !b.grow_last(a.as_ptr().wrapping_add(64), 8),
-        "an older region grew"
-    );
-    assert!(b.grow_last(c.as_ptr().wrapping_add(8), 8));
+    assert_eq!(b.grow_last(a.as_ptr(), 64, 8), None, "an older region grew");
+    assert_eq!(b.grow_last(c.as_ptr(), 8, 8), Some(c));
     let left = b.capacity() - b.len();
-    assert!(
-        !b.grow_last(c.as_ptr().wrapping_add(16), left + 1),
-        "grew past the cap"
-    );
-    assert!(b.grow_last(c.as_ptr().wrapping_add(16), left));
+    assert_eq!(b.grow_last(c.as_ptr(), 16, left + 1), None);
+    assert_eq!(b.grow_last(c.as_ptr(), 16, left), Some(c));
     assert!(matches!(b.alloc_raw(1, 1), Err(ArenaError::Full { .. })));
 }
 
@@ -88,7 +81,7 @@ fn frees_go_back_newest_first_at_their_current_length() {
     let b = Bump::reserve(1 << 16).unwrap();
     let a = b.alloc_raw(32, 8).unwrap();
     let c = b.alloc_raw(16, 8).unwrap();
-    assert!(b.grow_last(c.as_ptr().wrapping_add(16), 16));
+    assert_eq!(b.grow_last(c.as_ptr(), 16, 16), Some(c));
     // SAFETY: each region is the newest when freed and never used again.
     unsafe {
         assert!(
@@ -112,12 +105,28 @@ fn an_oversized_free_over_a_newer_region_is_caught() {
     unsafe { b.free_last(a.as_ptr(), 64) };
 }
 
+/// Miri fails this when the grown bytes are out of the returned pointer's reach.
+#[test]
+fn a_grown_slice_region_is_written_through_the_returned_pointer() {
+    let b = Bump::reserve(1 << 16).unwrap();
+    let slice = b.alloc_bytes(16).unwrap();
+    slice.fill(3);
+    let grown = b.grow_last(slice.as_ptr(), 16, 16).unwrap();
+    // SAFETY: the region is 32 bytes now and `slice` is not used again.
+    let whole = unsafe {
+        grown.as_ptr().add(16).write_bytes(4, 16);
+        core::slice::from_raw_parts(grown.as_ptr(), 32)
+    };
+    assert_eq!(whole[..16], [3; 16]);
+    assert_eq!(whole[16..], [4; 16]);
+}
+
 #[test]
 fn a_pointer_outside_the_mapping_is_refused() {
     let b = Bump::reserve(1 << 16).unwrap();
     b.alloc_raw(8, 8).unwrap();
     let other = [0u8; 8];
-    assert!(!b.grow_last(other.as_ptr(), 8));
+    assert_eq!(b.grow_last(other.as_ptr(), 8, 8), None);
     // SAFETY: refused, nothing is reused.
     assert!(!unsafe { b.free_last(other.as_ptr(), 8) });
     assert!(!unsafe { b.free_last(core::ptr::null(), 8) });

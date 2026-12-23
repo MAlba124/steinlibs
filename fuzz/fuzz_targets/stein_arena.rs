@@ -380,9 +380,14 @@ fn round(ops: &mut Ops<'_>, b: &Bump, base: usize) {
                 let Some((d, _)) = copies.last() else {
                     continue;
                 };
-                let end = d.as_ptr_range().end;
-                let want = cursor == Some(end.addr()) && before + more <= b.capacity();
-                assert_eq!(b.grow_last(end, more), want, "growing by {more}");
+                let span = d.as_ptr_range();
+                let want = cursor == Some(span.end.addr()) && before + more <= b.capacity();
+                let grown = b.grow_last(span.start, d.len(), more);
+                assert_eq!(
+                    grown.map(|start| start.as_ptr().cast_const()),
+                    want.then_some(span.start),
+                    "growing by {more}"
+                );
                 if want {
                     cursor = cursor.map(|c| c + more);
                 }

@@ -15,20 +15,19 @@ const SEEDS: u64 = 2;
 #[cfg(not(miri))]
 const STEPS: u32 = 3000;
 #[cfg(miri)]
-const STEPS: u32 = 150;
+const STEPS: u32 = 300;
 /// Small, so sequences run into a full bump often.
 const CAP: usize = 4 << 12;
 
 /// Seed and step of a failing call.
 type At = (u64, u32);
 
-/// A live region, read and written only through its raw start.
+/// A live region, read and written only through its raw start. Empty ones are kept too.
 struct Region {
     start: *mut u8,
     offset: usize,
     len: usize,
     fill: u8,
-    raw: bool,
 }
 
 impl Region {
@@ -79,7 +78,7 @@ impl Model {
     }
 
     /// Record a region the bump handed out at `start`, where the model says it lands.
-    fn handed_out(&mut self, start: *mut u8, len: usize, align: usize, raw: bool, at: At) {
+    fn handed_out(&mut self, start: *mut u8, len: usize, align: usize, at: At) {
         let offset = start.addr() - self.base;
         assert_eq!(
             Some(offset),
@@ -87,19 +86,17 @@ impl Model {
             "{at:?} landed elsewhere"
         );
         assert!(
-            self.live.iter().all(|region| region.end() <= offset),
+            self.live
+                .iter()
+                .all(|region| region.len == 0 || region.end() <= offset),
             "{at:?} overlaps a live region"
         );
         self.cursor = offset + len;
-        if len == 0 {
-            return;
-        }
         let region = Region {
             start,
             offset,
             len,
             fill: self.next_fill,
-            raw,
         };
         self.next_fill = self.next_fill.wrapping_add(1).max(1);
         region.fill_all();
@@ -137,7 +134,7 @@ fn alloc_raw(bump: &Bump, model: &mut Model, rng: &mut Rng, at: At) {
     let len = model.length(rng, 300);
     let align = ALIGNS[rng.below(ALIGNS.len() as u64) as usize];
     match bump.alloc_raw(len, align) {
-        Ok(start) => model.handed_out(start.as_ptr(), len, align, true, at),
+        Ok(start) => model.handed_out(start.as_ptr(), len, align, at),
         Err(error) => model.refused(error, len, align, at),
     }
 }
@@ -147,7 +144,7 @@ fn alloc_bytes(bump: &Bump, model: &mut Model, rng: &mut Rng, at: At) {
     match bump.alloc_bytes(len) {
         Ok(bytes) => {
             assert!(bytes.iter().all(|byte| *byte == 0), "{at:?} bytes not zero");
-            model.handed_out(bytes.as_mut_ptr(), len, 1, false, at);
+            model.handed_out(bytes.as_mut_ptr(), len, 1, at);
         }
         Err(error) => model.refused(error, len, 1, at),
     }
@@ -158,7 +155,7 @@ fn zeroed(bump: &Bump, model: &mut Model, rng: &mut Rng, at: At) {
     match bump.zeroed::<u32>(count) {
         Ok(words) => {
             assert!(words.iter().all(|word| *word == 0), "{at:?} words not zero");
-            model.handed_out(words.as_mut_ptr().cast(), count * 4, 4, false, at);
+            model.handed_out(words.as_mut_ptr().cast(), count * 4, 4, at);
         }
         Err(error) => model.refused(error, count * 4, 4, at),
     }
@@ -170,7 +167,7 @@ fn alloc_slice(bump: &Bump, model: &mut Model, rng: &mut Rng, at: At) {
     match bump.alloc_slice(count, init) {
         Ok(halves) => {
             assert!(halves.iter().all(|half| *half == init), "{at:?} not filled");
-            model.handed_out(halves.as_mut_ptr().cast(), count * 2, 2, false, at);
+            model.handed_out(halves.as_mut_ptr().cast(), count * 2, 2, at);
         }
         Err(error) => model.refused(error, count * 2, 2, at),
     }
@@ -180,21 +177,21 @@ fn grow_last(bump: &Bump, model: &mut Model, rng: &mut Rng, at: At) {
     let Some(index) = model.random_region(rng) else {
         return;
     };
-    if !model.live[index].raw {
-        return;
-    }
     let more = model.length(rng, 200);
     let region = &model.live[index];
     let expected = region.end() == model.cursor && model.cursor + more <= model.cap;
-    let grew = bump.grow_last(region.start.wrapping_add(region.len), more);
+    let grown = bump.grow_last(region.start, region.len, more);
     assert_eq!(
-        grew, expected,
+        grown.map(|start| start.as_ptr().addr()),
+        expected.then(|| region.start.addr()),
         "{at:?} grow of the region at {}",
         region.offset
     );
-    if grew {
+    if let Some(start) = grown {
         model.cursor += more;
         let region = &mut model.live[index];
+        region.start = start.as_ptr();
+        region.assert_intact(at);
         region.len += more;
         region.fill_all();
     }

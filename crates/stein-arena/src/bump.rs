@@ -144,46 +144,21 @@ impl Bump {
         Ok(unsafe { NonNull::new_unchecked(self.base.add(at)) })
     }
 
-    /// Extend the region ending at `end` by `more` bytes in place. False when
-    /// `end` is not the cursor or capacity is spent. Low level, see [`Bump::alloc_raw`].
-    pub fn grow_last(&self, end: *const u8, more: usize) -> bool {
-        let at = self.len.get();
-        if end.addr() != self.base.addr().wrapping_add(at) {
-            return false;
-        }
-        match at.checked_add(more) {
-            Some(e) if e <= self.cap => {
-                self.len.set(e);
-                self.high.set(self.high.get().max(e));
-                #[cfg(debug_assertions)]
-                if more > 0 && self.zero_at_cursor.replace(false) {
-                    self.last.set(NO_LAST);
-                }
-                true
-            }
-            _ => false,
-        }
-    }
-
-    /// Extend the region `start..start + old_len` in place by `more` bytes, returning a pointer
-    /// derived from the arena base so its provenance covers the full grown length.
-    pub(crate) fn grow_last_from(
-        &self,
-        start: *const u8,
-        old_len: usize,
-        more: usize,
-    ) -> Option<NonNull<u8>> {
+    /// Extend the region `start..start + old_len` in place by `more` bytes, contents
+    /// unspecified. `None` when it does not end at the cursor or capacity is spent. Low
+    /// level, see [`Bump::alloc_raw`].
+    ///
+    /// The returned pointer is `start` again, but valid for the grown length. Any older
+    /// pointer may reach the old length only.
+    pub fn grow_last(&self, start: *const u8, old_len: usize, more: usize) -> Option<NonNull<u8>> {
         let offset = start.addr().checked_sub(self.base.addr())?;
         let cursor = self.len.get();
         if offset.checked_add(old_len) != Some(cursor) {
             return None;
         }
-        let next_cursor = cursor.checked_add(more)?;
-        if next_cursor > self.cap {
-            return None;
-        }
-        self.len.set(next_cursor);
-        self.high.set(self.high.get().max(next_cursor));
+        let end = cursor.checked_add(more).filter(|end| *end <= self.cap)?;
+        self.len.set(end);
+        self.high.set(self.high.get().max(end));
         #[cfg(debug_assertions)]
         if more > 0 && self.zero_at_cursor.replace(false) {
             self.last.set(NO_LAST);
@@ -193,7 +168,7 @@ impl Bump {
     }
 
     /// Cut the region `start..start + old_len` to its first `new_len` bytes, giving the rest
-    /// back when it is the newest. Returns a base-derived pointer as [`Bump::grow_last_from`]
+    /// back when it is the newest. Returns a base-derived pointer as [`Bump::grow_last`]
     /// does, `None` for a pointer below the arena.
     pub(crate) fn shrink_last_from(
         &self,
