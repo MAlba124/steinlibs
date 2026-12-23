@@ -155,7 +155,7 @@ fn non_power_of_two_alignment_returns_bad_align() {
     let bump = Bump::reserve(4096).unwrap();
     arena.push_bytes(b"abc").unwrap();
     bump.alloc_bytes(3).unwrap();
-    for bad in [3usize, 5, 6, 12, usize::MAX] {
+    for bad in [0usize, 3, 5, 6, 12, usize::MAX] {
         assert_eq!(arena.alloc(8, bad), Err(ArenaError::BadAlign(bad)));
         assert_eq!(bump.alloc_raw(8, bad), Err(ArenaError::BadAlign(bad)));
     }

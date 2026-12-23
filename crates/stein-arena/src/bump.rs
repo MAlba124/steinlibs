@@ -84,7 +84,6 @@ impl Bump {
     /// `align` is a power of two, so the round up is a mask, not a divide. The address is
     /// aligned, not the offset, as the base is only page aligned.
     fn take(&self, len: usize, align: usize) -> Result<usize, ArenaError> {
-        let align = align.max(1);
         if !align.is_power_of_two() {
             return Err(ArenaError::BadAlign(align));
         }
@@ -139,6 +138,7 @@ impl Bump {
 
     /// Raw `len` bytes at `align`, a power of two, contents unspecified. The address is
     /// aligned, so any power of two works, above the page size too.
+    /// [`ArenaError::BadAlign`] for any other `align`, zero included.
     ///
     /// Low level interface, as are [`Bump::grow_last`] and [`Bump::free_last`]. The
     /// `Allocator` impl for `&Bump` is built on them and is the safe way to put collections
@@ -252,7 +252,7 @@ impl Bump {
         let bytes = n
             .checked_mul(size_of::<T>())
             .ok_or(ArenaError::Full { asked: n, left: 0 })?;
-        let at = self.take(bytes, align_of::<T>().max(1))?;
+        let at = self.take(bytes, align_of::<T>())?;
         // SAFETY: inside the mapping, aligned, unaliased. Every element is
         // written before the slice is formed.
         unsafe {
@@ -270,7 +270,7 @@ impl Bump {
         let bytes = n
             .checked_mul(size_of::<T>())
             .ok_or(ArenaError::Full { asked: n, left: 0 })?;
-        let at = self.take_zero(bytes, align_of::<T>().max(1))?;
+        let at = self.take_zero(bytes, align_of::<T>())?;
         // SAFETY: inside the mapping, aligned, unaliased, and zero, which `Zero` makes valid.
         Ok(unsafe { core::slice::from_raw_parts_mut(self.base.add(at).cast::<T>(), n) })
     }

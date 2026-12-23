@@ -139,9 +139,9 @@ impl Arena {
     /// kept part of a [`Arena::shrink`] reads as the shrink left it.
     ///
     /// `align` applies to the offset. The base is page aligned, so the address is aligned
-    /// too for any `align` up to the page size.
+    /// too for any `align` up to the page size. [`ArenaError::BadAlign`] when it is not a
+    /// power of two, zero included.
     pub fn alloc(&mut self, len: usize, align: usize) -> Result<Span, ArenaError> {
-        let align = align.max(1);
         if !align.is_power_of_two() {
             return Err(ArenaError::BadAlign(align));
         }

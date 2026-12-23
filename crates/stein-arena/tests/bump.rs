@@ -39,7 +39,7 @@ fn raw_allocations_are_aligned_and_disjoint() {
     let c = b.alloc_raw(64, 64).unwrap();
     assert_eq!(c.as_ptr().addr() % 64, 0);
     assert!(c.as_ptr().addr() >= a.as_ptr().addr() + 3);
-    let z = b.alloc_raw(8, 0).unwrap();
+    let z = b.alloc_raw(8, 1).unwrap();
     assert!(z.as_ptr().addr() >= c.as_ptr().addr() + 64);
 }
 
