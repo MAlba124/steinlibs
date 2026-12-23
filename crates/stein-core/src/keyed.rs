@@ -272,7 +272,11 @@ impl<'a, T> KeyedStore<'a, T> {
     }
 
     /// Incremental [`KeyedStore::prune`] spending `budget` slot visits from `cursor`.
-    /// Returns evicted count and resume cursor. Entries may outlive `max_age` by one sweep.
+    /// Returns evicted count and resume cursor. Stops early once every slot is seen, so a
+    /// `budget` past the capacity is one full sweep.
+    ///
+    /// Entries may outlive `max_age` by one sweep. A [`KeyedStore::remove`] between calls can
+    /// shift an entry back past the cursor, which costs it another sweep each time.
     ///
     /// An eviction costs its slot plus the cluster its backward shift scans. It always
     /// finishes so the table stays valid between calls, so a call can overrun `budget` by
@@ -296,7 +300,8 @@ impl<'a, T> KeyedStore<'a, T> {
         }
         let mut evicted = 0;
         let mut left = budget;
-        while left > 0 {
+        let mut unseen = cap;
+        while left > 0 && unseen > 0 {
             let stale = self.values[slot].is_some()
                 && frame.saturating_sub(self.last_touched[slot]) > max_age;
             if stale {
@@ -307,6 +312,7 @@ impl<'a, T> KeyedStore<'a, T> {
                 continue;
             }
             left -= 1;
+            unseen -= 1;
             slot = (slot + 1) & mask;
         }
         (evicted, slot)
@@ -777,6 +783,8 @@ mod tests {
         evicted: usize,
         refusals: usize,
         collided: usize,
+        swept: usize,
+        wrapped: usize,
     }
 
     fn model_touch(m: &mut Model, key: u64, frame: u32) -> bool {
@@ -829,6 +837,8 @@ mod tests {
             len: 0,
         };
 
+        let mut cursor = 0;
+
         for frame in 0..120u32 {
             for _ in 0..3 {
                 let key = rng.below(PROP_KEY_SPACE);
@@ -850,6 +860,25 @@ mod tests {
                 let got = s.prune(frame, max_age);
                 assert_eq!(got, model_prune(&mut m, frame, max_age), "seed {seed}");
                 cov.evicted += got;
+            } else if rng.below(5) == 0 {
+                // A sweep in uneven steps from wherever the last one stopped.
+                let max_age = 12 + rng.below(12) as u32;
+                let start = cursor;
+                let mut seen = 0;
+                while seen < PROP_CAP {
+                    let budget = 1 + rng.below(20) as usize;
+                    let (evicted, next) = s.prune_from(frame, max_age, cursor, budget);
+                    seen += next.wrapping_sub(cursor) & (PROP_CAP - 1);
+                    cov.swept += evicted;
+                    cov.wrapped += usize::from(next < cursor);
+                    cursor = next;
+                }
+                let evicted = model_prune(&mut m, frame, max_age);
+                assert_eq!(
+                    s.len(),
+                    m.len,
+                    "seed {seed}: sweep from {start}, {evicted} stale"
+                );
             }
 
             assert_eq!(s.len(), m.len, "seed {seed} frame {frame}: length drifted");
@@ -877,26 +906,66 @@ mod tests {
     }
 
     #[test]
+    fn prune_from_wraps_through_a_cluster_across_the_end() {
+        let (mut keys, mut values, mut touched) = store!(u32, 16);
+        let mut store =
+            KeyedStore::new(&mut keys, &mut values, &mut touched).expect("power of two");
+        // Slots 14, 15, 0, 1 and 2, every other one stale.
+        let mut chain = [0u64; 5];
+        keys_at(14, 16, &mut chain);
+        for (index, &key) in chain.iter().enumerate() {
+            let frame = if index % 2 == 0 { 0 } else { 20 };
+            store
+                .get_or_insert_with(key, frame, || index as u32)
+                .expect("room");
+        }
+        let (evicted, cursor) = store.prune_from(20, 2, 13, 100);
+        assert_eq!(
+            (evicted, cursor),
+            (3, 13),
+            "one full sweep, back at its start"
+        );
+        for (index, &key) in chain.iter().enumerate() {
+            let fresh = index % 2 == 1;
+            assert_eq!(store.get(key), fresh.then_some(&(index as u32)));
+        }
+        // Three clean steps from slot 14 end on slot 1.
+        assert_eq!(store.prune_from(20, 2, 14, 3), (0, 1));
+    }
+
+    #[test]
+    fn prune_from_without_a_limit_is_one_sweep() {
+        let (mut keys, mut values, mut touched) = store!(u32, 64);
+        let mut store =
+            KeyedStore::new(&mut keys, &mut values, &mut touched).expect("power of two");
+        for key in 0..40 {
+            store
+                .get_or_insert_with(key, (key % 2) as u32 * 9, || 0)
+                .expect("room");
+        }
+        assert_eq!(store.prune_from(9, 5, 7, usize::MAX), (20, 7));
+        assert_eq!(store.prune_from(9, 5, 7, usize::MAX), (0, 7));
+        assert_eq!(store.len(), 20);
+    }
+
+    #[test]
     fn random_insert_and_prune_cycles_never_lose_a_live_key() {
-        let seeds: u64 = if cfg!(miri) { 8 } else { 300 };
+        // Fewer seeds under Miri, still enough to reach every path.
+        let (seeds, scale) = if cfg!(miri) { (10, 30) } else { (300, 1) };
         let mut cov = Coverage::default();
-        for seed in 1..seeds {
+        for seed in 1..=seeds {
             run_cycle(seed, &mut cov);
         }
-        if !cfg!(miri) {
-            assert!(cov.inserts > 5_000, "only {} inserts", cov.inserts);
-            assert!(cov.refreshes > 5_000, "only {} refreshes", cov.refreshes);
-            assert!(cov.evicted > 5_000, "prune evicted only {}", cov.evicted);
-            assert!(
-                cov.refusals > 100,
-                "the ceiling was hit only {} times",
-                cov.refusals
-            );
-            assert!(
-                cov.collided > 10_000,
-                "only {} steps had a home-slot collision, chains were not exercised",
-                cov.collided
-            );
+        for (what, count, least) in [
+            ("inserts", cov.inserts, 5_000),
+            ("refreshes", cov.refreshes, 5_000),
+            ("pruned", cov.evicted, 5_000),
+            ("refusals", cov.refusals, 100),
+            ("steps with a home-slot collision", cov.collided, 10_000),
+            ("swept", cov.swept, 100),
+            ("wrapped sweeps", cov.wrapped, 1_000),
+        ] {
+            assert!(count > least / scale, "only {count} {what}");
         }
     }
 }

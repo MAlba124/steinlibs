@@ -229,6 +229,9 @@ fn keyed(ops: &mut Ops<'_>) {
                 let budget = usize::from(ops.u8() % 16);
                 let (evicted, next) = s.prune_from(frame, age, cursor, budget);
                 assert!(next < n);
+                if budget == 0 {
+                    assert_eq!((evicted, next), (0, cursor), "no budget did something");
+                }
                 cursor = next;
                 let kept: HashMap<u64, u32> = s.iter().map(|(k, v)| (k, *v)).collect();
                 let gone: Vec<u64> = model
@@ -240,6 +243,12 @@ fn keyed(ops: &mut Ops<'_>) {
                 for k in gone {
                     let (_, t) = model.remove(&k).unwrap_or_default();
                     assert!(frame.saturating_sub(t) > age, "key {k} pruned while fresh");
+                }
+                // Now and then finish the sweep, after which nothing stale is left.
+                if ops.u8().is_multiple_of(4) {
+                    let (_, end) = s.prune_from(frame, age, cursor, usize::MAX);
+                    assert_eq!(end, cursor, "a full sweep ends where it began");
+                    model.retain(|_, (_, t)| frame.saturating_sub(*t) <= age);
                 }
             }
         }
