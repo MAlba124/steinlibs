@@ -37,9 +37,6 @@ pub struct Bump {
     /// Offset of the newest non-empty region, [`NO_LAST`] once unknown. Checks `free_last`.
     #[cfg(debug_assertions)]
     last: Cell<usize>,
-    /// Whether a zero-length allocation landed at the current cursor.
-    #[cfg(debug_assertions)]
-    zero_at_cursor: Cell<bool>,
 }
 
 #[cfg(debug_assertions)]
@@ -59,8 +56,6 @@ impl Bump {
             high: Cell::new(0),
             #[cfg(debug_assertions)]
             last: Cell::new(NO_LAST),
-            #[cfg(debug_assertions)]
-            zero_at_cursor: Cell::new(false),
         })
     }
 
@@ -83,10 +78,7 @@ impl Bump {
     pub fn reset(&mut self) {
         self.len.set(0);
         #[cfg(debug_assertions)]
-        {
-            self.last.set(NO_LAST);
-            self.zero_at_cursor.set(false);
-        }
+        self.last.set(NO_LAST);
     }
 
     /// `align` is a power of two, so the round up is a mask, not a divide. The address is
@@ -113,9 +105,6 @@ impl Bump {
         #[cfg(debug_assertions)]
         if len > 0 {
             self.last.set(at);
-            self.zero_at_cursor.set(false);
-        } else {
-            self.zero_at_cursor.set(true);
         }
         Ok(at)
     }
@@ -160,8 +149,8 @@ impl Bump {
         self.len.set(end);
         self.high.set(self.high.get().max(end));
         #[cfg(debug_assertions)]
-        if more > 0 && self.zero_at_cursor.replace(false) {
-            self.last.set(NO_LAST);
+        if more > 0 {
+            self.last.set(offset);
         }
         // SAFETY: `offset` is inside the mapping and `self.base` is never null.
         Some(unsafe { NonNull::new_unchecked(self.base.add(offset)) })
@@ -184,8 +173,6 @@ impl Bump {
         }
         if end == self.len.get() && new_len < old_len {
             self.len.set(offset + new_len);
-            #[cfg(debug_assertions)]
-            self.zero_at_cursor.set(false);
         }
         // SAFETY: `offset` is inside the mapping and `self.base` is never null.
         Some(unsafe { NonNull::new_unchecked(self.base.add(offset)) })
@@ -214,7 +201,6 @@ impl Bump {
         // An empty free rewinds nothing and leaves the newest region known.
         #[cfg(debug_assertions)]
         if len > 0 {
-            self.zero_at_cursor.set(false);
             let last = self.last.replace(NO_LAST);
             debug_assert!(
                 last == NO_LAST || last == at,

@@ -105,6 +105,20 @@ fn an_oversized_free_over_a_newer_region_is_caught() {
     unsafe { b.free_last(a.as_ptr(), 64) };
 }
 
+/// A zero-length region at the cursor hides nothing once the newest region grows.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "free_last")]
+fn an_oversized_free_over_a_grown_region_is_caught() {
+    let b = Bump::reserve(1 << 16).unwrap();
+    let a = b.alloc_raw(16, 8).unwrap();
+    let c = b.alloc_raw(16, 8).unwrap();
+    b.alloc_raw(0, 1).unwrap();
+    assert_eq!(b.grow_last(c.as_ptr(), 16, 16), Some(c));
+    // SAFETY: breaks the contract on purpose, the debug check stops the rewind.
+    unsafe { b.free_last(a.as_ptr(), 48) };
+}
+
 /// Miri fails this when the grown bytes are out of the returned pointer's reach.
 #[test]
 fn a_grown_slice_region_is_written_through_the_returned_pointer() {
