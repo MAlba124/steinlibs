@@ -260,6 +260,27 @@ fn keyed(ops: &mut Ops<'_>) {
     assert_eq!(got, want);
 }
 
+fn consume(ops: &mut Ops<'_>, pool: &mut BlockPool<'_>, id: BlockId, model: &mut VecDeque<u8>) {
+    let available = model.len();
+    // Mostly in range, a drained block has nothing to compact.
+    let pick = ops.u8();
+    let requested = if pick >= 32 {
+        usize::from(pick) % (available + 1)
+    } else {
+        available + usize::from(pick)
+    };
+    if requested <= available {
+        assert_eq!(pool.consume(id, requested), Ok(()));
+        model.drain(..requested);
+    } else {
+        let refused = BlockError::Overconsumed {
+            requested,
+            available,
+        };
+        assert_eq!(pool.consume(id, requested), Err(refused));
+    }
+}
+
 fn blocks(ops: &mut Ops<'_>) {
     let count = usize::from(ops.u8() % 16) + 1;
     let size = usize::from(ops.u8() % 64) + 1;
@@ -325,18 +346,7 @@ fn blocks(ops: &mut Ops<'_>) {
             4 if !held.is_empty() => {
                 let idx = usize::from(ops.u8()) % held.len();
                 let (id, model) = &mut held[idx];
-                let requested = usize::from(ops.u8() % 80);
-                let available = model.len();
-                if requested <= available {
-                    assert_eq!(p.consume(*id, requested), Ok(()));
-                    model.drain(..requested);
-                } else {
-                    let refused = BlockError::Overconsumed {
-                        requested,
-                        available,
-                    };
-                    assert_eq!(p.consume(*id, requested), Err(refused));
-                }
+                consume(ops, &mut p, *id, model);
             }
             _ => {}
         }
