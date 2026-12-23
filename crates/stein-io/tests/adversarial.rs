@@ -114,74 +114,79 @@ fn stat_fd_with_small_buffers_returns_too_long() {
     io.close(fd);
 }
 
+/// Wait for the next completion of `queue`.
+fn next_entry(queue: &mut Queue) -> Cqe {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(entry) = queue.pop() {
+            return entry;
+        }
+        assert!(std::time::Instant::now() < deadline, "nothing completed");
+        queue.tick(Some(Duration::from_millis(10))).unwrap();
+    }
+}
+
 #[test]
-fn recv_msg_multi_zero_byte_datagram_matches_between_backends() {
-    let mut results = Vec::new();
+fn recv_msg_multi_delivers_an_empty_datagram_and_ends() {
+    const ROOM: usize = 512;
+    const CONTROL: usize = 64;
+    // One for each datagram, none is handed back.
+    const BUFS: u16 = 8;
+    // `struct io_uring_recvmsg_out` before the control room.
+    const HEAD: usize = 16;
+    let mut ran = 0;
     for want in [Want::Uring, Want::Epoll] {
+        // Before the queue, so it drops after it.
+        let mut backing = vec![0u8; usize::from(BUFS) * ROOM];
         let Some(mut queue) = make_queue(want, 16) else {
             continue;
         };
-        let group = queue.add_ring(4).unwrap();
-        let mut backing = vec![0u8; 4 * 512];
-        for bid in 0..4u16 {
-            let start = usize::from(bid) * 512;
-            // SAFETY: `backing` outlives `queue` and is untouched while lent.
-            let mem = unsafe { Mem::raw(backing.as_mut_ptr().add(start), 512) };
+        ran += 1;
+        let group = queue.add_ring(BUFS).unwrap();
+        for bid in 0..BUFS {
+            let start = usize::from(bid) * ROOM;
+            // SAFETY: `backing` outlives `queue` and is read only once handed back.
+            let mem = unsafe { Mem::raw(backing.as_mut_ptr().add(start), ROOM) };
             queue.provide(group, bid, mem).unwrap();
         }
         let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
         receiver.set_nonblocking(true).unwrap();
-        let addr = receiver.local_addr().unwrap();
         let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
-
-        let key = queue
-            .push(
-                Op::RecvMsgMulti {
-                    fd: Fd::Raw(receiver.as_raw_fd()),
-                    group,
-                    name: false,
-                    control: 64,
-                },
-                7,
-            )
-            .unwrap();
+        sender.connect(receiver.local_addr().unwrap()).unwrap();
+        let recv = Op::RecvMsgMulti {
+            fd: Fd::Raw(receiver.as_raw_fd()),
+            group,
+            name: false,
+            control: CONTROL as u32,
+        };
+        let mut key = queue.push(recv, 7).unwrap();
         queue.submit().unwrap();
 
-        // Send a 0-byte datagram followed by a 4-byte datagram.
-        sender.send_to(b"", addr).unwrap();
-        let mut first_more = None;
-        for _ in 0..10 {
-            queue.tick(Some(Duration::from_millis(10))).unwrap();
-            if let Some(cqe) = queue.pop() {
-                first_more = Some(cqe.more());
-                break;
+        for payload in [&b""[..], b"ping", b"pong!", b"", b"x"] {
+            sender.send(payload).unwrap();
+            let entry = next_entry(&mut queue);
+            assert_eq!(entry.user, 7);
+            let label = format!("{want:?} {payload:?} {entry:?}");
+            assert_eq!(entry.more(), !payload.is_empty(), "{label}");
+            let start = usize::from(entry.buffer().expect("a buffer")) * ROOM;
+            let message = &backing[start..start + ROOM];
+            let stated = u32::from_ne_bytes(message[8..12].try_into().unwrap());
+            assert_eq!(stated as usize, payload.len(), "{label}");
+            assert_eq!(&message[HEAD + CONTROL..][..payload.len()], payload);
+            if !entry.more() {
+                key = queue.push(recv, 7).unwrap();
+                queue.submit().unwrap();
             }
         }
-        sender.send_to(b"ping", addr).unwrap();
-        let mut got_second = false;
-        for _ in 0..10 {
-            queue.tick(Some(Duration::from_millis(10))).unwrap();
-            if let Some(cqe) = queue.pop()
-                && cqe.res > 0
-            {
-                got_second = true;
-                break;
-            }
-        }
-        let _ = queue.cancel(key);
-        let _ = queue.quiesce(Duration::from_millis(50));
-        results.push((want, first_more, got_second));
-    }
-    if results.len() == 2 {
-        assert_eq!(
-            results[0].1, results[1].1,
-            "Uring vs Epoll disagreed on F_MORE for 0-byte UDP datagram: {results:?}"
-        );
-        assert_eq!(
-            results[0].2, results[1].2,
-            "Uring vs Epoll disagreed on receiving second datagram after 0-byte one: {results:?}"
+        assert!(queue.cancel(key));
+        let ended = next_entry(&mut queue);
+        assert!(!ended.more(), "{want:?} {ended:?}");
+        assert!(
+            queue.quiesce(Duration::from_secs(2)),
+            "{want:?} not drained"
         );
     }
+    assert!(ran > 0, "no backend started");
 }
 
 fn wait_for_op(io: &mut Io, target: stein_io::OpId, backend: Backend) -> stein_io::Completion {

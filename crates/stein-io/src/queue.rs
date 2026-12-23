@@ -338,6 +338,8 @@ pub enum Op {
     },
     /// Multishot into buffers of `group`, laid out as `io_uring_recvmsg_out`.
     /// Header, name room if `name`, `control` bytes, payload. Result covers all of it.
+    /// An empty datagram is delivered and ends it, as the kernel cannot tell it from the
+    /// end of a stream.
     /// A push whose header, name room and `control` pass an `i32` count is refused with
     /// [`IoError::ControlTooLong`].
     RecvMsgMulti {
