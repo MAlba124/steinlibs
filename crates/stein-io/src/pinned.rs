@@ -92,14 +92,11 @@ pub(crate) fn ring_layout(pages: usize, page_size: usize) -> Option<Layout> {
     Layout::from_size_align(bytes, page_size).ok()
 }
 
-fn overflow_layout(page_size: usize) -> Layout {
-    let align = if page_size.is_power_of_two() {
-        page_size
-    } else {
-        1
-    };
-    let max_size = (isize::MAX as usize) & !(align - 1);
-    Layout::from_size_align(max_size, align).unwrap_or(Layout::new::<u8>())
+/// As a `Vec` past the address space does, since no allocation was tried or failed.
+#[cold]
+#[expect(clippy::panic, reason = "a caller's mistake, as an oversized Vec is")]
+fn capacity_overflow(pages: usize, page_size: usize) -> ! {
+    panic!("{pages} ring pages of {page_size} bytes are past the address space");
 }
 
 /// Runtime page-aligned kernel memory for provided buffer rings.
@@ -129,7 +126,7 @@ impl PinnedPages {
             };
         }
         let Some(layout) = ring_layout(pages, page_size) else {
-            handle_alloc_error(overflow_layout(page_size));
+            capacity_overflow(pages, page_size);
         };
         // SAFETY: `ring_layout` guarantees a non-zero size and valid power-of-two alignment.
         let raw = unsafe { alloc_zeroed(layout) };

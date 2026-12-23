@@ -258,6 +258,10 @@ impl Owned {
 
     /// With `pages` runtime OS pages of ring memory aligned to the OS page size,
     /// see [`super::ring_pages`].
+    ///
+    /// # Panics
+    ///
+    /// When `pages` take more than `isize::MAX` bytes.
     pub fn with_rings(ops: usize, fds: usize, pages: usize) -> Owned {
         Owned {
             slots: (0..ops).map(|_| Slot::new()).collect(),

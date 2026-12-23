@@ -234,3 +234,14 @@ fn ring_pages_for_is_usable_in_a_constant() {
     assert_eq!(ring_pages(1024), ring_pages_for(1024, page_size()));
     assert_eq!(ring_pages_for(3, 0), 3);
 }
+
+/// Bad arithmetic of a caller unwinds with the numbers, it is not reported as spent memory.
+#[test]
+fn a_page_count_past_the_address_space_panics() {
+    let refused = std::panic::catch_unwind(|| Owned::with_rings(1, 0, usize::MAX / 2));
+    let Err(payload) = refused else {
+        panic!("made a store of half the address space");
+    };
+    let message = payload.downcast_ref::<String>().expect("a message");
+    assert!(message.contains("ring pages"), "{message}");
+}
