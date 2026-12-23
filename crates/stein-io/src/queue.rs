@@ -2223,14 +2223,17 @@ fn normalize_page_size(raw: libc::c_long) -> usize {
 }
 
 /// Runtime OS pages a provided ring of `entries` buffers takes, see [`Owned::with_rings`].
+/// Asks the OS for its page size, [`ring_pages_for`] is `const`.
 pub fn ring_pages(entries: usize) -> usize {
     ring_pages_for(entries, page_size())
 }
 
-/// OS pages of `page_bytes` needed for a provided buffer ring of `entries` records.
-fn ring_pages_for(entries: usize, page_bytes: usize) -> usize {
-    let per_page = (page_bytes / RING_ENTRY).max(1);
-    entries.div_ceil(per_page)
+/// [`ring_pages`] on an OS with pages of `page_bytes`.
+pub const fn ring_pages_for(entries: usize, page_bytes: usize) -> usize {
+    match page_bytes / RING_ENTRY {
+        0 => entries,
+        per_page => entries.div_ceil(per_page),
+    }
 }
 
 /// Whether `entries` is a valid provided buffer ring entry count (power of two, 1..=32768).

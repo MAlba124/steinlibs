@@ -226,3 +226,11 @@ both!(
     add_group_rejects_misaligned_and_invalid_inputs,
     multi_group_store_rings_align_and_survive_into_store,
 );
+
+#[test]
+fn ring_pages_for_is_usable_in_a_constant() {
+    const PAGES: usize = ring_pages_for(1024, 4096);
+    assert_eq!(PAGES, 4);
+    assert_eq!(ring_pages(1024), ring_pages_for(1024, page_size()));
+    assert_eq!(ring_pages_for(3, 0), 3);
+}
