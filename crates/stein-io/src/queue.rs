@@ -1549,6 +1549,9 @@ impl Queue {
     /// holds, taken by the kernel or not, until a completion hands its bid back, in any
     /// order. A removed group's count until its ops ended.
     fn busy(&self, lo: usize, hi: usize, any: bool) -> Option<(usize, usize)> {
+        if lo >= hi {
+            return None;
+        }
         let hit =
             |p: usize, n: usize| (n > 0 && p < hi && lo < p.saturating_add(n)).then_some((p, n));
         let live = self

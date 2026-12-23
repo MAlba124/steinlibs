@@ -227,11 +227,35 @@ fn a_region_in_flight_is_not_unregistered(want: Want) {
     drop(slab);
 }
 
+/// A region of no bytes overlaps nothing, wherever it lies.
+fn an_empty_region_inside_a_busy_one_unregisters(want: Want) {
+    let mut slab = vec![0u8; 256];
+    let mut q = queue(want);
+    let base = slab.as_mut_ptr();
+    // SAFETY: `slab` outlives the queue, which drops first below.
+    let whole = unsafe { q.register(base, 256, false) }.expect("region");
+    let (a, _b) = UnixStream::pair().expect("pair");
+    a.set_nonblocking(true).expect("nonblocking");
+    let recv = Op::Recv {
+        fd: Fd::Raw(a.as_raw_fd()),
+        mem: q.mem(whole, 8, 32).expect("mem"),
+    };
+    let key = q.push(recv, 1).expect("recv");
+    // SAFETY: no bytes, inside `slab`.
+    let empty = unsafe { q.register(base.wrapping_add(16), 0, false) }.expect("empty region");
+    q.unregister(empty).expect("no byte of it is busy");
+    assert!(q.cancel(key));
+    wait(&mut q, 1, &mut Vec::new());
+    drop(q);
+    drop(slab);
+}
+
 both!(
     a_reused_group_index_is_not_overfilled,
     a_group_index_frees_once_its_ops_end,
     a_timeout_past_the_clock_neither_panics_nor_sticks,
     a_path_over_a_range_in_flight_is_refused,
     a_region_in_a_group_is_not_unregistered,
+    an_empty_region_inside_a_busy_one_unregisters,
     a_region_in_flight_is_not_unregistered,
 );
