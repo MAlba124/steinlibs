@@ -64,26 +64,20 @@ fn a_hundred_thousand_symbols_stay_resolvable() {
     assert_eq!(i.len(), count as usize);
 }
 
-#[cfg(not(miri))]
 #[test]
 fn default_cap_respects_target_bounds() {
-    #[cfg(target_pointer_width = "64")]
-    let expected_cap = 1 << 30;
-    #[cfg(not(target_pointer_width = "64"))]
-    let expected_cap = 64 << 20;
-
-    let default_cap = DEFAULT_CAP;
-    assert_eq!(default_cap, expected_cap);
-    assert!(default_cap > 0);
-    assert!(default_cap.is_power_of_two());
-    assert!(default_cap <= crate::MAX_RESERVATION);
-    assert!(default_cap <= crate::DEFAULT_CAP);
+    let expected = match (cfg!(miri), cfg!(target_pointer_width = "64")) {
+        (true, _) => 1 << 20,
+        (false, true) => 1 << 30,
+        (false, false) => 64 << 20,
+    };
+    assert_eq!(Interner::DEFAULT_CAP, expected);
 }
 
 #[test]
 fn default_interner_is_usable_at_default_cap() {
     let mut interner = Interner::new().expect("default interner");
-    assert_eq!(interner.bytes.capacity(), DEFAULT_CAP);
+    assert_eq!(interner.bytes.capacity(), Interner::DEFAULT_CAP);
     assert!(interner.is_empty());
     let first_id = interner.intern("hello").expect("intern first");
     let second_id = interner.intern("world").expect("intern second");

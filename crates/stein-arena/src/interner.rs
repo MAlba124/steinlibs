@@ -4,21 +4,6 @@
 
 use crate::{Arena, ArenaError, MAX_RESERVATION, Span};
 
-/// Address space [`Interner::new`] reserves. 1 GiB on 64-bit, 64 MiB on 32-bit where the
-/// whole process has 2 to 4 GiB. Reserved, not committed.
-#[cfg(all(target_pointer_width = "64", not(miri)))]
-pub const DEFAULT_CAP: usize = 1 << 30;
-/// Address space [`Interner::new`] reserves. 1 GiB on 64-bit, 64 MiB on 32-bit where the
-/// whole process has 2 to 4 GiB. Reserved, not committed.
-#[cfg(all(not(target_pointer_width = "64"), not(miri)))]
-pub const DEFAULT_CAP: usize = 64 << 20;
-/// Address space [`Interner::new`] reserves. Small under Miri, which commits all of it.
-#[cfg(miri)]
-pub const DEFAULT_CAP: usize = 1 << 20;
-
-const _: () =
-    assert!(DEFAULT_CAP > 0 && DEFAULT_CAP <= MAX_RESERVATION && DEFAULT_CAP <= crate::DEFAULT_CAP);
-
 /// Marks an empty probe slot. Also the id ceiling.
 const EMPTY: u32 = u32::MAX;
 
@@ -34,7 +19,24 @@ pub struct Interner {
     hashes: Vec<u64>,
 }
 
+const _: () = assert!(
+    Interner::DEFAULT_CAP > 0
+        && Interner::DEFAULT_CAP <= MAX_RESERVATION
+        && Interner::DEFAULT_CAP <= crate::DEFAULT_CAP
+);
+
 impl Interner {
+    /// Address space [`Interner::new`] reserves. 1 GiB on 64-bit, 64 MiB on 32-bit where the
+    /// whole process has 2 to 4 GiB. Reserved, not committed. Small under Miri, which commits
+    /// all of it.
+    pub const DEFAULT_CAP: usize = if cfg!(miri) {
+        1 << 20
+    } else if cfg!(target_pointer_width = "64") {
+        1 << 30
+    } else {
+        64 << 20
+    };
+
     /// An interner whose byte arena reserves `cap`.
     pub fn reserve(cap: usize) -> Result<Interner, ArenaError> {
         Ok(Interner {
@@ -45,9 +47,9 @@ impl Interner {
         })
     }
 
-    /// [`Interner::reserve`] at [`DEFAULT_CAP`], 1 GiB on 64-bit and 64 MiB on 32-bit.
+    /// [`Interner::reserve`] at [`Interner::DEFAULT_CAP`].
     pub fn new() -> Result<Interner, ArenaError> {
-        Interner::reserve(DEFAULT_CAP)
+        Interner::reserve(Interner::DEFAULT_CAP)
     }
 
     /// Distinct strings held, also the next id.
