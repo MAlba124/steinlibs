@@ -804,9 +804,10 @@ fn close_ring_peer_while_posts_in_flight_stress() {
             assert_eq!(received, [round]);
         }
 
-        // Also test unchained post immediately followed by close against the thread target.
+        // A post that went out before the close still arrives, at a target on another thread.
         let remote_peer = sender.peer(base_box);
         let _unchained = sender.post(remote_peer, 777).expect("unchained post");
+        sender.flush().expect("flush");
         assert!(sender.close(remote_peer.fd()));
         sender
             .tick(Some(Duration::from_millis(10)))
@@ -814,7 +815,7 @@ fn close_ring_peer_while_posts_in_flight_stress() {
         while sender.next_completion().is_some() {}
 
         stop_tx.send(()).expect("stop receiver");
-        let _remote_count = receiver.join().expect("receiver");
+        assert_eq!(receiver.join().expect("receiver"), 1, "{kind:?}");
     }
 }
 
