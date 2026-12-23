@@ -1,6 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 
 use super::*;
@@ -18,12 +17,12 @@ fn shared_payload(bytes: Vec<u8>) -> (Payload, Weak<dyn AsRef<[u8]> + Send + Syn
 }
 
 fn assert_invariants(table: &Table) {
-    let mut free_set = HashSet::new();
+    let mut on_free_list = vec![false; table.slots.len()];
     for &slot_index in &table.free[..table.free_len as usize] {
         let index = slot_index as usize;
         assert!(index < table.slots.len(), "free index out of range");
         assert!(
-            free_set.insert(index),
+            !core::mem::replace(&mut on_free_list[index], true),
             "duplicate slot {index} in free list"
         );
         let slot = &table.slots[index];
@@ -51,7 +50,7 @@ fn assert_invariants(table: &Table) {
                     0,
                     "Free slot {index} must have even gen"
                 );
-                if !free_set.contains(&index) {
+                if !on_free_list[index] {
                     assert_eq!(
                         slot.generation, 0,
                         "Free slot {index} missing from free list must have gen 0"
@@ -68,7 +67,7 @@ fn assert_invariants(table: &Table) {
                     1,
                     "live slot {index} must have odd gen"
                 );
-                assert!(!free_set.contains(&index), "live slot {index} in free list");
+                assert!(!on_free_list[index], "live slot {index} in free list");
                 active += 1;
             }
             SlotState::Retired { .. } => {
@@ -78,7 +77,7 @@ fn assert_invariants(table: &Table) {
                     "retired-done slot {index} must have odd gen"
                 );
                 assert!(
-                    !free_set.contains(&index),
+                    !on_free_list[index],
                     "retired-done slot {index} in free list"
                 );
                 active += 1;
@@ -91,7 +90,7 @@ fn assert_invariants(table: &Table) {
                     "quarantined slot {index} must have even gen"
                 );
                 assert!(
-                    !free_set.contains(&index),
+                    !on_free_list[index],
                     "quarantined slot {index} in free list"
                 );
                 let expected = id(index, slot.generation.wrapping_sub(1)).to_user_data();
@@ -382,6 +381,37 @@ fn next_rand(state: &mut u64) -> u64 {
     *state
 }
 
+const SHARED_LEN: u32 = 8;
+
+/// How often each transition ran, so a change to the loop cannot quietly drop one.
+#[derive(Default)]
+struct Coverage {
+    parks: u32,
+    unparks: u32,
+    advances: u32,
+    waiting_retires: u32,
+    waiting_frees: u32,
+    quarantines: u32,
+    immediate_frees: u32,
+    reaps: u32,
+    refusals: u32,
+}
+
+/// Move a random part of a shared send, and read the rest where the kernel would.
+fn advance_shared(table: &mut Table, handle: OpId, rng: &mut u64) {
+    let sent = (next_rand(rng) % u64::from(SHARED_LEN)) as u32;
+    let rest = table.advance_send_shared(handle, sent).expect("rest");
+    assert_eq!(rest.len(), (SHARED_LEN - sent) as usize);
+    // SAFETY: the slot holds the allocation, which nothing writes.
+    let bytes = unsafe { core::slice::from_raw_parts(rest.ptr(), rest.len()) };
+    assert!(bytes.iter().copied().eq(sent as u8..SHARED_LEN as u8));
+    assert!(table.advance_send_shared(handle, SHARED_LEN + 1).is_none());
+}
+
+fn pick(rng: &mut u64, len: usize) -> usize {
+    (next_rand(rng) % len as u64) as usize
+}
+
 fn insert_random_op(table: &mut Table, rng: &mut u64, step: u32) -> Option<OpId> {
     let variant = (next_rand(rng) % 5) as u32;
     let fd = (next_rand(rng) % 16) as RawFd;
@@ -392,8 +422,10 @@ fn insert_random_op(table: &mut Table, rng: &mut u64, step: u32) -> Option<OpId>
             Payload::ArenaBuf { bid: 1, extra: 0 },
         ),
         2 => {
-            let (payload, _) = shared_payload(vec![step as u8; 8]);
-            table.insert_in_flight(Op::new(Kind::SendShared, fd), payload)
+            let (payload, _) = shared_payload((0..SHARED_LEN as u8).collect());
+            let mut send = Op::new(Kind::SendShared, fd);
+            send.len = SHARED_LEN;
+            table.insert_in_flight(send, payload)
         }
         3 => table.insert_in_flight(
             Op::new(Kind::ReadMem, fd),
@@ -417,96 +449,145 @@ fn rearm_order(table: &Table) -> Vec<OpId> {
     order
 }
 
+/// Random ops on a table and the lists that say what it should hold.
+struct Walk {
+    table: Table,
+    rng: u64,
+    live: Vec<OpId>,
+    retired: Vec<OpId>,
+    quarantined: Vec<(u64, Kind)>,
+    /// Slots waiting for a buffer, in the order they began to.
+    waiting: Vec<OpId>,
+    seen: Coverage,
+}
+
+/// Park, unpark or advance an op, whichever its state allows.
+fn walk_change(walk: &mut Walk) {
+    let handle = walk.live[pick(&mut walk.rng, walk.live.len())];
+    match walk.table.get(handle) {
+        Some(SlotState::InFlight { payload, .. }) if payload.is_none() => {
+            assert!(walk.table.park_rearm(handle));
+            walk.waiting.push(handle);
+            walk.seen.parks += 1;
+        }
+        Some(SlotState::WaitingRearm { .. }) => {
+            assert!(walk.table.unpark_rearm(handle).is_some());
+            walk.waiting.retain(|other| *other != handle);
+            walk.seen.unparks += 1;
+        }
+        Some(SlotState::InFlightShared { .. }) => {
+            advance_shared(&mut walk.table, handle, &mut walk.rng);
+            walk.seen.advances += 1;
+        }
+        _ => {}
+    }
+}
+
+fn walk_retire(walk: &mut Walk) {
+    let index = pick(&mut walk.rng, walk.live.len());
+    let handle = walk.live.swap_remove(index);
+    walk.seen.waiting_retires += u32::from(walk.waiting.contains(&handle));
+    assert!(walk.table.retire_slot(handle).is_some());
+    walk.retired.push(handle);
+}
+
+fn walk_cancel(walk: &mut Walk) {
+    let index = pick(&mut walk.rng, walk.live.len());
+    let handle = walk.live.swap_remove(index);
+    match walk.table.get(handle) {
+        Some(SlotState::InFlight { op, .. } | SlotState::InFlightShared { op, .. }) => {
+            let kind = op.kind;
+            let before = walk.table.quarantined;
+            assert!(walk.table.cancel_in_flight(handle).is_some());
+            if walk.table.quarantined > before {
+                walk.quarantined.push((handle.to_user_data(), kind));
+                walk.seen.quarantines += 1;
+            } else {
+                walk.seen.immediate_frees += 1;
+            }
+        }
+        _ => {
+            assert!(walk.table.free_active(handle).is_some());
+            walk.seen.waiting_frees += 1;
+        }
+    }
+    assert!(!walk.table.is_live(handle));
+}
+
+fn walk_step(walk: &mut Walk, step: u32) {
+    match next_rand(&mut walk.rng) % 100 {
+        0..=34 => match insert_random_op(&mut walk.table, &mut walk.rng, step) {
+            Some(handle) => walk.live.push(handle),
+            None => {
+                assert_eq!(walk.table.len(), walk.table.capacity());
+                walk.seen.refusals += 1;
+            }
+        },
+        35..=54 if !walk.live.is_empty() => walk_change(walk),
+        55..=69 if !walk.live.is_empty() => walk_retire(walk),
+        70..=84 if !walk.live.is_empty() => walk_cancel(walk),
+        85..=92 if !walk.retired.is_empty() => {
+            let index = pick(&mut walk.rng, walk.retired.len());
+            let handle = walk.retired.swap_remove(index);
+            assert!(walk.table.is_retired(handle));
+            assert!(
+                walk.table.free_active(handle).is_none(),
+                "a retired slot holds nothing"
+            );
+            assert!(walk.table.free_retired(handle));
+        }
+        _ if !walk.quarantined.is_empty() => {
+            let index = pick(&mut walk.rng, walk.quarantined.len());
+            let (user, expected) = walk.quarantined.swap_remove(index);
+            let (kind, _, _) = walk.table.reap_quarantined(user).expect("reap");
+            assert_eq!(kind, expected);
+            walk.seen.reaps += 1;
+        }
+        _ => {}
+    }
+}
+
 #[test]
 fn randomized_state_machine_transitions_preserve_all_invariants() {
-    let mut table = Table::with_quarantine(8, 16);
-    let mut live_ids: Vec<OpId> = Vec::new();
-    let mut retired_ids: Vec<OpId> = Vec::new();
-    let mut quarantined_users: HashMap<u64, Kind> = HashMap::new();
-    // Slots waiting for a buffer, in the order they began to.
-    let mut waiting: Vec<OpId> = Vec::new();
-    let mut rng = 0x9e37_79b9_7f4a_7c15u64;
-
-    let steps = if cfg!(miri) { 100 } else { 2000 };
-    for step in 0..steps {
-        let roll = (next_rand(&mut rng) % 100) as u32;
-        match roll {
-            0..=34 => {
-                if let Some(handle) = insert_random_op(&mut table, &mut rng, step) {
-                    live_ids.push(handle);
-                } else {
-                    assert_eq!(table.len(), table.capacity());
-                }
-            }
-            35..=49 if !live_ids.is_empty() => {
-                let idx = (next_rand(&mut rng) as usize) % live_ids.len();
-                let handle = live_ids[idx];
-                match table.get(handle) {
-                    Some(SlotState::InFlight { payload, .. }) if payload.is_none() => {
-                        assert!(table.park_rearm(handle));
-                        waiting.push(handle);
-                    }
-                    Some(SlotState::WaitingRearm { .. }) => {
-                        assert!(table.unpark_rearm(handle).is_some());
-                        waiting.retain(|other| *other != handle);
-                    }
-                    _ => {}
-                }
-            }
-            50..=69 if !live_ids.is_empty() => {
-                let idx = (next_rand(&mut rng) as usize) % live_ids.len();
-                let handle = live_ids.swap_remove(idx);
-                assert!(table.retire_slot(handle).is_some());
-                retired_ids.push(handle);
-            }
-            70..=84 if !live_ids.is_empty() => {
-                let idx = (next_rand(&mut rng) as usize) % live_ids.len();
-                let handle = live_ids.swap_remove(idx);
-                match table.get(handle) {
-                    Some(SlotState::InFlight { op, .. } | SlotState::InFlightShared { op, .. }) => {
-                        let kind = op.kind;
-                        let before_q = table.quarantined;
-                        assert!(table.cancel_in_flight(handle).is_some());
-                        if table.quarantined > before_q {
-                            quarantined_users.insert(handle.to_user_data(), kind);
-                        }
-                    }
-                    _ => {
-                        assert!(table.free_active(handle).is_some());
-                    }
-                }
-                assert!(!table.is_live(handle));
-            }
-            85..=92 if !retired_ids.is_empty() => {
-                let idx = (next_rand(&mut rng) as usize) % retired_ids.len();
-                let handle = retired_ids.swap_remove(idx);
-                assert!(table.is_retired(handle));
-                assert!(
-                    table.free_active(handle).is_none(),
-                    "a retired slot holds nothing"
-                );
-                assert!(table.free_retired(handle));
-            }
-            _ if !quarantined_users.is_empty() => {
-                let (&user, &expected_kind) = quarantined_users.iter().next().unwrap();
-                quarantined_users.remove(&user);
-                let (kind, _, _) = table.reap_quarantined(user).expect("reap");
-                assert_eq!(kind, expected_kind);
-            }
-            _ => {}
-        }
+    let mut walk = Walk {
+        table: Table::with_quarantine(8, 16),
+        rng: 0x9e37_79b9_7f4a_7c15,
+        live: Vec::new(),
+        retired: Vec::new(),
+        quarantined: Vec::new(),
+        waiting: Vec::new(),
+        seen: Coverage::default(),
+    };
+    for step in 0..2000 {
+        walk_step(&mut walk, step);
+        let Walk { table, waiting, .. } = &mut walk;
         waiting.retain(|handle| table.is_live(*handle));
-        assert_eq!(rearm_order(&table), waiting, "step {step}");
-        assert_invariants(&table);
+        assert_eq!(rearm_order(table), *waiting, "step {step}");
+        assert_invariants(table);
+    }
+    let seen = &walk.seen;
+    for (what, count) in [
+        ("park", seen.parks),
+        ("unpark", seen.unparks),
+        ("shared advance", seen.advances),
+        ("retire of a waiting slot", seen.waiting_retires),
+        ("free of a waiting slot", seen.waiting_frees),
+        ("quarantine", seen.quarantines),
+        ("cancel straight to free", seen.immediate_frees),
+        ("reap", seen.reaps),
+        ("refused insert", seen.refusals),
+    ] {
+        assert!(count >= 5, "only {count} of {what}");
     }
 
-    for handle in live_ids.drain(..) {
+    let mut table = walk.table;
+    for handle in walk.live {
         assert!(table.free_active(handle).is_some());
     }
-    for handle in retired_ids.drain(..) {
+    for handle in walk.retired {
         assert!(table.free_retired(handle));
     }
-    for user in quarantined_users.keys().copied() {
+    for (user, _) in walk.quarantined {
         assert!(table.reap_quarantined(user).is_some());
     }
     assert_eq!(table.len(), 0);
