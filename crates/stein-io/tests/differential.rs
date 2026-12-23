@@ -525,26 +525,37 @@ fn driver_close_reuse_and_chain_stress() {
     }
 }
 
+/// Buffer `bid` of the newest group.
+fn chunk(backings: &mut [Vec<u8>], bid: u16) -> Mem {
+    let backing = backings.last_mut().expect("a group");
+    // SAFETY: the backings outlive the queue, and a vec's bytes stay put when it moves.
+    unsafe { Mem::raw(backing.as_mut_ptr().add(usize::from(bid) * 256), 256) }
+}
+
+/// A ring group of four buffers no other group has.
+fn add_backed_group(queue: &mut Queue, backings: &mut Vec<Vec<u8>>) -> Option<Group> {
+    let group = queue.add_ring(4).ok()?;
+    backings.push(vec![0u8; 4 * 256]);
+    for bid in 0..4u16 {
+        queue.provide(group, bid, chunk(backings, bid)).unwrap();
+    }
+    Some(group)
+}
+
 #[test]
 fn queue_group_remove_and_readd_under_load() {
     for want in [Want::Epoll, Want::Uring] {
         for seed in 1..=15u64 {
+            // Before the queue, so they drop after it. Each group gets buffers of its own, as
+            // ops of a removed one may still write to theirs.
+            let mut backings: Vec<Vec<u8>> = Vec::new();
+            let mut send_bytes = [0x99u8; 32];
             let Ok(mut queue) = Queue::new(Owned::with_rings(16, 128, 8), Setup::new(want)) else {
                 continue;
             };
             let (sock_a, sock_b) = unix_pair();
             let mut rng = Rng(seed);
-            let mut backing = vec![0u8; 4 * 256];
-            let mut active_group = queue.add_ring(4).ok();
-            if let Some(group) = active_group {
-                for bid in 0..4u16 {
-                    // SAFETY: `backing` outlives `queue`.
-                    let mem =
-                        unsafe { Mem::raw(backing.as_mut_ptr().add(usize::from(bid) * 256), 256) };
-                    queue.provide(group, bid, mem).unwrap();
-                }
-            }
-            let mut send_bytes = [0x99u8; 32];
+            let mut active_group = add_backed_group(&mut queue, &mut backings);
             let mut send_live = false;
             let mut send_tag = 0u64;
             let mut next_tag = 1u64;
@@ -585,15 +596,8 @@ fn queue_group_remove_and_readd_under_load() {
                     2 => {
                         if let Some(group) = active_group.take() {
                             let _ = queue.remove_group(group);
-                        } else if let Ok(group) = queue.add_ring(4) {
-                            for bid in 0..4u16 {
-                                // SAFETY: `backing` outlives `queue`.
-                                let mem = unsafe {
-                                    Mem::raw(backing.as_mut_ptr().add(usize::from(bid) * 256), 256)
-                                };
-                                let _ = queue.provide(group, bid, mem);
-                            }
-                            active_group = Some(group);
+                        } else {
+                            active_group = add_backed_group(&mut queue, &mut backings);
                         }
                     }
                     3 => {
@@ -606,12 +610,9 @@ fn queue_group_remove_and_readd_under_load() {
                         let mut batch = [Cqe::EMPTY; 16];
                         let got = queue.reap(&mut batch);
                         for cqe in &batch[..got] {
+                            // One a removed group's op took is refused, that bid is held.
                             if let (Some(group), Some(bid)) = (active_group, cqe.buffer()) {
-                                // SAFETY: `backing` outlives `queue`.
-                                let mem = unsafe {
-                                    Mem::raw(backing.as_mut_ptr().add(usize::from(bid) * 256), 256)
-                                };
-                                let _ = queue.provide(group, bid, mem);
+                                let _ = queue.provide(group, bid, chunk(&mut backings, bid));
                             }
                             if !cqe.more() {
                                 live.retain(|(tag, _)| *tag != cqe.user);
