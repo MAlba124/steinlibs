@@ -1,5 +1,7 @@
 #![doc = include_str!("../README.md")]
 #![warn(missing_docs)]
+// Kani's compiler is from before the allocator API was stable. stein-io's proofs build this.
+#![cfg_attr(kani, feature(allocator_api))]
 
 #[cfg(any(
     not(unix),
