@@ -203,3 +203,6 @@ fn put(out: &mut [u8], at: usize, bytes: &[u8]) {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(kani)]
+mod kani_proofs;

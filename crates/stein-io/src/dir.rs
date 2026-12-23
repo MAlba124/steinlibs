@@ -168,7 +168,7 @@ pub fn pack(fd: BorrowedFd<'_>, out: &mut [u8]) -> Result<usize, Errno> {
 }
 
 /// `getattrlistbulk(2)` asking each entry's name and type.
-#[cfg(any(target_vendor = "apple", test))]
+#[cfg(any(target_vendor = "apple", test, kani))]
 mod bulk {
     #[cfg(target_vendor = "apple")]
     use std::os::fd::{AsRawFd, BorrowedFd};
@@ -370,3 +370,6 @@ fn type_of(code: u8) -> FileType {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(kani)]
+mod kani_proofs;

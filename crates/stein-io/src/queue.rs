@@ -2373,3 +2373,6 @@ pub const ADDR_LEN: usize = size_of::<rustix::net::addr::SocketAddrStorage>();
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(kani)]
+mod kani_proofs;
