@@ -113,12 +113,28 @@ impl Bump {
     fn take_zero(&self, len: usize, align: usize) -> Result<usize, ArenaError> {
         let dirty = self.high.get();
         let at = self.take(len, align)?;
-        if at < dirty {
-            let n = len.min(dirty - at);
-            // SAFETY: inside the mapping and just handed out, so unaliased.
-            unsafe { self.base.add(at).write_bytes(0, n) };
-        }
+        self.clear(at, at + len, dirty);
         Ok(at)
+    }
+
+    /// Zero the just handed out `at..end` up to `dirty`, the high-water mark from before.
+    /// The rest is fresh pages.
+    fn clear(&self, at: usize, end: usize, dirty: usize) {
+        if at < dirty {
+            // SAFETY: inside the mapping and just handed out, so unaliased.
+            unsafe { self.base.add(at).write_bytes(0, end.min(dirty) - at) };
+        }
+    }
+
+    /// [`Bump::alloc_raw`] with every byte zero. Fresh pages are not written.
+    pub(crate) fn alloc_raw_zeroed(
+        &self,
+        len: usize,
+        align: usize,
+    ) -> Result<NonNull<u8>, ArenaError> {
+        let at = self.take_zero(len, align)?;
+        // SAFETY: inside the mapping, base is never null.
+        Ok(unsafe { NonNull::new_unchecked(self.base.add(at)) })
     }
 
     /// Raw `len` bytes at `align`, a power of two, contents unspecified. The address is
@@ -154,6 +170,19 @@ impl Bump {
         }
         // SAFETY: `offset` is inside the mapping and `self.base` is never null.
         Some(unsafe { NonNull::new_unchecked(self.base.add(offset)) })
+    }
+
+    /// [`Bump::grow_last`] with the added bytes zero. Fresh pages are not written.
+    pub(crate) fn grow_last_zeroed(
+        &self,
+        start: *const u8,
+        old_len: usize,
+        more: usize,
+    ) -> Option<NonNull<u8>> {
+        let (cursor, dirty) = (self.len.get(), self.high.get());
+        let grown = self.grow_last(start, old_len, more)?;
+        self.clear(cursor, cursor + more, dirty);
+        Some(grown)
     }
 
     /// Cut the region `start..start + old_len` to its first `new_len` bytes, giving the rest

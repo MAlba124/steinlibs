@@ -103,18 +103,37 @@ fn zero_len_mut_slice_survives_subsequent_allocation() {
 }
 
 #[test]
-fn allocator_grow_zeroed_clears_reused_bytes() {
+fn zeroed_blocks_clear_reused_bytes_and_grow_in_place() {
     let mut bump = Bump::reserve(4096).unwrap();
-    bump.alloc_bytes(128).unwrap().fill(0xff);
+    bump.alloc_bytes(48).unwrap().fill(0xff);
     bump.reset();
-    let old_layout = Layout::from_size_align(16, 8).unwrap();
-    let new_layout = Layout::from_size_align(64, 8).unwrap();
-    let block = (&bump).allocate_zeroed(old_layout).unwrap();
-    // SAFETY: `block` is live with `old_layout`.
-    let grown = unsafe { (&bump).grow_zeroed(block.cast(), old_layout, new_layout) }.unwrap();
-    // SAFETY: `grown` is live and initialized to zero by `allocate_zeroed` + `grow_zeroed`.
-    let bytes = unsafe { core::slice::from_raw_parts(grown.cast::<u8>().as_ptr(), 64) };
-    assert!(bytes.iter().all(|byte| *byte == 0));
+    let [small, middle, large] = [16, 40, 64].map(|size| Layout::from_size_align(size, 8).unwrap());
+    let read = |block: NonNull<[u8]>| {
+        // SAFETY: the block is live and every byte of it is initialized.
+        unsafe { block.as_ref() }.to_vec()
+    };
+    let first = (&bump).allocate_zeroed(small).unwrap();
+    assert_eq!(read(first), [0; 16]);
+    // SAFETY: the block is 16 bytes long.
+    unsafe { first.cast::<u8>().as_ptr().write_bytes(7, 16) };
+    // SAFETY: the block is live with `small`.
+    let grown = unsafe { (&bump).grow_zeroed(first.cast(), small, middle) }.unwrap();
+    assert_eq!(grown.cast::<u8>(), first.cast(), "the newest block moved");
+    assert_eq!(bump.len(), 40);
+    // Past the 48 dirty bytes too.
+    // SAFETY: the block is live with `middle`.
+    let grown = unsafe { (&bump).grow_zeroed(grown.cast(), middle, large) }.unwrap();
+    assert_eq!(bump.len(), 64);
+    assert_eq!(read(grown)[..16], [7; 16]);
+    assert_eq!(read(grown)[16..], [0; 48]);
+    // An older block moves, with its bytes.
+    bump.alloc_bytes(1).unwrap();
+    let wide = Layout::from_size_align(128, 8).unwrap();
+    // SAFETY: the block is live with `large`.
+    let moved = unsafe { (&bump).grow_zeroed(grown.cast(), large, wide) }.unwrap();
+    assert_ne!(moved.cast::<u8>(), grown.cast());
+    assert_eq!(read(moved)[..16], [7; 16]);
+    assert_eq!(read(moved)[16..], [0; 112]);
 }
 
 #[test]

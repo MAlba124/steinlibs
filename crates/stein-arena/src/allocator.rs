@@ -32,6 +32,16 @@ unsafe impl Allocator for &Bump {
         Ok(NonNull::slice_from_raw_parts(start, layout.size()))
     }
 
+    fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        if layout.size() == 0 {
+            return self.allocate(layout);
+        }
+        let start = self
+            .alloc_raw_zeroed(layout.size(), layout.align())
+            .map_err(|_| AllocError)?;
+        Ok(NonNull::slice_from_raw_parts(start, layout.size()))
+    }
+
     unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
         if layout.size() > 0 {
             // SAFETY: `ptr` is a live block of `layout.size()` bytes from this bump, and the
@@ -55,6 +65,30 @@ unsafe impl Allocator for &Bump {
         let fresh = self.allocate(new_layout)?;
         // SAFETY: `fresh` holds at least `old_layout.size()` bytes and overlaps no live block,
         // `ptr` holds `old_layout.size()` readable bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                ptr.as_ptr(),
+                fresh.cast::<u8>().as_ptr(),
+                old_layout.size(),
+            );
+        }
+        Ok(fresh)
+    }
+
+    unsafe fn grow_zeroed(
+        &self,
+        ptr: NonNull<u8>,
+        old_layout: Layout,
+        new_layout: Layout,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        if old_layout.size() > 0 && new_layout.align() <= old_layout.align() {
+            let more = new_layout.size() - old_layout.size();
+            if let Some(grown) = self.grow_last_zeroed(ptr.as_ptr(), old_layout.size(), more) {
+                return Ok(NonNull::slice_from_raw_parts(grown, new_layout.size()));
+            }
+        }
+        let fresh = self.allocate_zeroed(new_layout)?;
+        // SAFETY: as in `grow`.
         unsafe {
             core::ptr::copy_nonoverlapping(
                 ptr.as_ptr(),
