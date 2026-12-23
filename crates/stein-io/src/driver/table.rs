@@ -504,24 +504,20 @@ impl Table {
         }
     }
 
-    /// Advance `sent` on an `InFlightShared` `SendShared` and return the remaining `Mem` slice.
-    pub(super) fn advance_send_shared(
-        &mut self,
-        handle: OpId,
-        sent: u32,
-        remaining: u32,
-    ) -> Option<queue::Mem> {
+    /// Advance `sent` on an `InFlightShared` `SendShared` and return the rest of its bytes.
+    /// `None` for a count past its length.
+    pub(super) fn advance_send_shared(&mut self, handle: OpId, sent: u32) -> Option<queue::Mem> {
         let Some(SlotState::InFlightShared { op, held, .. }) = self.get_mut(handle) else {
             return None;
         };
+        let rest = op.len.checked_sub(sent)?;
         op.sent = sent;
-        // SAFETY: `held.ptr` points to the clamped initial range of length `op.len`, and
-        // `sent + remaining == op.len`. `held.data` stays alive in this slot or in
-        // `Quarantined` until the final completion.
+        // SAFETY: `held.ptr` points to `op.len` bytes, of which `rest` begin at `sent`.
+        // `held.data` stays alive in this slot or in `Quarantined` until the final completion.
         Some(unsafe {
             queue::Mem::raw(
                 held.ptr.wrapping_add(sent as usize).cast_mut(),
-                remaining as usize,
+                rest as usize,
             )
         })
     }

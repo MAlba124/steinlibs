@@ -1,5 +1,6 @@
 use super::*;
 use crate::op::Kind;
+use std::sync::Arc;
 
 fn check_table_invariants(table: &Table) {
     let total = table.slots.len();
@@ -410,4 +411,60 @@ fn table_next_live_yields_smallest_live_slot() {
         assert!(handle.generation() == table.slots[exp as usize].generation);
         assert!(table.is_live(handle));
     }
+}
+
+/// The kernel reads a shared payload through a raw pointer, so the allocation stays until
+/// it is done, also past a cancel.
+#[kani::proof]
+#[kani::unwind(5)]
+fn table_shared_payload_outlives_the_kernels_use() {
+    const LEN: u32 = 4;
+    let mut table = Table::with_quarantine(1, 1);
+    let data: Shared = Arc::new([1u8, 2, 3, 4]);
+    let ptr = (*data).as_ref().as_ptr();
+    let mut op = Op::new(Kind::SendShared, 5);
+    op.len = LEN;
+    let held = Held {
+        data: Arc::clone(&data),
+        ptr,
+    };
+    let send = table.insert_in_flight(op, Payload::Shared(held));
+    assert!(send.is_some());
+    let Some(send) = send else { return };
+    let chained: bool = kani::any();
+    let pinned = table.mark_submitted(send, queue::Key(10), chained);
+    assert!(pinned.is_some() == chained);
+
+    // A short send resumes where it ended, inside the same bytes.
+    let sent: u32 = kani::any();
+    match table.advance_send_shared(send, sent) {
+        Some(rest) => {
+            assert!(sent <= LEN);
+            assert!(rest.ptr().cast_const() == ptr.wrapping_add(sent as usize));
+            assert!(rest.len() == (LEN - sent) as usize);
+        }
+        None => assert!(sent > LEN),
+    }
+    if kani::any() {
+        assert!(table.mark_stopping(send) == Some(queue::Key(10)));
+    }
+    assert!(Arc::strong_count(&data) == 2);
+    check_table_invariants(&table);
+
+    let cancel: bool = kani::any();
+    if cancel {
+        drop(table.cancel_in_flight(send));
+        assert!(table.quarantined == 1);
+        assert!(Arc::strong_count(&data) == 2);
+        assert!(table.advance_send_shared(send, 0).is_none());
+        check_table_invariants(&table);
+        let reaped = table.reap_quarantined(send.to_user_data());
+        assert!(reaped.is_some_and(|(kind, _, _)| kind == Kind::SendShared));
+    } else {
+        assert!(table.retire_slot(send).is_some());
+        assert!(table.free_retired(send));
+    }
+    assert!(Arc::strong_count(&data) == 1);
+    check_table_invariants(&table);
+    kani::cover!(cancel && sent == 2, "cancelled halfway");
 }

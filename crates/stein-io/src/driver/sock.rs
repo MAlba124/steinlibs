@@ -359,7 +359,7 @@ impl Io {
             Sent::Short(sent) => sent,
         };
         // Short write, the rest under the same id from the same memory.
-        let Some(mem) = self.ops.advance_send_shared(id, sent, op.len - sent) else {
+        let Some(mem) = self.ops.advance_send_shared(id, sent) else {
             return self.retire(id, Ok(sent), None);
         };
         let pushed = self.resubmit(
