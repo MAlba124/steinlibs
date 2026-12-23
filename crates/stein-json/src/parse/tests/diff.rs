@@ -379,6 +379,37 @@ fn long_strings_agree() {
     }
 }
 
+/// A token at every byte offset of two blocks, after a run of digits and commas of either
+/// parity, with digits on both sides.
+#[test]
+fn digit_runs_agree_at_every_offset() {
+    let after = "1,23,3,4,5,678,7,8,9,0,1,2,3,4";
+    for offset in (0..64usize).filter(|offset| *offset != 1) {
+        let prefix = match offset % 2 {
+            0 => "7,".repeat(offset / 2),
+            _ => std::format!("10,{}", "7,".repeat((offset - 3) / 2)),
+        };
+        for (token, valid) in [
+            ("0", true),
+            ("42", true),
+            ("-7", true),
+            ("0.5", true),
+            ("1e2", true),
+            ("4294967296", true),
+            ("00", false),
+            ("-01", false),
+            ("1.", false),
+            ("1a", false),
+            ("", false),
+            (",", false),
+        ] {
+            let src = std::format!("[{prefix}{token},{after}]");
+            same(src.as_bytes());
+            assert_eq!(oracle::count(src.as_bytes()).is_ok(), valid, "{src}");
+        }
+    }
+}
+
 #[test]
 fn numbers_and_whitespace_agree() {
     for n in [
