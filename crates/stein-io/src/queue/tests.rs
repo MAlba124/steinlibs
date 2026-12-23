@@ -1574,4 +1574,5 @@ mod review6;
 mod ring_alignment;
 mod stat_id;
 mod stream_offset;
+mod timer_arm;
 mod watch_table;
