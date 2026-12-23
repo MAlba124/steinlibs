@@ -53,15 +53,19 @@ fn read(doc: &Doc<'_>) {
     let mut buf = Vec::new();
     let mut u32_vec = Vec::new();
     let mut raw_nodes = Vec::new();
+    // The end of the root child being walked.
+    let mut child_end = 1;
     for idx in 0..doc.nodes().len() as u32 {
         let Some(node) = doc.node(idx) else {
             continue;
         };
-        let raw_slice = doc.raw(idx);
-        let reparsed = parse_vec(raw_slice, &mut raw_nodes);
-        assert!(reparsed.is_ok(), "node {idx} raw slice must reparse");
-        if let Ok(sub) = reparsed {
-            assert_eq!(sub.kind(0), Some(node.kind()));
+        // Every leaf and the children of the root, so each byte is read twice at most.
+        let root_child = idx == child_end;
+        if root_child {
+            child_end = node.end();
+        }
+        if root_child || node.end() == idx + 1 {
+            reparse(doc, idx, &mut raw_nodes);
         }
         match node.kind() {
             Kind::String => string(doc, idx, &mut buf),
@@ -79,22 +83,46 @@ fn read(doc: &Doc<'_>) {
     }
 }
 
-/// Array readers and `u32s` / `u32s_into` parity.
+/// The raw slice of a value parses to its own subtree.
+fn reparse(doc: &Doc<'_>, idx: u32, nodes: &mut Vec<Node>) {
+    let raw = doc.raw(idx);
+    let sub = parse_vec(raw, nodes);
+    assert!(sub.is_ok(), "node {idx} raw slice must reparse");
+    let (Ok(sub), Some(top)) = (sub, doc.node(idx)) else {
+        return;
+    };
+    let own = &doc.nodes()[idx as usize..top.end() as usize];
+    assert_eq!(sub.nodes().len(), own.len());
+    // A string's raw slice starts at its quote, one before its span.
+    let base = top.span().at() - u32::from(top.kind() == Kind::String);
+    for (part, whole) in sub.nodes().iter().zip(own) {
+        assert_eq!(part.kind(), whole.kind());
+        assert_eq!(part.is_escaped(), whole.is_escaped());
+        assert_eq!(part.end() + idx, whole.end());
+        assert_eq!(part.span().at() + base, whole.span().at());
+        assert_eq!(part.span().len(), whole.span().len());
+    }
+}
+
+/// Array readers, `u32s` and `u32s_into` against the elements read one by one.
 fn array(doc: &Doc<'_>, idx: u32, u32_vec: &mut Vec<u32>) {
     let len = doc.len(idx);
     assert_eq!(doc.children(idx).count(), len);
     assert!(doc.index(idx, len.saturating_sub(1)).is_some() || len == 0);
     assert!(doc.index(idx, len).is_none());
-    let vec_res = doc.u32s(idx, u32_vec);
+    // `u64` takes a sign or leading zeros nowhere a JSON number has them.
+    let decoded: Vec<u32> = doc
+        .children(idx)
+        .map_while(|child| doc.u64(child).and_then(|value| u32::try_from(value).ok()))
+        .collect();
+    let want = (decoded.len() == len).then_some(len);
+    assert_eq!(doc.u32s(idx, u32_vec), want);
+    assert_eq!(*u32_vec, decoded, "the elements before the trouble");
     let mut fixed = vec![0u32; len];
-    let slice_res = doc.u32s_into(idx, &mut fixed);
-    assert_eq!(vec_res, slice_res, "u32s and u32s_into must agree");
-    if let Some(written) = vec_res {
-        assert_eq!(written, len);
-        assert_eq!(u32_vec.as_slice(), fixed.as_slice());
-        if len > 0 {
-            assert_eq!(doc.u32s_into(idx, &mut fixed[..len - 1]), None);
-        }
+    assert_eq!(doc.u32s_into(idx, &mut fixed), want);
+    assert_eq!(fixed[..decoded.len()], decoded);
+    if len > 0 {
+        assert_eq!(doc.u32s_into(idx, &mut fixed[..len - 1]), None);
     }
 }
 
