@@ -32,7 +32,7 @@ fn write_sockaddr_v6(out: &mut [u8], ip: [u8; 16], port: u16, flow: u32, scope: 
         out[1] = libc::AF_INET6 as u8;
     }
     out[2..4].copy_from_slice(&port.to_be_bytes());
-    out[4..8].copy_from_slice(&flow.to_ne_bytes());
+    out[4..8].copy_from_slice(&flow.to_be_bytes());
     out[8..24].copy_from_slice(&ip);
     out[24..28].copy_from_slice(&scope.to_ne_bytes());
 }

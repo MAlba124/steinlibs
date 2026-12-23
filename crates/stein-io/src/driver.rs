@@ -779,18 +779,7 @@ impl Io {
 
     /// O(1) swap-remove of a region span from `span_slots`.
     fn remove_span(&mut self, span: Span) {
-        let pos = span.pos() as usize;
-        if pos >= self.span_slots.len() {
-            return;
-        }
-        let slot_index = self.span_slots.swap_remove(pos);
-        debug_assert!(
-            self.ops.slot_span(slot_index).is_none(),
-            "slot {slot_index} still holds the span dropped at {pos}"
-        );
-        if let Some(&moved_slot) = self.span_slots.get(pos) {
-            self.ops.set_span_pos(moved_slot, pos as u32);
-        }
+        detach_span(&mut self.ops, &mut self.span_slots, span);
     }
 
     fn apply(&mut self, id: OpId, op: Op, stopping: bool, cqe: &Cqe) {
@@ -1186,6 +1175,39 @@ pub const POSITION: u64 = queue::POSITION;
 /// Initial per-descriptor table size.
 const FD_ROOM: usize = 8192;
 
+/// O(1) swap-remove of a region span from `span_slots`, keeping moved slot positions in sync.
+fn detach_span(ops: &mut Table, span_slots: &mut Vec<u32>, span: Span) {
+    let pos = span.pos() as usize;
+    if pos >= span_slots.len() {
+        return;
+    }
+    let slot_index = span_slots.swap_remove(pos);
+    debug_assert!(
+        ops.slot_span(slot_index).is_none(),
+        "slot {slot_index} still holds the span dropped at {pos}"
+    );
+    if let Some(&moved_slot) = span_slots.get(pos) {
+        ops.set_span_pos(moved_slot, pos as u32);
+    }
+}
+
+/// Whether any active or quarantined region span conflicts with `[at, end)` in `region`.
+fn range_conflicts(
+    ops: &Table,
+    span_slots: &[u32],
+    region: u16,
+    at: usize,
+    end: usize,
+    write: bool,
+) -> bool {
+    span_slots.iter().any(|&slot_index| {
+        let Some(span) = ops.slot_span(slot_index) else {
+            return false;
+        };
+        span.region() == region && span.at < end && at < span.end() && (write || span.writes())
+    })
+}
+
 /// Half the arena rounded down to a power of two, max `1 << 15`.
 /// Zero below 8 buffers. The rest stays for sends.
 fn ring_size(count: usize) -> u16 {
@@ -1220,3 +1242,6 @@ pub use mail::{Mailbox, Peer};
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(kani)]
+mod kani_proofs;

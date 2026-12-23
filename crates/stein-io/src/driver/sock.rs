@@ -4,7 +4,8 @@ use super::*;
 use crate::msg;
 
 /// Where a send or write stands after a completion.
-enum Sent {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Sent {
     /// Over, with the count or the error.
     Ended(Result<u32, Errno>),
     /// This many bytes went, the rest has to be submitted.
@@ -13,16 +14,19 @@ enum Sent {
 
 /// Add `res` to what `op` sent before. One stopped after some bytes went ends with their
 /// count, as the peer has them.
-fn sent_so_far(op: &Op, stopping: bool, res: i32) -> Sent {
+pub(super) fn sent_so_far(op: &Op, stopping: bool, res: i32) -> Sent {
     if res < 0 {
-        let error = Errno::from_raw_os_error(-res);
+        let error = res
+            .checked_neg()
+            .filter(|code| (1..4096).contains(code))
+            .map_or(Errno::IO, Errno::from_raw_os_error);
         let halted = stopping && matches!(error, Errno::CANCELED | Errno::INTR);
         return Sent::Ended(match halted && op.sent > 0 {
             true => Ok(op.sent),
             false => Err(error),
         });
     }
-    let sent = op.sent + res as u32;
+    let sent = op.sent.saturating_add(res as u32);
     match sent >= op.len || res == 0 || stopping {
         true => Sent::Ended(Ok(sent)),
         false => Sent::Short(sent),
@@ -804,5 +808,31 @@ impl Io {
             },
         )?;
         Ok(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sent_so_far_handles_overflows_and_stopping() {
+        let mut op = Op::new(Kind::SendShared, 3);
+        op.len = u32::MAX;
+        op.sent = u32::MAX - 4;
+
+        assert_eq!(
+            sent_so_far(&op, false, i32::MIN),
+            Sent::Ended(Err(Errno::IO))
+        );
+        assert_eq!(sent_so_far(&op, false, -4096), Sent::Ended(Err(Errno::IO)));
+        assert_eq!(sent_so_far(&op, false, -65537), Sent::Ended(Err(Errno::IO)));
+        assert_eq!(sent_so_far(&op, false, 16), Sent::Ended(Ok(u32::MAX)));
+        assert_eq!(sent_so_far(&op, false, 0), Sent::Ended(Ok(u32::MAX - 4)));
+        assert_eq!(
+            sent_so_far(&op, true, -Errno::CANCELED.raw_os_error()),
+            Sent::Ended(Ok(u32::MAX - 4))
+        );
+        assert_eq!(sent_so_far(&op, false, 2), Sent::Short(u32::MAX - 2));
     }
 }

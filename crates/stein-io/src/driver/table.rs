@@ -231,6 +231,19 @@ impl Table {
         Table::with_quarantine(max_live, 0)
     }
 
+    /// Table with every slot pre-allocated and free, avoiding `Vec` growth in Kani proofs.
+    #[cfg(kani)]
+    pub(super) fn prefilled(max_live: usize, quarantine_room: usize) -> Table {
+        let mut table = Table::with_quarantine(max_live, quarantine_room);
+        while table.add_slot().is_some() {}
+        let mut slot_index = table.most;
+        while slot_index > 0 {
+            slot_index -= 1;
+            table.push_free(slot_index);
+        }
+        table
+    }
+
     /// Table supporting `max_live` active ops plus `quarantine_room` quarantined slots.
     pub(super) fn with_quarantine(max_live: usize, quarantine_room: usize) -> Table {
         let max_live = max_live.min(u32::MAX as usize) as u32;

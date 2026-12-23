@@ -244,6 +244,7 @@ impl Cqe {
         match self.res {
             raw if raw < 0 => Err(raw
                 .checked_neg()
+                .filter(|code| (1..4096).contains(code))
                 .map_or(Errno::IO, Errno::from_raw_os_error)),
             raw => Ok(raw as u32),
         }
@@ -2351,7 +2352,7 @@ pub fn addr_of(bytes: &[u8]) -> Option<SocketAddr> {
             Some(SocketAddr::from((ip, port)))
         }
         libc::AF_INET6 => {
-            let flow = u32::from_ne_bytes(bytes.get(4..8)?.try_into().ok()?);
+            let flow = u32::from_be_bytes(bytes.get(4..8)?.try_into().ok()?);
             let ip: [u8; 16] = bytes.get(8..24)?.try_into().ok()?;
             let scope = u32::from_ne_bytes(bytes.get(24..28)?.try_into().ok()?);
             Some(SocketAddr::V6(std::net::SocketAddrV6::new(

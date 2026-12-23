@@ -238,10 +238,12 @@ impl Watch {
 /// A pending readiness timeout, ordered by deadline and then slot. The deadline is here and
 /// not in the slot, so a sift compares without loading any.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct Timer {
-    pub(super) at: Instant,
+pub(super) struct TimerEntry<K> {
+    pub(super) at: K,
     pub(super) slot: u32,
 }
+
+pub(super) type Timer = TimerEntry<Instant>;
 
 /// Sizes of a queue's tables. [`super::Queue::new`] reserves the memory and the queue owns
 /// it, [`super::Queue::into_store`] gives the sizes back.

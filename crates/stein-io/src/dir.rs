@@ -193,12 +193,14 @@ mod bulk {
     /// Name reference, offset from itself and length with the NUL.
     pub(super) const NAME_AT: usize = LEN + RETURNED;
     pub(super) const TYPE_AT: usize = NAME_AT + ATTR_REF;
+    pub(super) const ATTR_CMN_NAME: u32 = 0x0000_0001;
     pub(super) const ATTR_CMN_OBJTYPE: u32 = 0x0000_0008;
 
     #[cfg(target_vendor = "apple")]
     const _: () = {
         assert!(RETURNED == size_of::<libc::attribute_set_t>());
         assert!(ATTR_REF == size_of::<libc::attrreference_t>());
+        assert!(ATTR_CMN_NAME == libc::ATTR_CMN_NAME);
         assert!(ATTR_CMN_OBJTYPE == libc::ATTR_CMN_OBJTYPE);
     };
 
@@ -285,19 +287,31 @@ mod bulk {
                 Some(u32::from_ne_bytes(rec.get(pos..end)?.try_into().ok()?))
             };
             let returned = word(LEN)?;
+            if returned & ATTR_CMN_NAME == 0 {
+                return None;
+            }
+            let has_type = returned & ATTR_CMN_OBJTYPE != 0;
+            let data_start = if has_type { TYPE_AT + 4 } else { TYPE_AT };
             let offset = word(NAME_AT)? as i32;
             let name_len = word(NAME_AT + 4)? as usize;
             let start = i64::try_from(NAME_AT)
                 .ok()?
                 .checked_add(i64::from(offset))
                 .and_then(|pos| usize::try_from(pos).ok())?;
-            let body_len = name_len.checked_sub(1)?;
+            if start < data_start {
+                return None;
+            }
+            let body_len = name_len.checked_sub(1).filter(|&len| len > 0)?;
             let raw_end = start.checked_add(name_len)?;
+            let raw = rec.get(start..raw_end)?;
+            if *raw.last()? != 0 {
+                return None;
+            }
             // Without the NUL.
-            let name = rec.get(start..raw_end)?.get(..body_len)?;
-            let kind = match returned & ATTR_CMN_OBJTYPE {
-                0 => FileType::Unknown,
-                _ => kind_of(word(TYPE_AT)?),
+            let name = raw.get(..body_len)?;
+            let kind = match has_type {
+                false => FileType::Unknown,
+                true => kind_of(word(TYPE_AT)?),
             };
             (name != b"." && name != b"..").then_some(DirEntry { name, kind })
         })

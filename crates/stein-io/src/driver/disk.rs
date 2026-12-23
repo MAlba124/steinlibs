@@ -351,15 +351,7 @@ impl Io {
     fn free_range(&self, region: Region, at: usize, len: usize, write: bool) -> Option<*mut u8> {
         let pinned = self.regions.get(region.0 as usize)?;
         let end = at.checked_add(len).filter(|end| *end <= pinned.len())?;
-        let busy = self.span_slots.iter().any(|&slot_index| {
-            let Some(span) = self.ops.slot_span(slot_index) else {
-                return false;
-            };
-            span.region() == region.0
-                && span.at < end
-                && at < span.end()
-                && (write || span.writes())
-        });
+        let busy = range_conflicts(&self.ops, &self.span_slots, region.0, at, end, write);
         (!busy).then(|| pinned.at(at))
     }
 

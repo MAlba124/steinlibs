@@ -1142,3 +1142,6 @@ mod tests {
         assert!(matches!(fatal_result, Err(IoError::Kernel(Errno::BADF))));
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs;

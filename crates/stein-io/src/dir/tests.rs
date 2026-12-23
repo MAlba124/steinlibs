@@ -88,30 +88,13 @@ fn bulk_record(
 #[test]
 fn pure_bulk_records_valid_and_dots_filtered() {
     let name_off = (bulk::TYPE_AT + 4 - bulk::NAME_AT) as i32;
+    let both = bulk::ATTR_CMN_NAME | bulk::ATTR_CMN_OBJTYPE;
     let mut bytes = Vec::new();
+    bytes.extend_from_slice(&bulk_record(both, name_off, 2, Some(2), b".\0"));
+    bytes.extend_from_slice(&bulk_record(both, name_off, 3, Some(2), b"..\0"));
+    bytes.extend_from_slice(&bulk_record(both, name_off, 6, Some(1), b"alpha\0"));
     bytes.extend_from_slice(&bulk_record(
-        bulk::ATTR_CMN_OBJTYPE,
-        name_off,
-        2,
-        Some(2),
-        b".\0",
-    ));
-    bytes.extend_from_slice(&bulk_record(
-        bulk::ATTR_CMN_OBJTYPE,
-        name_off,
-        3,
-        Some(2),
-        b"..\0",
-    ));
-    bytes.extend_from_slice(&bulk_record(
-        bulk::ATTR_CMN_OBJTYPE,
-        name_off,
-        6,
-        Some(1),
-        b"alpha\0",
-    ));
-    bytes.extend_from_slice(&bulk_record(
-        0,
+        bulk::ATTR_CMN_NAME,
         (bulk::TYPE_AT - bulk::NAME_AT) as i32,
         5,
         None,
@@ -131,20 +114,20 @@ fn pure_bulk_records_valid_and_dots_filtered() {
 
 #[test]
 fn pure_bulk_records_reject_malformed_offsets_and_lengths() {
+    let both = bulk::ATTR_CMN_NAME | bulk::ATTR_CMN_OBJTYPE;
     let cases = [
-        bulk_record(bulk::ATTR_CMN_OBJTYPE, -100, 4, Some(1), b"abc\0"),
-        bulk_record(bulk::ATTR_CMN_OBJTYPE, i32::MIN, 4, Some(1), b"abc\0"),
-        bulk_record(
-            bulk::ATTR_CMN_OBJTYPE,
-            i32::MAX,
-            u32::MAX,
-            Some(1),
-            b"abc\0",
-        ),
-        bulk_record(bulk::ATTR_CMN_OBJTYPE, 12, 0, Some(1), b"abc\0"),
-        bulk_record(bulk::ATTR_CMN_OBJTYPE, 12, 99, Some(1), b"abc\0"),
-        bulk_record(bulk::ATTR_CMN_OBJTYPE, 16, 1, Some(1), b"abc\0"),
-        bulk_record(bulk::ATTR_CMN_OBJTYPE, 8, 4, None, b""),
+        bulk_record(both, -100, 4, Some(1), b"abc\0"),
+        bulk_record(both, -24, 4, Some(1), b"abc\0"),
+        bulk_record(both, 0, 4, Some(1), b"abc\0"),
+        bulk_record(both, i32::MIN, 4, Some(1), b"abc\0"),
+        bulk_record(both, i32::MAX, u32::MAX, Some(1), b"abc\0"),
+        bulk_record(both, 12, 0, Some(1), b"abc\0"),
+        bulk_record(both, 12, 1, Some(1), b"\0"),
+        bulk_record(both, 12, 4, Some(1), b"abcd"),
+        bulk_record(both, 12, 99, Some(1), b"abc\0"),
+        bulk_record(both, 16, 1, Some(1), b"abc\0"),
+        bulk_record(both, 8, 4, None, b""),
+        bulk_record(bulk::ATTR_CMN_OBJTYPE, 12, 4, Some(1), b"abc\0"),
     ];
     for malformed in cases {
         let parsed: Vec<_> = bulk::records(&malformed, 1).collect();

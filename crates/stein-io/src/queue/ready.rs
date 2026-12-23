@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use rustix::io::Errno;
 
 use super::poller::sys as os;
-use super::slot::{Blocks, List, PushMode, Slot, State, Timer, Watch};
+use super::slot::{Blocks, List, PushMode, Slot, State, TimerEntry, Watch};
 use super::{Cqe, F_BUFFER, F_MORE, FOREVER, Fd, Mem, NONE, Op, POSITION, Queue, ring_entry};
 use crate::error::IoError;
 
@@ -641,31 +641,15 @@ impl Queue {
 
     /// Never past the slots, which the heap has room for.
     fn timer_push(&mut self, slot_idx: u32, at: Instant) {
-        let pos = self.timer_heap.len();
-        self.timer_heap.push(Timer { at, slot: slot_idx });
-        timer_sift_up(&mut self.slots, &mut self.timer_heap, pos);
+        timer_heap_push(&mut self.slots, &mut self.timer_heap, slot_idx, at);
     }
 
     pub(super) fn timer_remove(&mut self, slot_idx: u32) -> bool {
-        let slot = &mut self.slots[slot_idx as usize];
-        let pos = core::mem::replace(&mut slot.heap_pos, NONE) as usize;
-        if pos >= self.timer_heap.len() {
-            return false;
-        }
-        self.timer_heap.swap_remove(pos);
-        // The last one took its place, unless it was the last.
-        if pos < self.timer_heap.len()
-            && timer_sift_up(&mut self.slots, &mut self.timer_heap, pos) == pos
-        {
-            timer_sift_down(&mut self.slots, &mut self.timer_heap, pos);
-        }
-        true
+        timer_heap_remove(&mut self.slots, &mut self.timer_heap, slot_idx)
     }
 
     fn timer_pop_root(&mut self) -> Option<u32> {
-        let root_slot = self.timer_heap.first()?.slot;
-        self.timer_remove(root_slot);
-        Some(root_slot)
+        timer_heap_pop_root(&mut self.slots, &mut self.timer_heap)
     }
 
     /// One non-blocking try.
@@ -874,7 +858,102 @@ impl Queue {
     }
 }
 
-fn timer_sift_up(slots: &mut [Slot], heap: &mut [Timer], start_pos: usize) -> usize {
+trait HeapPos {
+    fn heap_pos_mut(&mut self) -> &mut u32;
+}
+
+impl HeapPos for Slot {
+    #[inline(always)]
+    fn heap_pos_mut(&mut self) -> &mut u32 {
+        &mut self.heap_pos
+    }
+}
+
+#[cfg(kani)]
+impl HeapPos for u32 {
+    #[inline(always)]
+    fn heap_pos_mut(&mut self) -> &mut u32 {
+        self
+    }
+}
+
+trait TimerStorage<K> {
+    fn len(&self) -> usize;
+    fn first(&self) -> Option<&TimerEntry<K>>;
+    fn push(&mut self, entry: TimerEntry<K>);
+    fn swap_remove(&mut self, index: usize);
+    fn as_mut_slice(&mut self) -> &mut [TimerEntry<K>];
+}
+
+impl<K> TimerStorage<K> for Vec<TimerEntry<K>> {
+    #[inline(always)]
+    fn len(&self) -> usize {
+        Vec::len(self)
+    }
+
+    #[inline(always)]
+    fn first(&self) -> Option<&TimerEntry<K>> {
+        <[TimerEntry<K>]>::first(self)
+    }
+
+    #[inline(always)]
+    fn push(&mut self, entry: TimerEntry<K>) {
+        Vec::push(self, entry);
+    }
+
+    #[inline(always)]
+    fn swap_remove(&mut self, index: usize) {
+        Vec::swap_remove(self, index);
+    }
+
+    #[inline(always)]
+    fn as_mut_slice(&mut self) -> &mut [TimerEntry<K>] {
+        Vec::as_mut_slice(self)
+    }
+}
+
+fn timer_heap_push<S: HeapPos, K: Ord + Copy, B: TimerStorage<K>>(
+    slots: &mut [S],
+    heap: &mut B,
+    slot_idx: u32,
+    at: K,
+) {
+    let pos = heap.len();
+    heap.push(TimerEntry { at, slot: slot_idx });
+    timer_sift_up(slots, heap.as_mut_slice(), pos);
+}
+
+fn timer_heap_remove<S: HeapPos, K: Ord + Copy, B: TimerStorage<K>>(
+    slots: &mut [S],
+    heap: &mut B,
+    slot_idx: u32,
+) -> bool {
+    let pos = core::mem::replace(slots[slot_idx as usize].heap_pos_mut(), NONE) as usize;
+    if pos >= heap.len() {
+        return false;
+    }
+    heap.swap_remove(pos);
+    // The last one took its place, unless it was the last.
+    if pos < heap.len() && timer_sift_up(slots, heap.as_mut_slice(), pos) == pos {
+        timer_sift_down(slots, heap.as_mut_slice(), pos);
+    }
+    true
+}
+
+fn timer_heap_pop_root<S: HeapPos, K: Ord + Copy, B: TimerStorage<K>>(
+    slots: &mut [S],
+    heap: &mut B,
+) -> Option<u32> {
+    let root_slot = heap.first()?.slot;
+    timer_heap_remove(slots, heap, root_slot);
+    Some(root_slot)
+}
+
+fn timer_sift_up<S: HeapPos, K: Ord + Copy>(
+    slots: &mut [S],
+    heap: &mut [TimerEntry<K>],
+    start_pos: usize,
+) -> usize {
     let timer = heap[start_pos];
     let mut pos = start_pos;
     while pos > 0 {
@@ -884,15 +963,19 @@ fn timer_sift_up(slots: &mut [Slot], heap: &mut [Timer], start_pos: usize) -> us
             break;
         }
         heap[pos] = parent;
-        slots[parent.slot as usize].heap_pos = pos as u32;
+        *slots[parent.slot as usize].heap_pos_mut() = pos as u32;
         pos = parent_pos;
     }
     heap[pos] = timer;
-    slots[timer.slot as usize].heap_pos = pos as u32;
+    *slots[timer.slot as usize].heap_pos_mut() = pos as u32;
     pos
 }
 
-fn timer_sift_down(slots: &mut [Slot], heap: &mut [Timer], start_pos: usize) {
+fn timer_sift_down<S: HeapPos, K: Ord + Copy>(
+    slots: &mut [S],
+    heap: &mut [TimerEntry<K>],
+    start_pos: usize,
+) {
     let timer = heap[start_pos];
     let mut pos = start_pos;
     loop {
@@ -908,11 +991,11 @@ fn timer_sift_down(slots: &mut [Slot], heap: &mut [Timer], start_pos: usize) {
             break;
         }
         heap[pos] = child;
-        slots[child.slot as usize].heap_pos = pos as u32;
+        *slots[child.slot as usize].heap_pos_mut() = pos as u32;
         pos = child_pos;
     }
     heap[pos] = timer;
-    slots[timer.slot as usize].heap_pos = pos as u32;
+    *slots[timer.slot as usize].heap_pos_mut() = pos as u32;
 }
 
 /// Descriptor an op waits on, and on which of its lists.
@@ -1705,3 +1788,6 @@ mod tests {
         assert_heap_valid(&reused);
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs;
