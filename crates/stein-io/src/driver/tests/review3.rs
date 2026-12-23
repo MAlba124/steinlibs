@@ -310,3 +310,33 @@ fn deferred_polls_rearm_on_a_flush() {
         assert_eq!((done.kind, done.result), (Kind::Wake, Ok(0)), "{back:?}");
     }
 }
+
+/// Bytes whose buffer cannot be claimed are lost, which is not the end of the stream.
+#[test]
+fn a_message_without_its_buffer_is_an_error() {
+    let head = crate::msg::HEAD as i32;
+    for (stopping, flags, res, want) in [
+        (false, 0, head + 40, Err(Errno::IO)),
+        (false, 0, head, Ok(0)),
+        (false, 0, 0, Ok(0)),
+        (true, 0, head + 40, Err(Errno::CANCELED)),
+        (false, queue::F_MORE, head + 40, Ok(40)),
+    ] {
+        driver!(io, Backend::READINESS, ops = 4, bufs = 4, size = 512);
+        let mut op = Op::new(Kind::RecvMsg, -1);
+        op.multishot = true;
+        let id = io.insert(op).expect("slot");
+        let entry = Cqe {
+            user: id.to_user_data(),
+            res,
+            flags,
+            ..Cqe::EMPTY
+        };
+        io.done_recvmsg(id, op, stopping, &entry);
+        let done = io.next_completion().expect("a completion");
+        assert_eq!(done.is_final(), flags == 0);
+        assert!(done.buf.is_none());
+        assert_eq!(done.result, want, "{stopping} {flags} {res}");
+        assert_eq!(io.ops.is_live(id), flags != 0);
+    }
+}

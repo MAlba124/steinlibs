@@ -685,16 +685,25 @@ impl Io {
         if cqe.res < 0 {
             return self.selected_failed(id, stopping, cqe);
         }
-        let Some(buf) = self.hold(cqe.buffer(), cqe.res as u32) else {
-            if !cqe.more() {
-                self.retire(id, Ok(0), None);
-            }
-            return;
-        };
         let head = if op.aux == 1 {
             msg::HEAD_NAMED
         } else {
             msg::HEAD
+        };
+        let Some(buf) = self.hold(cqe.buffer(), cqe.res as u32) else {
+            // No normal path gets here. Bytes that came are lost, which is no end of stream.
+            let payload = (cqe.res as u32).saturating_sub(head as u32);
+            if cqe.more() {
+                self.deliver_more(id, op, Ok(payload), None, None);
+                return;
+            }
+            let result = match (stopping, payload) {
+                (true, _) => Err(Errno::CANCELED),
+                (false, 0) => Ok(0),
+                (false, _) => Err(Errno::IO),
+            };
+            self.retire(id, result, None);
+            return;
         };
         let payload_len = msg::payload_len_at(self.bufs.filled(&buf), head).unwrap_or(0);
         if payload_len == 0 && !cqe.more() {
