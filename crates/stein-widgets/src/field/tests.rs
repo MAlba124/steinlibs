@@ -77,7 +77,7 @@ const CTRL_SHIFT: Mods = Mods {
     logo: false,
 };
 
-// "aé漢b" is 1 + 2 + 3 + 1 bytes, boundaries at 0, 1, 3, 6, 7.
+// The characters take 1 + 2 + 3 + 1 bytes, boundaries at 0, 1, 3, 6, 7.
 const MIXED: &str = "aé漢b";
 
 #[test]
@@ -195,7 +195,7 @@ fn shift_extends_and_a_plain_arrow_collapses_onto_the_edge() {
 
 #[test]
 fn ctrl_moves_by_word() {
-    // h0 .. o4 ,5 space6 w7 ö8 r10 l11 d12 space13 f14 o15 o16, len 17
+    // h0 .. o4 ,5 space6 w7 o-umlaut8 r10 l11 d12 space13 f14 o15 o16, len 17
     let mut buf = Buf::new("hello, wörld foo");
     buf.key(keys::LEFT, CTRL);
     assert_eq!(buf.cursor, Cursor::at(14));
@@ -285,7 +285,7 @@ fn capacity_truncates_on_a_char_boundary() {
     // Three bytes do not fit in two, so nothing is written.
     assert!(!insert(&mut bytes, &mut len, &mut cursor, "漢"));
     assert_eq!(len, 6);
-    // é fits exactly, and the x after it is cut.
+    // The two byte character fits exactly, and the x after it is cut.
     assert!(insert(&mut bytes, &mut len, &mut cursor, "éx"));
     assert_eq!(core::str::from_utf8(&bytes[..len]), Ok("abcdefé"));
     assert_eq!(cursor, Cursor::at(8));
@@ -366,7 +366,7 @@ fn a_stale_cursor_is_snapped_into_the_text() {
             anchor: 1
         }
     );
-    // Inside 漢 snaps back to its start.
+    // Inside the three byte character snaps back to its start.
     assert_eq!(Cursor::at(5).snapped(bytes), Cursor::at(3));
 }
 

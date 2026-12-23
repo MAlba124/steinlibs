@@ -74,7 +74,7 @@ pub struct AtlasConfig {
     /// A monospace grid wants integer cells; fractional ones make every column
     /// after the first land on a different subpixel phase and blur.
     pub snap_cells: bool,
-    /// Squeeze a glyph wider than the cell, Iosevka's `…` or a fallback
+    /// Squeeze a glyph wider than the cell, Iosevka's ellipsis or a fallback
     /// font's, to fit it. For a grid that gives every character one cell;
     /// a terminal that gives wide ones two leaves it off.
     pub fit_cell: bool,

@@ -1104,7 +1104,7 @@ fn record_blur(cmds: &mut Commands, blur: &BlurPass, frost: &Frost) {
     }
 }
 
-/// `damage`, and every frost quad of `over` within [`FROST_REACH`] of a
+/// `damage`, and every frost quad of `over` within `FROST_REACH` of a
 /// damaged rect, into `out`, all clamped to `size`.
 pub fn grow_damage(damage: &[[u32; 4]], over: &[Quad], size: [u32; 2], out: &mut Vec<[u32; 4]>) {
     out.clear();
