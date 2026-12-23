@@ -131,7 +131,10 @@ fn a_receive_armed_at_the_tick_ends_the_tick() {
 
 /// A fresh directory under the temp dir with an empty file `f`, and its owned fd.
 fn scratch(io: &mut Io, name: &str, back: Backend) -> (std::path::PathBuf, RawFd) {
-    let d = std::env::temp_dir().join(format!("stein-io-{}-{name}-{back:?}", std::process::id()));
+    let d = std::env::temp_dir().join(format!(
+        "stein-io-review7-{}-{name}-{back:?}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).expect("mkdir");
     std::fs::write(d.join("f"), b"x").expect("file");

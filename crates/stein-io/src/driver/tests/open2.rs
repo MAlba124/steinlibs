@@ -5,8 +5,10 @@ use crate::{Mode, OFlags, ResolveFlags};
 
 /// `jail/` with `in`, a link to it, and links out to `outside`, relative and absolute.
 fn tree(name: &str, back: Backend) -> (std::path::PathBuf, std::path::PathBuf) {
-    let root =
-        std::env::temp_dir().join(format!("stein-io-{}-{name}-{back:?}", std::process::id()));
+    let root = std::env::temp_dir().join(format!(
+        "stein-io-open2-{}-{name}-{back:?}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&root);
     let jail = root.join("jail");
     std::fs::create_dir_all(jail.join("sub")).expect("mkdir");

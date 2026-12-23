@@ -5,7 +5,10 @@ use crate::dir;
 use crate::{Mode, OFlags};
 
 fn scratch_dir(name: &str, back: Backend) -> (std::path::PathBuf, Vec<u8>) {
-    let d = std::env::temp_dir().join(format!("stein-io-{}-{name}-{back:?}", std::process::id()));
+    let d = std::env::temp_dir().join(format!(
+        "stein-io-disk-{}-{name}-{back:?}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).expect("mkdir");
     let bytes = path_bytes(&d);

@@ -37,7 +37,10 @@ fn starts() -> Vec<Start> {
 }
 
 fn scratch(name: &str, how: Start, content: &[u8]) -> std::path::PathBuf {
-    let p = std::env::temp_dir().join(format!("stein-io-{}-{name}-{how:?}", std::process::id()));
+    let p = std::env::temp_dir().join(format!(
+        "stein-io-turn-{}-{name}-{how:?}",
+        std::process::id()
+    ));
     std::fs::write(&p, content).expect("write scratch");
     p
 }
