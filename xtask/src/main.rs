@@ -200,13 +200,21 @@ fn installed(root: &Path, sub: &str) -> bool {
 }
 
 /// Comment lines with a non-ASCII character in the sources and manifests under `dir`, as
-/// `path:line`. Test data in strings may be any UTF-8, a comment may not.
+/// `path:line`. Test data in strings may be any UTF-8, a comment may not. Links are not
+/// followed, one to a parent would never end.
 fn ascii(root: &Path, dir: &Path, bad: &mut Vec<String>) -> Result<(), XtaskError> {
     let entries = fs::read_dir(dir).map_err(|e| XtaskError::Read(dir.into(), e))?;
     for entry in entries {
-        let path = entry.map_err(|e| XtaskError::Read(dir.into(), e))?.path();
+        let entry = entry.map_err(|e| XtaskError::Read(dir.into(), e))?;
+        let path = entry.path();
+        let kind = entry
+            .file_type()
+            .map_err(|e| XtaskError::Read(path.clone(), e))?;
+        if kind.is_symlink() {
+            continue;
+        }
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if path.is_dir() {
+        if kind.is_dir() {
             let skip = name.starts_with('.')
                 || ["target", "corpus", "artifacts", "coverage"].contains(&name);
             if !skip {
@@ -228,4 +236,25 @@ fn ascii(root: &Path, dir: &Path, bad: &mut Vec<String>) -> Result<(), XtaskErro
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::ascii;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_the_parent_is_not_followed() {
+        let root = std::env::temp_dir().join(format!("xtask-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir(&root).expect("dir");
+        std::os::unix::fs::symlink(&root, root.join("again")).expect("link");
+        std::fs::write(root.join("a.rs"), "// plain\n// caf\u{e9}\n").expect("file");
+        let mut bad = Vec::new();
+        let walked = ascii(&root, &root, &mut bad);
+        std::fs::remove_dir_all(&root).expect("clean up");
+        walked.expect("walk");
+        assert_eq!(bad, ["a.rs:2"]);
+    }
 }
