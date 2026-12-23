@@ -159,7 +159,8 @@ fn a_bogus_descriptor_grows_no_watch_table() {
 /// named the new op. The slot retires instead.
 fn a_slot_retires_when_its_generation_runs_out(want: Want) {
     let mut q = Queue::new(Owned::new(1, 16), setup(want)).expect("queue");
-    q.slots[0].generation = u32::MAX;
+    let first = q.fresh_slot().expect("a slot");
+    q.slots[first as usize].generation = u32::MAX;
     let key = q.push(Op::Nop, 1).expect("nop");
     assert_eq!(key.generation(), u32::MAX);
     assert_eq!(wait(&mut q, 1, &mut Vec::new()).res, 0);

@@ -2,15 +2,19 @@
 //!
 //! Slots are the queue's own bookkeeping. Sides hold what the kernel reads or writes by
 //! address, so they live apart, behind a raw pointer, and must not move while the queue lives.
+//! Both are made on first use, so the memory a queue commits follows its peak use.
 
 use std::time::Instant;
 
 #[cfg(uring)]
 use io_uring::types::{OpenHow, Timespec};
+use rustix::io::Errno;
 use rustix::net::addr::SocketAddrStorage;
+use stein_arena::{ArenaError, Bump, Grow};
 
 use super::{NONE, Op};
-use crate::pinned::PinnedPages;
+use crate::error::IoError;
+use crate::pinned::Pinned;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum State {
@@ -73,7 +77,7 @@ pub(super) struct Side {
 }
 
 impl Side {
-    fn new() -> Side {
+    pub(super) fn new() -> Side {
         Side {
             #[cfg(uring)]
             ts: Timespec::new(),
@@ -96,6 +100,7 @@ impl Side {
 #[repr(C, align(8))]
 pub(super) struct ControlRoom(pub(super) [u8; super::CONTROL_ROOM]);
 
+#[derive(Clone, Copy)]
 pub(super) struct Slot {
     pub(super) op: Op,
     pub(super) user: u64,
@@ -238,19 +243,18 @@ pub(super) struct Timer {
     pub(super) slot: u32,
 }
 
-/// Storage a queue owns, made once here. Returned by [`super::Queue::into_store`].
+/// Sizes of a queue's tables. [`super::Queue::new`] reserves the memory and the queue owns
+/// it, [`super::Queue::into_store`] gives the sizes back.
 pub struct Owned {
-    pub(super) slots: Box<[Slot]>,
-    pub(super) sides: Box<[Side]>,
-    pub(super) watches: Box<[Watch]>,
-    pub(super) rings: PinnedPages,
-    pub(super) timer_heap: Vec<Timer>,
+    pub(super) ops: usize,
+    pub(super) fds: usize,
+    pub(super) pages: usize,
 }
 
 impl Owned {
     /// `ops` operations in flight. The readiness backends watch descriptors below `fds` without
-    /// growing its table, higher ones grow it. Zero `fds` waits on no descriptor, socket
-    /// and pipe ops on them end with `EMFILE`.
+    /// growing their table, higher ones grow it, and the ring has none. Zero `fds` waits on
+    /// no descriptor, socket and pipe ops on them end with `EMFILE`.
     ///
     /// The table is indexed by descriptor number, under 32 bytes a number. One open
     /// descriptor waited on grows it to the next power of two above its number, so it is
@@ -263,27 +267,103 @@ impl Owned {
 
     /// With `pages` runtime OS pages of ring memory aligned to the OS page size,
     /// see [`super::ring_pages`].
-    ///
-    /// # Panics
-    ///
-    /// When `pages` take more than `isize::MAX` bytes.
     pub fn with_rings(ops: usize, fds: usize, pages: usize) -> Owned {
-        Owned {
-            slots: (0..ops).map(|_| Slot::new()).collect(),
-            sides: (0..ops).map(|_| Side::new()).collect(),
-            watches: vec![Watch::EMPTY; fds].into_boxed_slice(),
-            rings: PinnedPages::new(pages, super::page_size()),
-            timer_heap: Vec::with_capacity(ops),
-        }
+        Owned { ops, fds, pages }
     }
 
-    /// Operations it holds.
+    /// Operations it asks room for.
     pub fn ops(&self) -> usize {
-        self.slots.len()
+        self.ops
     }
 
-    /// Runtime OS ring pages it holds.
+    /// Runtime OS ring pages it asks for.
     pub fn ring_pages(&self) -> usize {
-        self.rings.pages()
+        self.pages
+    }
+}
+
+/// What a queue reserves for its store.
+pub(super) struct Tables {
+    pub(super) kernel: KernelTables,
+    pub(super) slots: Grow<Slot>,
+    pub(super) watches: Vec<Watch>,
+    pub(super) timer_heap: Vec<Timer>,
+}
+
+/// One mapping for all the kernel reads or writes by address, and the views into it.
+pub(super) struct KernelTables {
+    pub(super) map: Bump,
+    pub(super) rings: Pinned<u8>,
+    pub(super) sides: Pinned<Side>,
+}
+
+/// Reserve the tables of `store`, the watches and timers for a readiness backend only.
+/// A size past the address space is `ENOMEM`, a mapping the kernel refuses its own error.
+pub(super) fn reserve(store: &Owned, ready: bool) -> Result<Tables, IoError> {
+    let kernel = reserve_kernel(store.ops, store.pages, super::page_size())?;
+    let slots = Grow::reserve(store.ops).map_err(refused)?;
+    let (mut watches, mut timer_heap) = (Vec::new(), Vec::new());
+    if ready {
+        watches
+            .try_reserve_exact(store.fds)
+            .map_err(|_| NO_MEMORY)?;
+        watches.resize(store.fds, Watch::EMPTY);
+        timer_heap
+            .try_reserve_exact(store.ops)
+            .map_err(|_| NO_MEMORY)?;
+    }
+    Ok(Tables {
+        kernel,
+        slots,
+        watches,
+        timer_heap,
+    })
+}
+
+/// `pages` ring pages of `page_bytes`, aligned to that, and then `ops` sides, not written.
+pub(super) fn reserve_kernel(
+    ops: usize,
+    pages: usize,
+    page_bytes: usize,
+) -> Result<KernelTables, IoError> {
+    let ring_bytes = pages.checked_mul(page_bytes).ok_or(NO_MEMORY)?;
+    let side_bytes = ops.checked_mul(size_of::<Side>()).ok_or(NO_MEMORY)?;
+    // A page of slack aligns the rings wherever the mapping starts.
+    let bytes = ring_bytes
+        .checked_add(side_bytes)
+        .and_then(|sum| sum.checked_add(page_bytes))
+        .ok_or(NO_MEMORY)?;
+    let map = Bump::reserve(bytes).map_err(refused)?;
+    let ring_base = map.alloc_raw(ring_bytes, page_bytes).map_err(refused)?;
+    let side_base = map
+        .alloc_raw(side_bytes, align_of::<Side>())
+        .map_err(refused)?;
+    Ok(KernelTables {
+        // SAFETY: `ring_bytes` bytes of `map`, which is held as long as the view.
+        rings: unsafe { Pinned::view(ring_base, ring_bytes) },
+        // SAFETY: as above, room for `ops` sides at their alignment.
+        sides: unsafe { Pinned::view(side_base.cast(), ops) },
+        map,
+    })
+}
+
+const NO_MEMORY: IoError = IoError::Kernel(Errno::NOMEM);
+
+#[cold]
+fn refused(error: ArenaError) -> IoError {
+    match error {
+        ArenaError::Map(code) => IoError::Kernel(Errno::from_raw_os_error(code)),
+        _ => NO_MEMORY,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_mapping_the_kernel_refuses_keeps_its_errno() {
+        let error = refused(ArenaError::Map(Errno::AGAIN.raw_os_error()));
+        assert!(matches!(error, IoError::Kernel(Errno::AGAIN)));
     }
 }

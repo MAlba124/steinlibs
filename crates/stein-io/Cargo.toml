@@ -26,6 +26,8 @@ driver = ["dep:stein-core", "rustix/pipe"]
 [dependencies]
 # Handle pool of the driver's op table.
 stein-core = { workspace = true, optional = true }
+# Queue tables, reserved at start and committed on first use.
+stein-arena.workspace = true
 # epoll or kqueue, sockets, timerfd.
 rustix = { version = "1.1.5", features = ["event", "net", "time", "fs", "std"] }
 # `msghdr` and `iovec` for sendmsg and recvmsg.
@@ -39,8 +41,6 @@ io-uring = "0.7"
 [dev-dependencies]
 # Pipes in the queue tests.
 rustix = { version = "1.1.5", features = ["pipe"] }
-# Counting allocator for zero-allocation tests.
-stein-arena.workspace = true
 
 [[example]]
 name = "backends"

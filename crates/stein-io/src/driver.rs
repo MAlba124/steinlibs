@@ -22,9 +22,9 @@ use table::{Ended, Held, OpenForStat, Payload, SlotState, Span, Table};
 /// last completion, so the caller may drop its own at once.
 pub type Shared = Arc<dyn AsRef<[u8]> + Send + Sync>;
 
-/// What the driver allocates once at start. It owns all of it, the arena included, so
-/// leaking a driver leaks memory the kernel may still use rather than freeing it. Made by
-/// [`Storage::new`], its fields public to adjust after.
+/// Sizes of what the driver reserves once at start. It owns all of that memory, the arena
+/// included, so leaking a driver leaks memory the kernel may still use rather than freeing
+/// it. Made by [`Storage::new`], its fields public to adjust after.
 #[non_exhaustive]
 pub struct Storage {
     /// Operations in flight at once.
@@ -45,7 +45,7 @@ impl Storage {
         }
     }
 
-    /// Queue storage for `ops` operations over `bufs` buffers.
+    /// Queue sizes for `ops` operations over `bufs` buffers.
     /// Two slots per op since a cancelled one keeps its entry until the kernel lets go.
     pub fn queue_for(ops: usize, bufs: usize) -> queue::Owned {
         let pages = queue::ring_pages(ring_size(bufs) as usize);

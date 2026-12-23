@@ -456,7 +456,7 @@ impl Ring {
     ) -> Result<(), IoError> {
         // SAFETY: runtime page aligned and `entries` zeroed records, checked by
         // `Queue::add_group` or vouched for by its caller. It stays valid while an op can
-        // take from it, by queue ownership for store pages or by `add_group`'s contract.
+        // take from it, by queue ownership for its ring pages or by `add_group`'s contract.
         unsafe {
             self.ring
                 .submitter()

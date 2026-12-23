@@ -490,8 +490,9 @@ fn two_receives_on_one_socket_share_its_bytes(want: Want) {
     assert_eq!(close(&mut q, fd, 4).result(), Ok(0));
 }
 
-fn ring_mem(pages: usize) -> PinnedPages {
-    PinnedPages::new(pages, page_size())
+/// Ring pages of the caller's own.
+fn ring_mem(pages: usize) -> slot::KernelTables {
+    slot::reserve_kernel(1, pages, page_size()).expect("ring pages")
 }
 
 fn a_repeating_receive_takes_provided_buffers(want: Want) {
@@ -503,7 +504,7 @@ fn a_repeating_receive_takes_provided_buffers(want: Want) {
     let mut bufs = [[0u8; 32]; 4];
     let mut q = queue(want);
     // SAFETY: the page outlives the queue, which is dropped first below.
-    let g = unsafe { q.add_group(page.page_ptr(0).cast(), 4) }.expect("group");
+    let g = unsafe { q.add_group(page.rings.at(0).cast(), 4) }.expect("group");
     for (i, b) in bufs.iter_mut().enumerate() {
         q.provide(g, i as u16, mem(b)).expect("provide");
     }
@@ -1066,7 +1067,7 @@ fn a_message_receive_lays_out_name_control_and_payload(want: Want) {
     let mut bufs = vec![[0u8; 512]; 2];
     let mut q = queue(want);
     // SAFETY: the page outlives the queue.
-    let g = unsafe { q.add_group(page.page_ptr(0).cast(), 2) }.expect("group");
+    let g = unsafe { q.add_group(page.rings.at(0).cast(), 2) }.expect("group");
     for (i, b) in bufs.iter_mut().enumerate() {
         q.provide(g, i as u16, mem(b)).expect("provide");
     }
@@ -1099,7 +1100,7 @@ fn a_message_receive_past_an_i32_count_is_refused(want: Want) {
     let mut bufs = vec![[0u8; 512]; 2];
     let mut q = queue(want);
     // SAFETY: the page outlives the queue.
-    let group = unsafe { q.add_group(page.page_ptr(0).cast(), 2) }.expect("group");
+    let group = unsafe { q.add_group(page.rings.at(0).cast(), 2) }.expect("group");
     for (bid, buf) in bufs.iter_mut().enumerate() {
         q.provide(group, bid as u16, mem(buf)).expect("provide");
     }
@@ -1302,7 +1303,7 @@ fn a_ring_from_the_store_takes_receives(want: Want) {
         punt_reads: false,
     };
     let mut q = Queue::new(Owned::with_rings(8, 1024, ring_pages(4)), setup).expect("queue");
-    let g = q.add_ring(4).expect("a ring in the store's pages");
+    let g = q.add_ring(4).expect("a ring in the queue's pages");
     assert!(q.add_ring(4).is_err(), "the store has one page");
     let mut bufs = [[0u8; 32]; 4];
     for (i, b) in bufs.iter_mut().enumerate() {
@@ -1377,7 +1378,7 @@ fn a_segmented_send_comes_back_coalesced(want: Want) {
     };
     assert_eq!(one(&mut q, gro, 3).result(), Ok(0));
     // SAFETY: the page outlives the queue.
-    let g = unsafe { q.add_group(page.page_ptr(0).cast(), 2) }.expect("group");
+    let g = unsafe { q.add_group(page.rings.at(0).cast(), 2) }.expect("group");
     for (i, b) in bufs.iter_mut().enumerate() {
         q.provide(g, i as u16, mem(b)).expect("provide");
     }
@@ -1430,8 +1431,8 @@ fn a_segmented_send_comes_back_coalesced(want: Want) {
 fn a_removed_group_frees_its_index(want: Want) {
     let pages = ring_mem(2);
     let mut q = queue(want);
-    let first = pages.page_ptr(0).cast();
-    let second = pages.page_ptr(1).cast();
+    let first = pages.rings.at(0).cast();
+    let second = pages.rings.at(page_size()).cast();
     // SAFETY: the pages outlive the queue.
     let g = unsafe { q.add_group(first, 4) }.expect("group");
     q.remove_group(g).expect("removed");
@@ -1531,7 +1532,7 @@ fn a_burst_on_a_repeating_receive_comes_in_one_reap(want: Want) {
     let mut bufs = vec![[0u8; 64]; 8];
     let mut q = queue(want);
     // SAFETY: the page outlives the queue.
-    let g = unsafe { q.add_group(page.page_ptr(0).cast(), 8) }.expect("group");
+    let g = unsafe { q.add_group(page.rings.at(0).cast(), 8) }.expect("group");
     for (i, b) in bufs.iter_mut().enumerate() {
         q.provide(g, i as u16, mem(b)).expect("provide");
     }
@@ -1555,11 +1556,20 @@ fn a_burst_on_a_repeating_receive_comes_in_one_reap(want: Want) {
     drop(page);
 }
 
+/// The mapping's cursor is a `Cell`, which must not cost callers the auto trait.
+#[test]
+fn a_borrowed_queue_crosses_catch_unwind() {
+    let ready = queue(Want::READINESS);
+    let backend = std::panic::catch_unwind(|| ready.backend());
+    assert_eq!(backend.expect("no panic"), Backend::READINESS);
+}
+
 #[cfg(uring)]
 mod chain_cancel;
 mod chain_room;
 #[cfg(target_os = "linux")]
 mod large_open;
+mod lazy;
 mod long_wait;
 mod nowait;
 mod open2;

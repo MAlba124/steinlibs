@@ -1456,7 +1456,8 @@ mod tests {
         assert_eq!(queue.earliest(), None);
         assert_eq!(queue.next_deadline(), None);
         assert_eq!(queue.timer_pop_root(), None);
-        assert!(!queue.timer_remove(0));
+        let idle = queue.fresh_slot().expect("a slot");
+        assert!(!queue.timer_remove(idle));
         queue.fire_due_at(Instant::now());
         assert_eq!(queue.pop(), None);
         assert_heap_valid(&queue);

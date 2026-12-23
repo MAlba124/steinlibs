@@ -1,7 +1,6 @@
 //! Runtime page alignment and multi-group allocation tests for provided buffer rings.
 
 use super::*;
-use crate::pinned::ring_layout;
 
 const PAGE_4K: usize = 4096;
 const PAGE_16K: usize = 16384;
@@ -120,47 +119,32 @@ fn plan_ring_slice_lays_out_multiple_groups_per_page_size() {
 }
 
 #[test]
-fn pinned_pages_allocates_aligned_zeroed_pages_for_4k_16k_64k() {
-    assert!(ring_layout(0, PAGE_4K).is_none());
-    assert!(ring_layout(1, 0).is_none());
-    assert!(ring_layout(1, 12288).is_none());
-    assert!(ring_layout(usize::MAX, PAGE_64K).is_none());
-
+fn ring_pages_are_aligned_zeroed_and_clear_of_the_sides_for_4k_16k_64k() {
     for page_bytes in TEST_PAGE_SIZES {
-        let mut empty = PinnedPages::new(0, page_bytes);
-        assert_eq!(empty.pages(), 0);
-        assert_eq!(empty.page_size(), page_bytes);
-        assert!(empty.take().is_some());
-        assert!(empty.take().is_none());
-
-        let mut leaked_empty = PinnedPages::new(0, page_bytes);
-        leaked_empty.leak();
-        assert!(leaked_empty.take().is_none());
-
-        let mut slab = PinnedPages::new(3, page_bytes);
-        assert_eq!(slab.pages(), 3);
-        assert_eq!(slab.page_size(), page_bytes);
-        for page_index in 0..3 {
-            let ptr = slab.page_ptr(page_index);
-            assert!(valid_ring_group(ptr.addr(), 4, page_bytes));
-            let expected_delta = page_index * page_bytes;
-            assert_eq!(ptr.addr() - slab.page_ptr(0).addr(), expected_delta);
-            // SAFETY: `slab` owns 3 zeroed pages of `page_bytes` bytes each.
-            let bytes = unsafe { core::slice::from_raw_parts(ptr, page_bytes) };
-            assert!(bytes.iter().all(|&byte| byte == 0));
+        for pages in [0usize, 1, 3] {
+            let tables = slot::reserve_kernel(5, pages, page_bytes).expect("a mapping");
+            let base = tables.rings.at(0);
+            for page_index in 0..pages {
+                let ptr = tables.rings.at(page_index * page_bytes);
+                assert!(valid_ring_group(ptr.addr(), 4, page_bytes));
+                assert_eq!(ptr.addr() - base.addr(), page_index * page_bytes);
+                // SAFETY: one of the mapping's ring pages, which nothing else touches.
+                let bytes = unsafe { core::slice::from_raw_parts(ptr, page_bytes) };
+                assert!(bytes.iter().all(|&byte| byte == 0));
+            }
+            let sides = tables.sides.at(0);
+            assert!(sides.is_aligned());
+            assert!(sides.addr() >= base.addr() + pages * page_bytes);
+            let end = tables.sides.at(5).addr();
+            assert!(end <= base.addr() + tables.map.capacity());
         }
-        let moved = slab.take().expect("owned slab moves out");
-        assert_eq!(slab.pages(), 0);
-        assert!(slab.take().is_none());
-        assert_eq!(moved.pages(), 3);
-        drop(moved);
     }
 }
 
 fn add_group_rejects_misaligned_and_invalid_inputs(want: Want) {
     let page = ring_mem(1);
     let mut ring_queue = queue(want);
-    let aligned = page.page_ptr(0);
+    let aligned = page.rings.at(0);
     let misaligned = aligned.wrapping_add(RING_ENTRY);
 
     // SAFETY: refused before registration due to alignment or shape checks.
@@ -225,6 +209,7 @@ fn multi_group_store_rings_align_and_survive_into_store(want: Want) {
 both!(
     add_group_rejects_misaligned_and_invalid_inputs,
     multi_group_store_rings_align_and_survive_into_store,
+    a_page_count_past_the_address_space_is_refused,
 );
 
 #[test]
@@ -235,13 +220,25 @@ fn ring_pages_for_is_usable_in_a_constant() {
     assert_eq!(ring_pages_for(3, 0), 3);
 }
 
-/// Bad arithmetic of a caller unwinds with the numbers, it is not reported as spent memory.
-#[test]
-fn a_page_count_past_the_address_space_panics() {
-    let refused = std::panic::catch_unwind(|| Owned::with_rings(1, 0, usize::MAX / 2));
-    let Err(payload) = refused else {
-        panic!("made a store of half the address space");
-    };
-    let message = payload.downcast_ref::<String>().expect("a message");
-    assert!(message.contains("ring pages"), "{message}");
+/// The constructors only keep sizes, so the queue refuses them, and the store comes back.
+fn a_page_count_past_the_address_space_is_refused(want: Want) {
+    let page_bytes = page_size();
+    // Past what a product, a pointer and the kernel's address space hold.
+    let counts = [
+        usize::MAX / 2,
+        usize::MAX / page_bytes - 1,
+        isize::MAX as usize / page_bytes - 2,
+    ];
+    for pages in counts {
+        let refused = Queue::new(Owned::with_rings(1, 7, pages), Setup::new(want))
+            .err()
+            .expect("mapped the address space");
+        assert!(
+            matches!(refused.error, IoError::Kernel(Errno::NOMEM)),
+            "{want:?} {pages} {}",
+            refused.error
+        );
+        let store = refused.store;
+        assert_eq!((store.ops, store.fds, store.pages), (1, 7, pages));
+    }
 }

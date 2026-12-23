@@ -8,9 +8,9 @@
 //! `kqueue`, which share one emulation of the ring. See the `kqueue` module for what
 //! it emulates of the Linux-only ops.
 //!
-//! The queue owns the memory the kernel reads by address, its slot headers and ring pages.
-//! Leaking a queue leaks that memory with it, so the kernel never writes freed memory. A drop
-//! whose drain times out leaks it on purpose.
+//! The queue owns the memory the kernel reads by address, its slot headers and ring pages,
+//! in one mapping. Leaking a queue leaks that mapping with it, so the kernel never writes
+//! freed memory. A drop whose drain times out leaks it on purpose.
 
 use std::net::SocketAddr;
 use std::os::fd::{BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
@@ -23,9 +23,10 @@ use std::time::Duration;
 pub use rustix::fs::ResolveFlags;
 use rustix::fs::{Mode, OFlags};
 use rustix::io::Errno;
+use stein_arena::{Bump, Grow};
 
 use crate::error::IoError;
-use crate::pinned::{Pinned, PinnedPages};
+use crate::pinned::Pinned;
 
 #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
 compile_error!("stein-io runs on Linux, Android and Apple targets");
@@ -748,16 +749,24 @@ pub struct Queue {
     /// [`Queue::as_fd`], keeps the kernel context alive past it, so the order alone proves
     /// nothing. What does is the drain in the drop. Once it succeeds nothing is in flight,
     /// and safe code cannot submit to a ring whose queue is gone, so the kernel never
-    /// touches the memory below again. A drain that timed out leaks that memory.
+    /// touches `kernel` again. A drain that timed out leaks that mapping.
     engine: Engine,
-    /// Headers the kernel reads and writes by address, one per slot.
+    /// The mapping `sides` and `rings` view. Forgotten once a drain timed out.
+    kernel: Option<Bump>,
+    /// Headers the kernel reads and writes by address, one per slot. Written up to
+    /// `slots.len()`.
     sides: Pinned<Side>,
     /// Provided buffer ring pages, see [`Queue::add_ring`].
-    rings: PinnedPages,
-    slots: Box<[Slot]>,
-    /// Readiness state per fd number, grown for higher ones, see [`Owned::new`].
+    rings: Pinned<u8>,
+    /// Slots used so far, see [`Queue::fresh_slot`].
+    slots: Grow<Slot>,
+    /// The sizes asked for. `store.ops` is the most slots, as `slots.capacity()` is rounded
+    /// up to pages.
+    store: Owned,
+    /// Readiness state per fd number, grown for higher ones, see [`Owned::new`]. Empty on
+    /// the ring.
     watches: Vec<Watch>,
-    /// Free slot list head.
+    /// Head of the list of used slots that are free again.
     free: u32,
     live: u32,
     /// Slots whose generation ran out, never reused so no stale key names a new op.
@@ -766,12 +775,12 @@ pub struct Queue {
     done: slot::List,
     /// Multishot ops to retry. An edge may have had more data than they took.
     retry: slot::List,
-    /// Min-heap of the pending readiness timeouts, with room for one a slot. The slots
-    /// know their place in it.
+    /// Min-heap of the pending readiness timeouts, with room for one a slot, none on the
+    /// ring. The slots know their place in it.
     timer_heap: Vec<Timer>,
     regions: [Option<RegionEntry>; REGIONS],
     groups: Groups,
-    /// Store taken or abandoned, the drop leaves it alone.
+    /// Drained by [`Queue::into_store`] or abandoned, the drop does not drain again.
     taken: bool,
     /// See [`Queue::link`].
     link: bool,
@@ -784,60 +793,53 @@ pub struct Queue {
     /// Slot of the open chain's last member, ring only.
     #[cfg_attr(not(uring), allow(dead_code))]
     chain_tail: u32,
-    /// Store ring pages handed to groups.
+    /// Ring pages handed to groups.
     ring_pages: usize,
     /// In [`Queue::quiesce`], descriptors of discarded completions get closed.
     draining: bool,
 }
 
+// Only the cursor in `kernel` is a `Cell`, and nothing reads or moves it after the start.
+impl core::panic::RefUnwindSafe for Queue {}
+
 impl Queue {
-    /// Start a queue over `store`. Refuses more slots than a key can name.
-    #[expect(
-        clippy::result_large_err,
-        reason = "it hands the store back, and a queue is larger still"
-    )]
+    /// Start a queue and reserve the tables `store` asks for. Slots and what the kernel
+    /// reads of them take memory on first use, the watch table of a readiness backend at once.
+    ///
+    /// Refuses more slots than a key can name, and tables that cannot be reserved, with
+    /// `ENOMEM` for a size past the address space. The store comes back with the error.
+    /// A start does not prove the memory is there, a shortage shows at the push that first
+    /// needs it.
     pub fn new(store: Owned, setup: Setup) -> Result<Queue, Refused> {
-        let n = store.slots.len();
-        if n == 0
-            || n > MAX_SLOTS as usize
-            || store.sides.len() != n
-            || store.timer_heap.capacity() < n
-        {
+        let ops = store.ops;
+        if ops == 0 || ops > MAX_SLOTS as usize {
             return Err(Refused {
                 store,
-                error: IoError::TooManySlots(n),
+                error: IoError::TooManySlots(ops),
             });
         }
-        let engine = match start(&setup, n as u32) {
+        let engine = match start(&setup, ops as u32) {
             Ok(engine) => engine,
             Err(error) => return Err(Refused { store, error }),
         };
-        let Owned {
-            mut slots,
-            sides,
-            mut watches,
-            rings,
-            mut timer_heap,
-        } = store;
-        for (i, s) in slots.iter_mut().enumerate() {
-            *s = Slot::new();
-            s.next = if i + 1 < n { i as u32 + 1 } else { NONE };
-        }
-        // Registrations belong to the epoll a store came from, not this queue's.
-        watches.fill(Watch::EMPTY);
-        timer_heap.clear();
+        let tables = match slot::reserve(&store, matches!(engine, Engine::Ready(_))) {
+            Ok(tables) => tables,
+            Err(error) => return Err(Refused { store, error }),
+        };
         Ok(Queue {
             engine,
-            sides: Pinned::new(sides),
-            rings,
-            slots,
-            watches: watches.into_vec(),
-            free: 0,
+            kernel: Some(tables.kernel.map),
+            sides: tables.kernel.sides,
+            rings: tables.kernel.rings,
+            slots: tables.slots,
+            store,
+            watches: tables.watches,
+            free: NONE,
             live: 0,
             retired: 0,
             done: slot::List::EMPTY,
             retry: slot::List::EMPTY,
-            timer_heap,
+            timer_heap: tables.timer_heap,
             regions: [None; REGIONS],
             groups: Groups {
                 entry: [None; GROUPS],
@@ -896,7 +898,7 @@ impl Queue {
 
     /// Slots free for a push, retired ones not counted.
     pub fn room(&mut self) -> usize {
-        self.slots.len() - self.live as usize - self.retired as usize
+        self.store.ops - self.live as usize - self.retired as usize
     }
 
     /// Slots that served their 2^32 operations and are gone for good, as a reuse would
@@ -1049,11 +1051,26 @@ impl Queue {
     #[inline]
     fn take_slot(&mut self, op: &Op) -> Result<u32, IoError> {
         self.check(op)?;
-        let i = self.free;
-        if i == NONE {
+        match self.free {
+            NONE => self.fresh_slot(),
+            slot_index => Ok(slot_index),
+        }
+    }
+
+    /// Make the next slot and its side, the only entry of the empty free list.
+    #[cold]
+    #[inline(never)]
+    fn fresh_slot(&mut self) -> Result<u32, IoError> {
+        let next = self.slots.len();
+        if next >= self.store.ops {
             return Err(IoError::OpsFull);
         }
-        Ok(i)
+        // SAFETY: one of the `store.ops` sides, and no entry of the kernel names it as its
+        // slot does not exist yet.
+        unsafe { self.sides.at(next).write(Side::new()) };
+        self.slots.push(Slot::new()).map_err(|_| IoError::OpsFull)?;
+        self.free = next as u32;
+        Ok(self.free)
     }
 
     /// Copy `bytes` into free slot `i`'s control room and point the op's `control` at it.
@@ -1339,16 +1356,16 @@ impl Queue {
         }
     }
 
-    /// Provided buffer ring of `entries` (power of two) in the store's ring pages.
+    /// Provided buffer ring of `entries` (power of two) in the ring pages the store asked for.
     pub fn add_ring(&mut self, entries: u16) -> Result<Group, IoError> {
-        let page_bytes = self.rings.page_size();
-        let slice = plan_ring_slice(self.ring_pages, self.rings.pages(), entries, page_bytes)?;
-        let base = self.rings.page_ptr(slice.page_offset);
-        // SAFETY: `slice.byte_len` bytes from `base` lie in the store's ring allocation,
-        // checked by `plan_ring_slice`, and no group holds them yet.
+        let page_bytes = page_size();
+        let slice = plan_ring_slice(self.ring_pages, self.store.pages, entries, page_bytes)?;
+        let base = self.rings.at(slice.page_offset * page_bytes);
+        // SAFETY: `slice.byte_len` bytes from `base` lie in the queue's ring pages, checked
+        // by `plan_ring_slice`, and no group holds them yet.
         unsafe { core::ptr::write_bytes(base, 0, slice.byte_len) };
-        // SAFETY: aligned to runtime `page_size()` by `PinnedPages`, `entries` zeroed records
-        // fit within `slice.byte_len`, owned by the queue and freed only after its drop
+        // SAFETY: aligned to runtime `page_size()` by `slot::reserve`, `entries` zeroed records
+        // fit within `slice.byte_len`, owned by the queue and unmapped only after its drop
         // drained it, which leaves nothing in flight to take from the group, or never when
         // the drain timed out. See the `engine` field for ring fd lifetimes.
         let group = unsafe { self.add_group(base.cast::<BufRingEntry>(), entries) }?;
@@ -1805,29 +1822,26 @@ impl Queue {
         self.live == 0
     }
 
-    /// Cancel, drain and return the store. `None` if draining timed out, and then
-    /// the store leaks since the kernel may still write it.
+    /// Cancel, drain and return the store, with the watch table's size if that grew. The
+    /// tables are unmapped, another queue reserves its own. `None` if draining timed out,
+    /// and then what the kernel may still write leaks.
     pub fn into_store(mut self) -> Option<Owned> {
         if !self.quiesce(DRAIN) {
             self.abandon();
             return None;
         }
         self.taken = true;
-        let sides = core::mem::replace(&mut self.sides, Pinned::new(Box::new([])));
-        let rings = self.rings.take()?;
         Some(Owned {
-            slots: core::mem::take(&mut self.slots),
-            sides: sides.into_box()?,
-            watches: core::mem::take(&mut self.watches).into_boxed_slice(),
-            rings,
-            timer_heap: core::mem::take(&mut self.timer_heap),
+            ops: self.store.ops,
+            // The ring keeps no table to tell the size by.
+            fds: self.store.fds.max(self.watches.len()),
+            pages: self.store.pages,
         })
     }
 
-    /// Leak the kernel memory and skip the drain on drop. For a drain that timed out.
+    /// Leak the kernel mapping and skip the drain on drop. For a drain that timed out.
     fn abandon(&mut self) {
-        self.sides.leak();
-        self.rings.leak();
+        core::mem::forget(self.kernel.take());
         self.taken = true;
     }
 
@@ -2020,7 +2034,7 @@ fn paths(op: &Op) -> [Mem; 2] {
 fn ring_entry(ring: *mut BufRingEntry, at: u16) -> (Mem, u16) {
     let e = ring.wrapping_add(at as usize);
     // SAFETY: `at` is masked into the ring of `entries` records, sized by `add_group`'s
-    // contract or the store's pages. The kernel only reads entries, and the queue writes
+    // contract or the queue's ring pages. The kernel only reads entries, and the queue writes
     // them only in `provide`, which `&mut self` keeps apart from every reader.
     let (addr, len, bid) = unsafe {
         (
@@ -2258,7 +2272,7 @@ fn valid_ring_group(addr: usize, entries: u16, page_bytes: usize) -> bool {
         && addr.is_multiple_of(page_bytes)
 }
 
-/// Page-aligned slice reserved for one ring group inside the store's ring allocation.
+/// Page-aligned slice reserved for one ring group inside the queue's ring pages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RingSlice {
     page_offset: usize,
