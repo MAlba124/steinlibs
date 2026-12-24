@@ -43,6 +43,22 @@ impl<T: Copy> Grow<T> {
         })
     }
 
+    /// Over `len` written elements at `base`, for proofs that model no mapping. Never dropped.
+    ///
+    /// # Safety
+    ///
+    /// `base` names `len` written elements nothing else uses while the list lives.
+    #[cfg(kani)]
+    pub unsafe fn lent(base: *mut T, len: usize) -> core::mem::ManuallyDrop<Grow<T>> {
+        core::mem::ManuallyDrop::new(Grow {
+            base,
+            cap: len,
+            len,
+            bytes: 0,
+            _owns: PhantomData,
+        })
+    }
+
     /// Elements held.
     pub fn len(&self) -> usize {
         self.len

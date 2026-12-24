@@ -250,3 +250,6 @@ impl Drop for Chunks {
         unsafe { unmap(self.mapping, self.bytes) };
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs;
