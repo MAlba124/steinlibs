@@ -53,6 +53,8 @@ struct Flow {
     rng: Rng,
     ledger: Ledger,
     flights: Vec<Flight>,
+    /// Posts that completed before their value came, as a deferred ring takes it later.
+    unread_posts: Vec<u32>,
     /// Memory for operations, `true` while the program holds it.
     blocks: Vec<(Box<[u8; BLOCK]>, bool)>,
     /// Buffers for the provided ring, `true` as above.
@@ -145,6 +147,7 @@ impl Flow {
             rng,
             ledger: Ledger::default(),
             flights: Vec::new(),
+            unread_posts: Vec::new(),
             blocks: memory(plan.ops as usize + 2),
             lent: memory(plan.bufs as usize),
             group: None,
@@ -965,6 +968,10 @@ impl Flow {
     /// A posted value comes once, before or after its post completes.
     fn posted(&mut self, value: u64) -> Result<(), Broken> {
         let serial = (value & 0xffff_ffff) as u32;
+        if let Some(at) = self.unread_posts.iter().position(|post| *post == serial) {
+            self.unread_posts.remove(at);
+            return Ok(());
+        }
         let post = |flight: &&mut Flight| flight.kind == Knob::q_post && flight.serial == serial;
         match self.flights.iter_mut().find(post) {
             // `len` counts what is still to come.
@@ -1030,8 +1037,11 @@ impl Flow {
         let wrong = || Err(broken(format!("{:?} gave {}", flight.kind, cqe.res)));
         let object = flight.object;
         if flight.kind == Knob::q_post && cqe.res >= 0 && flight.len != 0 {
-            // The value is queued before its post completes, so it was read already.
-            return Err(broken("a post completed without its value".into()));
+            // A deferred ring takes the value by its task work, any other had it already.
+            if kernel(|kernel| kernel.rings[0].mode) != Backing::Deferred {
+                return Err(broken("a post completed without its value".into()));
+            }
+            self.unread_posts.push(flight.serial);
         }
         if let Some(bid) = cqe.buffer() {
             self.buffer_back(flight, cqe, bid as usize)?;
@@ -1314,6 +1324,9 @@ impl Flow {
                     flight.user
                 )));
             }
+        }
+        if !self.unread_posts.is_empty() {
+            return Err(broken("a posted value never came".into()));
         }
         if self.queue.in_flight() != self.flights.len() {
             let (has, live) = (self.queue.in_flight(), self.flights.len());
