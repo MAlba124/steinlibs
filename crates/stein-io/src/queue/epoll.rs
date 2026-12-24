@@ -11,6 +11,8 @@
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::time::{Duration, Instant};
 
+#[cfg(all(test, sim))]
+use crate::sim::shim::{os as libc, rx as rustix};
 use rustix::event::epoll;
 use rustix::io::Errno;
 
@@ -182,6 +184,8 @@ impl Poll {
 pub(crate) mod fds {
     use std::os::fd::{BorrowedFd, OwnedFd};
 
+    #[cfg(all(test, sim))]
+    use crate::sim::shim::rx as rustix;
     use rustix::event::{EventfdFlags, eventfd};
     use rustix::io::Errno;
     use rustix::pipe::PipeFlags;
@@ -244,6 +248,8 @@ pub(super) mod sys {
 
     use crate::queue::Mem;
     use crate::queue::ready::sys::{path, retry};
+    #[cfg(all(test, sim))]
+    use crate::sim::shim::os as libc;
 
     // SAFETY for every call below: as in `ready::sys`, integers, raw fd numbers, memory
     // within a `Mem`'s length vouched for by its maker, or locals that outlive the call.
@@ -270,6 +276,10 @@ pub(super) mod sys {
     /// `RWF_NOWAIT`. `EOPNOTSUPP` for a file without a non-blocking path.
     #[cfg(target_os = "linux")]
     pub(in crate::queue) fn nowait(fd: RawFd, m: Mem, at: u64, write: bool) -> i32 {
+        #[cfg(all(test, sim))]
+        if crate::sim::active() {
+            return crate::sim::shim::nowait(fd, m, at, write);
+        }
         let iov = libc::iovec {
             iov_base: m.ptr().cast(),
             iov_len: m.len(),
@@ -324,6 +334,10 @@ pub(super) mod sys {
         mode: Mode,
         resolve: ResolveFlags,
     ) -> i32 {
+        #[cfg(all(test, sim))]
+        if crate::sim::active() {
+            return crate::sim::shim::open(dir, p, flags.bits());
+        }
         let how = OpenHow {
             flags: crate::queue::wide_open(flags).bits() as u64,
             mode: mode.bits() as u64,

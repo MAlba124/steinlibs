@@ -628,6 +628,18 @@ impl Io {
         Ok(self.done.len())
     }
 
+    /// Completions not taken yet, for the simulation's count of what a cancel leaves.
+    #[cfg(all(test, sim))]
+    pub(crate) fn queued(&self) -> &VecDeque<Completion> {
+        &self.done
+    }
+
+    /// Queue slots free for a push, for the simulation.
+    #[cfg(all(test, sim))]
+    pub(crate) fn room(&mut self) -> usize {
+        self.q.room()
+    }
+
     fn harvest(&mut self) {
         // Handlers may submit and finish more. This loop takes those in order, no nested harvest.
         if self.harvesting {

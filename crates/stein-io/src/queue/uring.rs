@@ -3,8 +3,12 @@
 use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
 use std::time::Duration;
 
+#[cfg(all(test, sim))]
+use crate::sim::shim::IoUring;
+#[cfg(not(all(test, sim)))]
+use io_uring::IoUring;
 use io_uring::types::{Fixed, SubmitArgs, Timespec};
-use io_uring::{IoUring, opcode, squeue, types};
+use io_uring::{opcode, squeue, types};
 use rustix::fs::{Mode, OFlags, ResolveFlags};
 use rustix::io::Errno;
 use rustix::net::SocketAddrAny;

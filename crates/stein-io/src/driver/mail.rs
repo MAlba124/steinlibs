@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
 use crate::queue::fds;
+#[cfg(all(test, sim))]
+use crate::sim::shim::rx as rustix;
 
 /// Handle to send to another thread. Owns its fd, so it may outlive the target.
 #[derive(Debug)]

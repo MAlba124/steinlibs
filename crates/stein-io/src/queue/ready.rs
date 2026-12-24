@@ -1108,6 +1108,8 @@ pub(super) mod sys {
     use rustix::net::addr::SocketAddrStorage;
 
     use super::super::Mem;
+    #[cfg(all(test, sim))]
+    use crate::sim::shim::os as libc;
 
     // The 64-bit offset calls, so a 32-bit `off_t` never cuts an offset or length, a file
     // past 2 GiB opens and its stat does not fail with `EOVERFLOW`.

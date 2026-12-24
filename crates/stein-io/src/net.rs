@@ -3,6 +3,8 @@
 use std::net::SocketAddr;
 use std::os::fd::{AsFd, OwnedFd};
 
+#[cfg(all(test, sim))]
+use crate::sim::shim::rx as rustix;
 use rustix::io::Errno;
 use rustix::net::{self, AddressFamily, SocketAddrAny, SocketAddrUnix, SocketType};
 

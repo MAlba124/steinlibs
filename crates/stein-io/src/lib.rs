@@ -18,6 +18,8 @@ pub mod net;
 pub mod op;
 mod pinned;
 pub mod queue;
+#[cfg(all(test, sim))]
+mod sim;
 #[cfg(feature = "driver")]
 pub mod whole;
 

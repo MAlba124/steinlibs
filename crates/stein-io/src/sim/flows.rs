@@ -1,0 +1,1343 @@
+//! A program on the bare queue, and what it must see.
+
+use std::os::fd::{FromRawFd, OwnedFd};
+use std::time::Duration;
+
+use super::kernel::{Object, Owner, Span, note};
+use super::ledger::{Ledger, Sent, message};
+use super::mix::{Backing, Knob, Plan, Step};
+use super::rng::Rng;
+use super::sock::{Phase, peer_of};
+use super::{Broken, broken, check, kernel};
+use crate::error::IoError;
+use crate::msg;
+use crate::queue::{
+    self, Backend, Cqe, Fd, Group, Key, Mem, Op, Owned, POSITION, Queue, Setup, Want,
+};
+use rustix::fs::{Mode, OFlags};
+
+const BLOCK: usize = 512;
+/// Entries of the provided ring.
+const RING: u16 = 8;
+const NAMES: [&[u8]; 5] = [b"f0\0", b"f1\0", b"f2\0", b"f3\0", b"f4\0"];
+
+/// One operation the queue took and has not ended.
+#[derive(Clone)]
+struct Flight {
+    user: u64,
+    key: Key,
+    kind: Knob,
+    op: Op,
+    fd: i32,
+    object: Object,
+    /// The block of memory it has, and its bytes in use.
+    block: Option<usize>,
+    len: u32,
+    serial: u32,
+    /// The kernel's clock when it was pushed.
+    since: u64,
+    cancelled: bool,
+    multi: bool,
+    /// Shared by the members of a chain, zero for none.
+    chain: u32,
+    /// Every event a repeating poll has told of.
+    told: u32,
+}
+
+/// The program and its model.
+struct Flow {
+    queue: Queue,
+    ring: bool,
+    rng: Rng,
+    ledger: Ledger,
+    flights: Vec<Flight>,
+    /// Memory for operations, `true` while the program holds it.
+    blocks: Vec<(Box<[u8; BLOCK]>, bool)>,
+    /// Buffers for the provided ring, `true` as above.
+    lent: Vec<(Box<[u8; BLOCK]>, bool)>,
+    group: Option<Group>,
+    /// Descriptors the program may use.
+    fds: Vec<i32>,
+    most_fds: usize,
+    users: u64,
+    /// The next push is linked to the one after it.
+    linking: bool,
+    /// The chain the next push joins, zero for none.
+    open: u32,
+    chains: u32,
+    /// Chains a member of which failed.
+    failed: Vec<u32>,
+    /// Chains with a close that failed, which breaks one only from its front.
+    unsure: Vec<u32>,
+}
+
+fn block_span(block: &[u8; BLOCK]) -> Span {
+    Span {
+        at: block.as_ptr() as usize,
+        len: BLOCK,
+    }
+}
+
+pub(super) fn run(plan: &Plan) -> Result<(), Broken> {
+    let mut flow = Flow::new(plan)?;
+    for (at, step) in plan.steps.iter().enumerate() {
+        kernel(|kernel| {
+            kernel.rng = Rng::new(step.seed);
+            note!(kernel, "{at:3} {:?}", step.kind);
+        });
+        flow.rng = Rng::new(step.seed ^ 0x5eed);
+        flow.step(*step)?;
+        check()?;
+    }
+    flow.end(plan)
+}
+
+/// `Again` and the like are what a kernel short of memory says, nothing else is fine.
+fn tolerate(result: Result<(), IoError>) -> Result<(), Broken> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(IoError::Kernel(errno))
+            if [libc::EAGAIN, libc::EBUSY].contains(&errno.raw_os_error()) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(broken(format!("the queue failed, {error}"))),
+    }
+}
+
+impl Flow {
+    fn new(plan: &Plan) -> Result<Flow, Broken> {
+        let mut rng = Rng::new(plan.seed ^ 0xf10e);
+        let want = match plan.backing {
+            // A kernel without a ring falls back by itself.
+            Backing::Epoll if rng.chance(500) => Want::Any,
+            Backing::Epoll => Want::Epoll,
+            _ => Want::Uring,
+        };
+        let setup = Setup {
+            single_issuer: plan.backing == Backing::Deferred || rng.chance(500),
+            fixed_buffers: 4,
+            punt_reads: rng.chance(200),
+            ..Setup::new(want)
+        };
+        let store = Owned::with_rings(plan.ops as usize, 64, 4);
+        let queue = match Queue::new(store, setup) {
+            Ok(queue) => queue,
+            Err(refused) => return Err(broken(format!("no queue, {}", refused.error))),
+        };
+        let memory = |count: usize| -> Vec<_> {
+            (0..count).map(|_| (Box::new([0u8; BLOCK]), true)).collect()
+        };
+        let mut flow = Flow {
+            ring: queue.backend() == Backend::Uring,
+            queue,
+            rng,
+            ledger: Ledger::default(),
+            flights: Vec::new(),
+            blocks: memory(plan.ops as usize + 2),
+            lent: memory(plan.bufs as usize),
+            group: None,
+            fds: Vec::new(),
+            most_fds: plan.fds as usize,
+            users: 0,
+            linking: false,
+            open: 0,
+            chains: 0,
+            failed: Vec::new(),
+            unsure: Vec::new(),
+        };
+        kernel(|kernel| {
+            for (block, _) in flow.blocks.iter().chain(&flow.lent) {
+                kernel.hold(block_span(block));
+            }
+            kernel.add_node(b"f0", false, 300);
+            kernel.add_node(b"f1", false, 40);
+        });
+        if let Ok(group) = flow.queue.add_ring(RING) {
+            flow.group = Some(group);
+            flow.provide();
+        }
+        for _ in 0..plan.fds {
+            flow.new_fd();
+        }
+        Ok(flow)
+    }
+
+    /// Another descriptor of the program's own.
+    fn new_fd(&mut self) {
+        let pick = self.rng.below(13);
+        let fd = kernel(|kernel| {
+            let blocking = kernel.rng.chance(200);
+            let object = match pick {
+                0..=5 => Object::Stream(kernel.add_stream(Phase::Open)),
+                6 | 7 => Object::Listener(kernel.add_listener()),
+                8 | 9 => Object::Dgram(kernel.add_dgram(Some(peer_of(200)))),
+                10 => Object::PipeRead(kernel.add_pipe(true, false)),
+                11 => Object::Dir,
+                _ => Object::PipeWrite(kernel.add_pipe(false, true)),
+            };
+            kernel.give(object, !blocking)
+        });
+        self.fds.push(fd);
+    }
+
+    fn object(&self, fd: i32) -> Object {
+        kernel(|kernel| kernel.object_of(fd)).expect("the program keeps its descriptors open")
+    }
+
+    /// A descriptor of the right kind that no operation outside the open chain uses the
+    /// same way. The queue promises no order between two of them.
+    fn pick_fd(&mut self, write: bool, fits: impl Fn(Object) -> bool) -> Option<(i32, Object)> {
+        let count = self.fds.len();
+        let skip = self.rng.below(count as u32) as usize;
+        for turn in 0..count {
+            let fd = self.fds[(skip + turn) % count];
+            let object = self.object(fd);
+            let busy = self.flights.iter().any(|flight| {
+                let joined = self.open != 0 && flight.chain == self.open;
+                flight.fd == fd && flight.multi | !joined && writes(flight.kind) == write
+            });
+            if fits(object) && !busy {
+                return Some((fd, object));
+            }
+        }
+        None
+    }
+
+    /// Give a free block to an operation.
+    fn take_block(&mut self) -> Option<usize> {
+        let at = self.blocks.iter().position(|(_, held)| *held)?;
+        self.blocks[at].1 = false;
+        kernel(|kernel| kernel.unhold(block_span(&self.blocks[at].0)));
+        Some(at)
+    }
+
+    fn block_back(&mut self, at: usize) {
+        self.blocks[at].1 = true;
+        kernel(|kernel| kernel.hold(block_span(&self.blocks[at].0)));
+    }
+
+    fn mem(&mut self, block: usize, len: usize) -> Mem {
+        let at = self.blocks[block].0.as_mut_ptr();
+        // SAFETY: the block is the operation's until its last completion, which `flight_ended`
+        // waits for, and lives as long as the program.
+        unsafe { Mem::raw(at, len) }
+    }
+
+    /// Offer every buffer the program holds to the group.
+    fn provide(&mut self) {
+        let Some(group) = self.group else { return };
+        for bid in 0..self.lent.len() {
+            if !self.lent[bid].1 {
+                continue;
+            }
+            let at = self.lent[bid].0.as_mut_ptr();
+            kernel(|kernel| kernel.unhold(block_span(&self.lent[bid].0)));
+            // SAFETY: as in `mem`, the buffer's until a completion hands it back.
+            let mem = unsafe { Mem::raw(at, 160 + BLOCK / 4) };
+            if self.queue.provide(group, bid as u16, mem).is_err() {
+                return kernel(|kernel| kernel.hold(block_span(&self.lent[bid].0)));
+            }
+            self.lent[bid].1 = false;
+        }
+    }
+
+    // Steps.
+
+    fn step(&mut self, step: Step) -> Result<(), Broken> {
+        match step.kind {
+            Knob::q_link => self.link(),
+            Knob::q_cancel => self.cancel(),
+            Knob::q_stale => self.stale_cancel()?,
+            Knob::q_submit => {
+                self.chain_ends();
+                tolerate(self.queue.submit())?;
+            }
+            Knob::q_tick => self.tick()?,
+            Knob::q_reap => self.reap()?,
+            Knob::q_provide => self.provide(),
+            Knob::q_group => self.swap_group(),
+            Knob::q_world => {
+                kernel(|kernel| {
+                    for _ in 0..1 + kernel.rng.below(4) {
+                        kernel.world_moves();
+                    }
+                });
+                if self.fds.len() < self.most_fds {
+                    self.new_fd();
+                }
+            }
+            Knob::q_settle => self.settle()?,
+            Knob::q_close => self.close(),
+            kind => self.push(kind)?,
+        }
+        Ok(())
+    }
+
+    fn link(&mut self) {
+        self.queue.link();
+        self.linking = true;
+    }
+
+    /// A submit, a tick or a refused push ends the chain.
+    fn chain_ends(&mut self) {
+        (self.linking, self.open) = (false, 0);
+    }
+
+    fn tick(&mut self) -> Result<(), Broken> {
+        self.chain_ends();
+        let timeout = match self.rng.below(4) {
+            0 => Duration::ZERO,
+            1 => Duration::from_micros(300),
+            2 => Duration::from_millis(5),
+            _ => Duration::from_millis(80),
+        };
+        tolerate(self.queue.tick(Some(timeout)))
+    }
+
+    fn cancel(&mut self) {
+        if self.flights.is_empty() {
+            return;
+        }
+        let at = self.rng.below(self.flights.len() as u32) as usize;
+        let key = self.flights[at].key;
+        let asked = self.queue.cancel(key);
+        self.flights[at].cancelled |= asked;
+    }
+
+    /// A key whose operation ended names nothing.
+    fn stale_cancel(&mut self) -> Result<(), Broken> {
+        let slot = self.rng.below(16);
+        let live = |flight: &Flight| flight.key.slot() == slot;
+        let generation = match self.flights.iter().find(|flight| live(flight)) {
+            Some(flight) => flight.key.generation().wrapping_sub(1),
+            None => 7_000,
+        };
+        let stale = Key(u64::from(generation) << 32 | u64::from(slot));
+        match self.queue.cancel(stale) {
+            true => Err(broken(format!(
+                "cancel of stale key {:#x} found something",
+                stale.0
+            ))),
+            false => Ok(()),
+        }
+    }
+
+    /// Remove the group, or make the next one.
+    fn swap_group(&mut self) {
+        match self.group.take() {
+            Some(group) => {
+                if self.queue.remove_group(group).is_err() {
+                    kernel(|kernel| kernel.fail("a live group could not be removed".into()));
+                }
+                self.group_ended();
+            }
+            None => {
+                self.group_ended();
+                let lent = self.lent.iter().any(|(_, held)| !held);
+                if !lent && let Ok(group) = self.queue.add_ring(RING) {
+                    self.group = Some(group);
+                    self.provide();
+                }
+            }
+        }
+    }
+
+    /// Without a group and an operation on one, its buffers are the program's again.
+    fn group_ended(&mut self) {
+        let takes = |flight: &Flight| matches!(flight.kind, Knob::q_recv_multi | Knob::q_recv_msg);
+        if self.group.is_some() || self.flights.iter().any(takes) {
+            return;
+        }
+        for (buffer, held) in self.lent.iter_mut().filter(|(_, held)| !held) {
+            *held = true;
+            kernel(|kernel| kernel.hold(block_span(buffer)));
+        }
+    }
+
+    fn close(&mut self) {
+        let count = self.fds.len() as u32;
+        if count == 0 {
+            return;
+        }
+        let at = self.rng.below(count) as usize;
+        let fd = self.fds[at];
+        // A close behind a chain waits for it, so the chain may still use the number.
+        let blocked = self.flights.iter().any(|flight| {
+            let before = self.ring && self.open != 0 && flight.chain == self.open;
+            names(&flight.op).contains(&fd) && !before
+        });
+        if blocked {
+            return;
+        }
+        let object = self.object(fd);
+        kernel(|kernel| kernel.set_owner(fd, Owner::Closing));
+        self.users += 1;
+        let user = self.users;
+        // SAFETY: the program's own number, not used after.
+        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+        match self.queue.close(owned, user) {
+            Ok(key) => {
+                self.fds.swap_remove(at);
+                let op = Op::Nop;
+                self.took(user, key, Knob::q_close, op, fd, object, None, 0, 0);
+            }
+            Err(refused) => {
+                let _ = std::os::fd::IntoRawFd::into_raw_fd(refused.fd);
+                kernel(|kernel| kernel.set_owner(fd, Owner::Program));
+                self.chain_ends();
+            }
+        }
+    }
+
+    /// Record a push the queue took.
+    #[allow(clippy::too_many_arguments)]
+    fn took(
+        &mut self,
+        user: u64,
+        key: Key,
+        kind: Knob,
+        op: Op,
+        fd: i32,
+        object: Object,
+        block: Option<usize>,
+        len: u32,
+        serial: u32,
+    ) {
+        let link = core::mem::take(&mut self.linking);
+        if link && self.open == 0 {
+            self.chains += 1;
+        }
+        let chain = match (link, self.open) {
+            (true, 0) => self.chains,
+            (_, open) => open,
+        };
+        self.open = if link { chain } else { 0 };
+        self.flights.push(Flight {
+            user,
+            key,
+            kind,
+            op,
+            fd,
+            object,
+            block,
+            len,
+            serial,
+            since: kernel(|kernel| kernel.now),
+            cancelled: false,
+            multi: multi(kind),
+            chain,
+            told: 0,
+        });
+    }
+
+    /// Push an operation of `kind` if there is something to push it on.
+    fn push(&mut self, kind: Knob) -> Result<(), Broken> {
+        let chained = self.linking || self.open != 0;
+        if chained && multi(kind) {
+            return Ok(());
+        }
+        let Some((fd, object)) = self.target(kind) else {
+            return Ok(());
+        };
+        let len = self.rng.between(1, 300);
+        let block = match needs_block(kind) {
+            true => match self.take_block() {
+                Some(block) => Some(block),
+                None => return Ok(()),
+            },
+            false => None,
+        };
+        let serial = self.ledger.next_send();
+        let Some(op) = self.build(kind, fd, object, block, len, serial) else {
+            if let Some(block) = block {
+                self.block_back(block);
+            }
+            return Ok(());
+        };
+        self.users += 1;
+        let user = self.users;
+        let since = kernel(|kernel| kernel.now);
+        let apart = kind == Knob::q_apart;
+        let pushed = match kind {
+            Knob::q_send_msg => {
+                let control = [16u8, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0];
+                self.queue.push_control(op, &control, user)
+            }
+            _ if apart => self.queue.push_apart(op, user),
+            Knob::q_read if self.rng.chance(150) => self.queue.push_nowait(op, user),
+            _ if self.rng.chance(150) => self.queue.push_punted(op, user),
+            _ => self.queue.push(op, user),
+        };
+        match pushed {
+            Ok(key) if apart => {
+                // It joins no chain and leaves the pending link to the next push.
+                let before = (self.linking, self.open);
+                (self.linking, self.open) = (false, 0);
+                self.took(user, key, kind, op, fd, object, block, len, serial);
+                (self.linking, self.open) = before;
+            }
+            Ok(key) => self.took(user, key, kind, op, fd, object, block, len, serial),
+            Err(error) => {
+                if let Some(block) = block {
+                    self.block_back(block);
+                }
+                if !apart {
+                    self.chain_ends();
+                }
+                let full = matches!(error, IoError::OpsFull);
+                if full && self.flights.len() < self.queue.in_flight() {
+                    return Err(broken("the queue is full of operations that ended".into()));
+                }
+                if !full {
+                    return tolerate(Err(error));
+                }
+            }
+        }
+        if let Some(last) = self.flights.last_mut()
+            && last.user == user
+        {
+            last.since = since;
+        }
+        Ok(())
+    }
+
+    /// What an operation of this kind works on, a number of -1 for nothing.
+    fn target(&mut self, kind: Knob) -> Option<(i32, Object)> {
+        let stream = |object: Object| matches!(object, Object::Stream(_));
+        let dgram = |object: Object| matches!(object, Object::Dgram(_));
+        let file = |append: bool| move |object: Object| matches!(object, Object::File { append: old, .. } if old == append);
+        match kind {
+            Knob::q_recv | Knob::q_recv_multi | Knob::q_recv_msg => {
+                self.pick_fd(false, |object| stream(object) || dgram(object))
+            }
+            Knob::q_recv_all => self.pick_fd(false, stream),
+            Knob::q_recv_from => self.pick_fd(false, dgram),
+            Knob::q_send => self.pick_fd(true, stream),
+            Knob::q_send_msg => self.pick_fd(true, |object| stream(object) || dgram(object)),
+            Knob::q_send_to => self.pick_fd(true, dgram),
+            Knob::q_accept | Knob::q_accept_multi => {
+                self.pick_fd(false, |object| matches!(object, Object::Listener(_)))
+            }
+            Knob::q_read_stream => self.pick_fd(false, |object| {
+                matches!(object, Object::PipeRead(_) | Object::Stream(_))
+            }),
+            Knob::q_poll | Knob::q_poll_multi => {
+                let count = self.fds.len() as u32;
+                let fd = *self.fds.get(self.rng.below(count) as usize)?;
+                Some((fd, self.object(fd)))
+            }
+            Knob::q_read | Knob::q_write | Knob::q_fsync => self.pick_file(file(false)),
+            Knob::q_append => self.pick_fd(true, file(true)),
+            Knob::q_sockopt => self.pick_fd(true, stream),
+            Knob::q_splice => self.pick_fd(true, |object| matches!(object, Object::PipeWrite(_))),
+            _ => Some((-1, Object::Dir)),
+        }
+    }
+
+    fn pick_file(&mut self, fits: impl Fn(Object) -> bool) -> Option<(i32, Object)> {
+        let files: Vec<i32> = self
+            .fds
+            .iter()
+            .copied()
+            .filter(|fd| fits(self.object(*fd)))
+            .collect();
+        let fd = *files.get(self.rng.below(files.len() as u32) as usize)?;
+        Some((fd, self.object(fd)))
+    }
+
+    fn build(
+        &mut self,
+        kind: Knob,
+        raw: i32,
+        object: Object,
+        block: Option<usize>,
+        len: u32,
+        serial: u32,
+    ) -> Option<Op> {
+        let fd = Fd::Raw(raw);
+        let mem = match block {
+            Some(block) => self.mem(block, len as usize),
+            None => Mem::EMPTY,
+        };
+        let to = peer_of(self.rng.below(50));
+        Some(match kind {
+            Knob::q_recv => Op::Recv { fd, mem },
+            Knob::q_recv_all => Op::RecvAll { fd, mem },
+            Knob::q_recv_from => Op::RecvFrom { fd, mem },
+            Knob::q_recv_multi => Op::RecvMulti {
+                fd,
+                group: self.group?,
+            },
+            Knob::q_recv_msg => Op::RecvMsgMulti {
+                fd,
+                group: self.group?,
+                name: serial.is_multiple_of(2),
+                control: 16,
+            },
+            Knob::q_send | Knob::q_send_to | Knob::q_send_msg | Knob::q_append => {
+                self.fill(block?, &message(serial, len as usize));
+                match kind {
+                    Knob::q_send => Op::Send { fd, mem },
+                    Knob::q_send_to => Op::SendTo { fd, mem, to },
+                    Knob::q_append => Op::Write {
+                        fd,
+                        mem,
+                        at: POSITION,
+                    },
+                    _ => Op::SendMsg {
+                        fd,
+                        mem,
+                        control: Mem::EMPTY,
+                        to: None,
+                    },
+                }
+            }
+            Knob::q_accept => Op::Accept { fd, multi: false },
+            Knob::q_accept_multi => Op::Accept { fd, multi: true },
+            Knob::q_poll | Knob::q_poll_multi => Op::Poll {
+                fd,
+                events: match self.rng.below(3) {
+                    0 => libc::POLLIN as u32,
+                    1 => libc::POLLOUT as u32,
+                    _ => (libc::POLLIN | libc::POLLOUT) as u32,
+                },
+                multi: kind == Knob::q_poll_multi,
+            },
+            Knob::q_read_stream => Op::Read {
+                fd,
+                mem,
+                at: if self.rng.chance(500) { POSITION } else { 0 },
+            },
+            Knob::q_read => Op::Read {
+                fd,
+                mem,
+                at: u64::from(self.rng.below(600)),
+            },
+            Knob::q_write => {
+                let at = u64::from(self.rng.below(600));
+                let Object::File { node, .. } = object else {
+                    return None;
+                };
+                let bytes = at..at + u64::from(len);
+                let bytes: Vec<u8> = bytes.map(|at| super::files::file_byte(node, at)).collect();
+                self.fill(block?, &bytes);
+                Op::Write { fd, mem, at }
+            }
+            Knob::q_fsync => self.build_file(fd, len),
+            Knob::q_sockopt => Op::SetSockOpt {
+                fd,
+                level: libc::SOL_SOCKET as u32,
+                name: libc::SO_KEEPALIVE as u32,
+                value: mem.part(0, 4),
+            },
+            Knob::q_timeout => Op::Timeout {
+                after: Duration::from_micros(u64::from(self.rng.below(20_000))),
+            },
+            Knob::q_splice => self.build_splice(fd, len)?,
+            Knob::q_statx | Knob::q_open | Knob::q_path => return self.build_path(kind, block?),
+            Knob::q_post if self.ring => Op::Post {
+                ring: std::os::fd::AsRawFd::as_raw_fd(&self.queue.as_fd()),
+                value: 1 << 62 | u64::from(serial),
+            },
+            Knob::q_post => return None,
+            _ => Op::Nop,
+        })
+    }
+
+    /// What a file takes besides bytes.
+    fn build_file(&mut self, fd: Fd, len: u32) -> Op {
+        match self.rng.below(5) {
+            0 => Op::Fallocate {
+                fd,
+                at: 0,
+                len: u64::from(len) * 2,
+            },
+            1 => Op::Truncate {
+                fd,
+                len: u64::from(len) * 2,
+            },
+            2 => Op::Fadvise {
+                fd,
+                at: 0,
+                len: 0,
+                advice: 3,
+            },
+            data => Op::Fsync {
+                fd,
+                data_only: data == 3,
+            },
+        }
+    }
+
+    /// From a file at an offset, which never waits.
+    fn build_splice(&mut self, to: Fd, len: u32) -> Option<Op> {
+        let (from, _) = self.pick_file(|object| matches!(object, Object::File { .. }))?;
+        Some(Op::Splice {
+            from: Fd::Raw(from),
+            at: u64::from(self.rng.below(200)),
+            to,
+            len,
+        })
+    }
+
+    fn build_path(&mut self, kind: Knob, block: usize) -> Option<Op> {
+        let first = NAMES[self.rng.below(NAMES.len() as u32) as usize];
+        let second = NAMES[self.rng.below(NAMES.len() as u32) as usize];
+        self.fill(block, &[first, second].concat());
+        let whole = self.mem(block, BLOCK);
+        let path = whole.part(0, first.len());
+        let mode = Mode::from_raw_mode(0o644);
+        let known = self.pick_file(|object| object == Object::Dir);
+        let dir = known.map_or(queue::CWD, |(fd, _)| fd);
+        Some(match kind {
+            Knob::q_statx => Op::Statx {
+                dir,
+                path,
+                out: whole.part(256, queue::STATX_LEN),
+                follow: true,
+            },
+            Knob::q_open => {
+                let flags = match self.rng.below(4) {
+                    0 => OFlags::WRONLY | OFlags::CREATE | OFlags::APPEND,
+                    1 => OFlags::RDONLY,
+                    _ => OFlags::RDWR | OFlags::CREATE,
+                };
+                match self.rng.chance(300) {
+                    true => Op::Open2 {
+                        dir,
+                        path,
+                        flags,
+                        mode,
+                        resolve: queue::ResolveFlags::BENEATH,
+                    },
+                    false => Op::Open {
+                        dir,
+                        path,
+                        flags,
+                        mode,
+                    },
+                }
+            }
+            _ => match self.rng.below(3) {
+                0 => Op::Rename {
+                    from_dir: dir,
+                    from: path,
+                    to_dir: queue::CWD,
+                    to: whole.part(first.len(), second.len()),
+                },
+                1 => Op::Unlink {
+                    dir,
+                    path,
+                    rmdir: self.rng.chance(200),
+                },
+                _ => Op::Mkdir { dir, path, mode },
+            },
+        })
+    }
+
+    fn fill(&mut self, block: usize, bytes: &[u8]) {
+        self.blocks[block].0[..bytes.len()].copy_from_slice(bytes);
+    }
+
+    // Completions.
+
+    fn reap(&mut self) -> Result<(), Broken> {
+        let mut out = [Cqe::EMPTY; 16];
+        let lazy = kernel(|kernel| kernel.strikes(Knob::lazy));
+        let most = if lazy {
+            1 + self.rng.below(4) as usize
+        } else {
+            16
+        };
+        loop {
+            let count = self.queue.reap(&mut out[..most]);
+            for cqe in &out[..count] {
+                self.complete(cqe)?;
+            }
+            if count == 0 || lazy {
+                return Ok(());
+            }
+        }
+    }
+
+    fn complete(&mut self, cqe: &Cqe) -> Result<(), Broken> {
+        kernel(|kernel| {
+            let flight = self.flights.iter().find(|flight| flight.user == cqe.user);
+            let kind = flight.map(|flight| flight.kind);
+            let (user, res, flags) = (cqe.user, cqe.res, cqe.flags);
+            note!(
+                kernel,
+                "   <- user {user} {kind:?} res {res} flags {flags:#x}"
+            );
+        });
+        if cqe.is_posted() {
+            return self.posted(cqe.user);
+        }
+        let Some(at) = self
+            .flights
+            .iter()
+            .position(|flight| flight.user == cqe.user)
+        else {
+            return Err(broken(format!(
+                "a completion of {}, which is not in flight",
+                cqe.user
+            )));
+        };
+        let flight = self.flights[at].clone();
+        if cqe.more() && !flight.multi {
+            return Err(broken(format!("{:?} is not a multishot", flight.kind)));
+        }
+        if cqe.more() && cqe.res < 0 {
+            return Err(broken(format!("{:?} goes on after an error", flight.kind)));
+        }
+        if cqe.more() {
+            self.flights[at].told |= cqe.res as u32;
+        } else {
+            self.flights.remove(at);
+            self.chain_member_ended(&flight, cqe.res)?;
+        }
+        self.look_at(&flight, cqe)?;
+        if !cqe.more() {
+            if let Some(block) = flight.block {
+                self.block_back(block);
+            }
+            self.group_ended();
+        }
+        check()
+    }
+
+    /// A posted value comes once, before or after its post completes.
+    fn posted(&mut self, value: u64) -> Result<(), Broken> {
+        let serial = (value & 0xffff_ffff) as u32;
+        let post = |flight: &&mut Flight| flight.kind == Knob::q_post && flight.serial == serial;
+        match self.flights.iter_mut().find(post) {
+            // `len` counts what is still to come.
+            Some(flight) if flight.len != 0 => {
+                flight.len = 0;
+                Ok(())
+            }
+            _ => Err(broken(format!(
+                "value {value:#x} was not posted, or came twice"
+            ))),
+        }
+    }
+
+    /// A chain runs in order and stops at the first member that fails, and only there.
+    fn chain_member_ended(&mut self, flight: &Flight, res: i32) -> Result<(), Broken> {
+        let cancelled = res == -libc::ECANCELED;
+        if !self.ring || flight.chain == 0 {
+            return match cancelled && !flight.cancelled {
+                true => Err(broken(format!("{:?} was cancelled by nobody", flight.kind))),
+                false => Ok(()),
+            };
+        }
+        let earlier = |other: &Flight| other.chain == flight.chain && other.user < flight.user;
+        if self.flights.iter().any(earlier) {
+            return Err(broken(format!(
+                "{:?} ended before the chain got to it",
+                flight.kind
+            )));
+        }
+        let broke = self.failed.contains(&flight.chain);
+        if flight.kind == Knob::q_close && res < 0 {
+            self.unsure.push(flight.chain);
+        }
+        if flight.kind == Knob::q_close || self.unsure.contains(&flight.chain) {
+            return Ok(());
+        }
+        if broke && !cancelled {
+            return Err(broken(format!("{:?} ran in a broken chain", flight.kind)));
+        }
+        if cancelled && !broke && !flight.cancelled {
+            return Err(broken(format!(
+                "{:?} was cancelled in a sound chain",
+                flight.kind
+            )));
+        }
+        // The last push of a chain is not linked, so its result breaks nothing.
+        let exact = matches!(
+            flight.op,
+            Op::Send { .. }
+                | Op::RecvAll { .. }
+                | Op::Read { .. }
+                | Op::Write { .. }
+                | Op::Splice { .. }
+        );
+        if res < 0 || (exact && res as u32 != flight.len) {
+            self.failed.push(flight.chain);
+        }
+        Ok(())
+    }
+
+    /// Check a completion's result and bytes against what the operation asked.
+    fn look_at(&mut self, flight: &Flight, cqe: &Cqe) -> Result<(), Broken> {
+        let wrong = || Err(broken(format!("{:?} gave {}", flight.kind, cqe.res)));
+        let object = flight.object;
+        if flight.kind == Knob::q_post && cqe.res >= 0 && flight.len != 0 {
+            // The value is queued before its post completes, so it was read already.
+            return Err(broken("a post completed without its value".into()));
+        }
+        if let Some(bid) = cqe.buffer() {
+            self.buffer_back(flight, cqe, bid as usize)?;
+            return Ok(());
+        }
+        if matches!(flight.kind, Knob::q_send | Knob::q_send_msg) {
+            let sent = match Ledger::forgot_part(self.ring, -cqe.res) {
+                true => Sent::Perhaps,
+                false => Sent::Exactly(cqe.res.max(0) as u32),
+            };
+            let (serial, len) = (flight.serial, flight.len);
+            kernel(|kernel| self.ledger.sent(kernel, object, serial, len, sent));
+        }
+        if cqe.res < 0 {
+            if flight.kind == Knob::q_recv_all && Ledger::forgot_part(self.ring, -cqe.res) {
+                self.ledger.dropped_receive(object);
+            }
+            return match self.may_fail(flight, -cqe.res) {
+                true => Ok(()),
+                false => wrong(),
+            };
+        }
+        let count = cqe.res as u32;
+        match flight.kind {
+            Knob::q_recv | Knob::q_recv_all | Knob::q_read_stream | Knob::q_recv_from => {
+                if count > flight.len {
+                    return wrong();
+                }
+                let block = &self.blocks[flight.block.expect("a receive has memory")].0;
+                let bytes = &block[..count as usize];
+                kernel(|kernel| match object {
+                    Object::Dgram(index) => self.ledger.packet(kernel, index, bytes, cqe.addr),
+                    _ => self.ledger.delivered(kernel, object, bytes),
+                });
+                if count < flight.len && flight.kind == Knob::q_recv_all {
+                    let ended = kernel(|kernel| ended(kernel, object));
+                    if !ended && !flight.cancelled {
+                        return wrong();
+                    }
+                }
+            }
+            // An empty datagram ends a multishot without a buffer.
+            Knob::q_recv_multi => {
+                if let (0, Object::Dgram(index)) = (count, object) {
+                    kernel(|kernel| self.ledger.packet(kernel, index, &[], None));
+                }
+            }
+            Knob::q_send | Knob::q_send_msg | Knob::q_send_to if count > flight.len => {
+                return wrong();
+            }
+            Knob::q_accept | Knob::q_accept_multi => self.accepted(flight, cqe)?,
+            Knob::q_open => self.opened(cqe.res),
+            Knob::q_read => self.file_read(flight, count)?,
+            Knob::q_write => self.file_written(flight, count)?,
+            Knob::q_poll | Knob::q_poll_multi => {
+                let Op::Poll { events, .. } = flight.op else {
+                    return wrong();
+                };
+                if count == 0 || count & !(events | super::poll::ALWAYS) != 0 {
+                    return wrong();
+                }
+            }
+            Knob::q_timeout => return wrong(),
+            Knob::q_nop | Knob::q_apart | Knob::q_path | Knob::q_sockopt if count != 0 => {
+                return wrong();
+            }
+            _ => {}
+        }
+        check()
+    }
+
+    /// Errors the fake kernel gives for this kind, or that follow from a cancel or a chain.
+    fn may_fail(&self, flight: &Flight, errno: i32) -> bool {
+        if errno == libc::ECANCELED {
+            return true;
+        }
+        if errno == libc::EINTR {
+            return flight.cancelled;
+        }
+        // Adding to an epoll set takes memory, see epoll_ctl(2).
+        if errno == libc::ENOMEM && !self.ring {
+            return flight.fd >= 0;
+        }
+        match flight.kind {
+            Knob::q_timeout => {
+                let Op::Timeout { after } = flight.op else {
+                    return false;
+                };
+                let due = flight.since + after.as_nanos() as u64;
+                errno == libc::ETIME && kernel(|kernel| kernel.now >= due)
+            }
+            Knob::q_recv_multi | Knob::q_recv_msg if errno == libc::ENOBUFS => true,
+            // A group that is gone.
+            Knob::q_recv_multi | Knob::q_recv_msg if errno == libc::EINVAL => {
+                !self.ring && self.group.is_none()
+            }
+            Knob::q_recv
+            | Knob::q_recv_multi
+            | Knob::q_recv_all
+            | Knob::q_recv_msg
+            | Knob::q_read_stream => errno == libc::ECONNRESET,
+            Knob::q_send | Knob::q_send_msg => [libc::ECONNRESET, libc::EPIPE].contains(&errno),
+            Knob::q_accept | Knob::q_accept_multi => {
+                [libc::ECONNABORTED, libc::EMFILE].contains(&errno)
+            }
+            Knob::q_read | Knob::q_write | Knob::q_append | Knob::q_fsync | Knob::q_splice => {
+                [libc::EIO, libc::EAGAIN, libc::ENOSPC, libc::EBADF].contains(&errno)
+            }
+            Knob::q_open | Knob::q_path | Knob::q_statx => true,
+            Knob::q_close => errno == libc::EIO,
+            _ => false,
+        }
+    }
+
+    /// A completion handed a provided buffer back.
+    fn buffer_back(&mut self, flight: &Flight, cqe: &Cqe, bid: usize) -> Result<(), Broken> {
+        let lent = self.lent.get(bid).is_some_and(|(_, held)| !held);
+        if !lent || cqe.res < 0 {
+            return Err(broken(format!(
+                "buffer {bid} came back, which was not lent"
+            )));
+        }
+        self.lent[bid].1 = true;
+        kernel(|kernel| kernel.hold(block_span(&self.lent[bid].0)));
+        let bytes = &self.lent[bid].0[..cqe.res as usize];
+        let (payload, from) = match flight.op {
+            Op::RecvMsgMulti { name, .. } => {
+                let head = msg::OUT_LEN + if name { queue::ADDR_LEN } else { 0 } + 16;
+                let stated = msg::payload_len_at(bytes, head).unwrap_or(u32::MAX) as usize;
+                let Some(payload) = bytes.get(head..head + stated) else {
+                    return Err(broken(format!("a message states {stated} bytes")));
+                };
+                let from = queue::addr_of(&bytes[msg::OUT_LEN..]).filter(|_| name);
+                (payload, from)
+            }
+            _ => (bytes, None),
+        };
+        kernel(|kernel| match flight.object {
+            Object::Dgram(index) => self.ledger.packet(kernel, index, payload, from),
+            object => self.ledger.delivered(kernel, object, payload),
+        });
+        check()
+    }
+
+    fn accepted(&mut self, flight: &Flight, cqe: &Cqe) -> Result<(), Broken> {
+        let fd = cqe.res;
+        let peer = kernel(|kernel| {
+            kernel.set_owner(fd, Owner::Program);
+            match kernel.object_of(fd) {
+                Some(Object::Stream(index)) => Some(kernel.streams[index as usize].peer),
+                _ => None,
+            }
+        });
+        if peer.is_none() || (!flight.multi && cqe.addr != peer) {
+            let addr = cqe.addr;
+            return Err(broken(format!(
+                "accepted fd {fd} is {peer:?} and not {addr:?}"
+            )));
+        }
+        self.fds.push(fd);
+        Ok(())
+    }
+
+    fn opened(&mut self, fd: i32) {
+        kernel(|kernel| kernel.set_owner(fd, Owner::Program));
+        self.fds.push(fd);
+    }
+
+    fn file_read(&mut self, flight: &Flight, count: u32) -> Result<(), Broken> {
+        let (Op::Read { at, .. }, Object::File { node, .. }) = (flight.op, flight.object) else {
+            return Ok(());
+        };
+        let block = &self.blocks[flight.block.expect("a read has memory")].0;
+        let own = |(index, byte): (usize, &u8)| {
+            *byte == 0
+                || *byte == super::files::file_byte(node, at + index as u64)
+                || append_node(node)
+        };
+        let bytes = block.get(..count as usize).unwrap_or(&[]);
+        match count <= flight.len && bytes.iter().enumerate().all(own) {
+            true => Ok(()),
+            false => Err(broken(format!(
+                "{count} bytes read at {at} are not the file's"
+            ))),
+        }
+    }
+
+    fn file_written(&mut self, flight: &Flight, count: u32) -> Result<(), Broken> {
+        let (Op::Write { at, .. }, Object::File { node, .. }) = (flight.op, flight.object) else {
+            return Ok(());
+        };
+        let there = kernel(|kernel| {
+            let node = &kernel.nodes[node as usize];
+            node.cut || node.bytes.len() as u64 >= at + u64::from(count)
+        });
+        match there && count <= flight.len {
+            true => Ok(()),
+            false => Err(broken(format!(
+                "{count} bytes written at {at} are not there"
+            ))),
+        }
+    }
+
+    // Ends.
+
+    /// Let the kernel finish what it can. What stays in flight must have a reason to.
+    fn settle(&mut self) -> Result<(), Broken> {
+        kernel(|kernel| kernel.calm = true);
+        self.chain_ends();
+        let mut quiet = 0;
+        for _ in 0..200 {
+            let before = self.flights.len();
+            tolerate(self.queue.tick(Some(Duration::ZERO)))?;
+            let mut out = [Cqe::EMPTY; 16];
+            let count = self.queue.reap(&mut out);
+            for cqe in &out[..count] {
+                self.complete(cqe)?;
+            }
+            let more = kernel(|kernel| kernel.rings.iter().any(super::ring::Ring::has_news));
+            let idle = !more && count == 0 && before == self.flights.len();
+            quiet = if idle { quiet + 1 } else { 0 };
+            if quiet > 5 {
+                break;
+            }
+        }
+        for at in 0..self.flights.len() {
+            if kernel(|kernel| kernel.slow()) {
+                break;
+            }
+            let flight = self.flights[at].clone();
+            let earlier = |other: &Flight| other.chain == flight.chain && other.user < flight.user;
+            if self.ring && flight.chain != 0 && self.flights.iter().any(earlier) {
+                continue;
+            }
+            if !self.may_wait(&flight) {
+                let kind = flight.kind;
+                return Err(broken(format!(
+                    "{kind:?} user {} waits for nothing",
+                    flight.user
+                )));
+            }
+        }
+        if self.queue.in_flight() != self.flights.len() {
+            let (has, live) = (self.queue.in_flight(), self.flights.len());
+            return Err(broken(format!(
+                "the queue counts {has} in flight, {live} are"
+            )));
+        }
+        kernel(|kernel| kernel.calm = false);
+        check()
+    }
+
+    /// Whether the descriptor or the clock gives an operation nothing yet.
+    fn may_wait(&self, flight: &Flight) -> bool {
+        if flight.cancelled {
+            return false;
+        }
+        let ready = kernel(|kernel| match kernel.desc_of(flight.fd) {
+            Some(desc) => kernel.readiness(desc),
+            None => 0,
+        });
+        let (read, write) = (libc::POLLIN as u32, libc::POLLOUT as u32);
+        match flight.op {
+            // The ring's clock starts when the kernel takes it.
+            Op::Timeout { .. } if self.ring => kernel(|kernel| kernel.timers() > 0),
+            Op::Timeout { after } => {
+                // The deadline is taken from the clock and armed a little later.
+                let late = flight.since + after.as_nanos() as u64 + 1_000_000;
+                kernel(|kernel| kernel.now < late && kernel.timers() > 0)
+            }
+            // It goes on, and must have told of all that holds now.
+            Op::Poll {
+                multi: true,
+                events,
+                ..
+            } => ready & (events | super::poll::ALWAYS) & !flight.told == 0,
+            Op::Poll { events, .. } => ready & (events | super::poll::ALWAYS) == 0,
+            Op::Recv { .. }
+            | Op::RecvAll { .. }
+            | Op::RecvFrom { .. }
+            | Op::RecvMulti { .. }
+            | Op::RecvMsgMulti { .. }
+            | Op::Accept { .. }
+            | Op::Read {
+                at: 0 | POSITION, ..
+            } => ready & (read | super::poll::ALWAYS) == 0,
+            Op::Send { .. } | Op::SendTo { .. } | Op::SendMsg { .. } | Op::Splice { .. } => {
+                ready & (write | super::poll::ALWAYS) == 0
+            }
+            _ => false,
+        }
+    }
+
+    fn end(mut self, plan: &Plan) -> Result<(), Broken> {
+        kernel(|kernel| {
+            kernel.rng = Rng::new(plan.seed ^ 0xe4d);
+            note!(kernel, "end, quiet {}", plan.quiet_end);
+        });
+        if plan.quiet_end {
+            self.settle()?;
+            self.quiet_end()?;
+        }
+        // The drop throws completions away, so what they would have said is unknown.
+        let quiet = self.flights.is_empty();
+        let fds = core::mem::take(&mut self.fds);
+        let Flow {
+            queue,
+            blocks,
+            lent,
+            mut ledger,
+            ..
+        } = self;
+        kernel(|kernel| kernel.dropping = true);
+        let drained = queue.into_store().is_some();
+        check()?;
+        kernel(|kernel| {
+            note!(kernel, "dropped, drained {drained}");
+            let left = kernel
+                .rings
+                .iter()
+                .map(super::ring::Ring::in_use)
+                .sum::<usize>();
+            if drained && left > 0 {
+                kernel.fail(format!(
+                    "a drained queue left {left} operations in the kernel"
+                ));
+            }
+            for fd in 0..kernel.numbers.len() as i32 {
+                let Some(object) = kernel.object_of(fd) else {
+                    continue;
+                };
+                let owner = kernel.numbers[fd as usize].owner;
+                if drained && owner != Owner::Program {
+                    kernel.fail(format!("fd {fd}, {object:?} of {owner:?}, leaks"));
+                }
+                if owner == Owner::Program && !fds.contains(&fd) {
+                    kernel.fail(format!("fd {fd}, {object:?}, was forgotten"));
+                }
+            }
+            if quiet {
+                ledger.settled(kernel);
+            }
+        });
+        check()?;
+        kernel(super::kernel::Kernel::finish_orphans);
+        // Memory outlives the queue, and the kernel's last touch of it.
+        drop((blocks, lent));
+        check()
+    }
+
+    /// Cancel all and wait. Every operation ends, and once.
+    fn quiet_end(&mut self) -> Result<(), Broken> {
+        kernel(|kernel| kernel.calm = true);
+        for _ in 0..400 {
+            if self.flights.is_empty() {
+                break;
+            }
+            for at in 0..self.flights.len() {
+                if !self.flights[at].cancelled {
+                    self.flights[at].cancelled = self.queue.cancel(self.flights[at].key);
+                }
+            }
+            tolerate(self.queue.tick(Some(Duration::from_millis(20))))?;
+            self.reap()?;
+        }
+        if let Some(flight) = self.flights.first() {
+            let kind = flight.kind;
+            return Err(broken(format!("{kind:?} user {} never ends", flight.user)));
+        }
+        if self.queue.in_flight() != 0 || self.queue.room() != self.queue_ops() {
+            return Err(broken("a slot is lost".into()));
+        }
+        check()
+    }
+
+    fn queue_ops(&self) -> usize {
+        self.blocks.len() - 2
+    }
+}
+
+/// The peer sends no more on it.
+pub(super) fn ended(kernel: &super::kernel::Kernel, object: Object) -> bool {
+    match object {
+        Object::Stream(index) => kernel.streams[index as usize].ended(),
+        Object::PipeRead(index) => !kernel.pipes[index as usize].writable_end,
+        _ => false,
+    }
+}
+
+/// An append writes messages and not the file's own bytes, so a read cannot tell them.
+fn append_node(node: u32) -> bool {
+    kernel(|kernel| kernel.nodes[node as usize].appended)
+}
+
+fn multi(kind: Knob) -> bool {
+    matches!(
+        kind,
+        Knob::q_recv_multi | Knob::q_recv_msg | Knob::q_accept_multi | Knob::q_poll_multi
+    )
+}
+
+fn writes(kind: Knob) -> bool {
+    matches!(
+        kind,
+        Knob::q_send | Knob::q_send_to | Knob::q_send_msg | Knob::q_append | Knob::q_splice
+    )
+}
+
+fn needs_block(kind: Knob) -> bool {
+    matches!(
+        kind,
+        Knob::q_recv
+            | Knob::q_recv_all
+            | Knob::q_recv_from
+            | Knob::q_send
+            | Knob::q_send_to
+            | Knob::q_send_msg
+            | Knob::q_append
+            | Knob::q_read
+            | Knob::q_write
+            | Knob::q_read_stream
+            | Knob::q_statx
+            | Knob::q_open
+            | Knob::q_path
+            | Knob::q_sockopt
+    )
+}
+
+/// Descriptor numbers an operation names.
+fn names(op: &Op) -> [i32; 2] {
+    let raw = |fd: Fd| match fd {
+        Fd::Raw(fd) => fd,
+        Fd::Fixed(_) => -1,
+    };
+    match *op {
+        Op::Splice { from, to, .. } => [raw(from), raw(to)],
+        Op::Read { fd, .. }
+        | Op::Write { fd, .. }
+        | Op::Recv { fd, .. }
+        | Op::RecvAll { fd, .. }
+        | Op::RecvFrom { fd, .. }
+        | Op::RecvMulti { fd, .. }
+        | Op::RecvMsgMulti { fd, .. }
+        | Op::Send { fd, .. }
+        | Op::SendTo { fd, .. }
+        | Op::SendMsg { fd, .. }
+        | Op::Accept { fd, .. }
+        | Op::Poll { fd, .. }
+        | Op::Fsync { fd, .. }
+        | Op::Fallocate { fd, .. }
+        | Op::Truncate { fd, .. }
+        | Op::Fadvise { fd, .. }
+        | Op::SetSockOpt { fd, .. } => [raw(fd), -1],
+        Op::Open { dir, .. }
+        | Op::Open2 { dir, .. }
+        | Op::Statx { dir, .. }
+        | Op::Unlink { dir, .. }
+        | Op::Mkdir { dir, .. } => [dir, -1],
+        Op::Rename {
+            from_dir, to_dir, ..
+        } => [from_dir, to_dir],
+        _ => [-1, -1],
+    }
+}

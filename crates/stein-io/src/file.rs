@@ -115,6 +115,8 @@ fn split_dev(dev: u64) -> (u32, u32) {
 /// Stat an open descriptor now, as [`meta`] would read it.
 #[cfg(target_os = "linux")]
 pub(crate) fn stat_now(fd: BorrowedFd<'_>) -> Result<FileMeta, Errno> {
+    #[cfg(all(test, sim))]
+    use crate::sim::shim::rx as rustix;
     use rustix::fs::{AtFlags, StatxFlags};
     let mask = StatxFlags::from_bits_retain(crate::queue::STATX_MASK);
     let sx = rustix::fs::statx(fd, "", AtFlags::EMPTY_PATH, mask)?;

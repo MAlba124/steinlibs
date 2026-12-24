@@ -1,0 +1,1022 @@
+//! The fake `io_uring`. Entries are taken as the real crate encoded them and read by the
+//! kernel's layout, so everything above the ring's two queues is production code.
+//!
+//! A request goes through [`Stage`]s. Task work, the part of the kernel that runs in the
+//! submitter's own calls, issues links and posts what finished elsewhere. When it runs
+//! depends on how the ring was set up, see [`Kernel::ring_look`] and [`Kernel::ring_enter`].
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU16, Ordering};
+
+use super::kernel::{Desc, Kernel, NONE, Object, Owner, Span, note};
+use super::mix::{Backing, Knob};
+
+/// `struct io_uring_sqe`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct Entry {
+    pub(super) opcode: u8,
+    pub(super) flags: u8,
+    pub(super) ioprio: u16,
+    pub(super) fd: i32,
+    pub(super) off: u64,
+    pub(super) addr: u64,
+    pub(super) len: u32,
+    pub(super) op_flags: u32,
+    pub(super) user: u64,
+    pub(super) buf: u16,
+    pub(super) personality: u16,
+    pub(super) other_fd: i32,
+    pub(super) addr3: u64,
+    pub(super) pad: u64,
+}
+
+const _: () = assert!(size_of::<Entry>() == 64);
+
+/// `struct io_uring_cqe`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Reply {
+    pub(super) user: u64,
+    pub(super) res: i32,
+    pub(super) flags: u32,
+}
+
+const _: () = assert!(size_of::<Reply>() == 16);
+
+const FIXED_FILE: u8 = 1 << 0;
+const LINK: u8 = 1 << 2;
+const ASYNC: u8 = 1 << 4;
+pub(super) const BUFFER_SELECT: u8 = 1 << 5;
+const GETEVENTS: u32 = 1;
+const F_BUFFER: u32 = 1;
+const F_MORE: u32 = 2;
+
+pub(super) mod code {
+    pub(in crate::sim) const NOP: u8 = 0;
+    pub(in crate::sim) const FSYNC: u8 = 3;
+    pub(in crate::sim) const READ_FIXED: u8 = 4;
+    pub(in crate::sim) const WRITE_FIXED: u8 = 5;
+    pub(in crate::sim) const POLL_ADD: u8 = 6;
+    pub(in crate::sim) const SYNC_FILE_RANGE: u8 = 8;
+    pub(in crate::sim) const SENDMSG: u8 = 9;
+    pub(in crate::sim) const RECVMSG: u8 = 10;
+    pub(in crate::sim) const TIMEOUT: u8 = 11;
+    pub(in crate::sim) const ACCEPT: u8 = 13;
+    pub(in crate::sim) const ASYNC_CANCEL: u8 = 14;
+    pub(in crate::sim) const FALLOCATE: u8 = 17;
+    pub(in crate::sim) const OPENAT: u8 = 18;
+    pub(in crate::sim) const CLOSE: u8 = 19;
+    pub(in crate::sim) const STATX: u8 = 21;
+    pub(in crate::sim) const READ: u8 = 22;
+    pub(in crate::sim) const WRITE: u8 = 23;
+    pub(in crate::sim) const FADVISE: u8 = 24;
+    pub(in crate::sim) const SEND: u8 = 26;
+    pub(in crate::sim) const RECV: u8 = 27;
+    pub(in crate::sim) const OPENAT2: u8 = 28;
+    pub(in crate::sim) const SPLICE: u8 = 30;
+    pub(in crate::sim) const RENAMEAT: u8 = 35;
+    pub(in crate::sim) const UNLINKAT: u8 = 36;
+    pub(in crate::sim) const MKDIRAT: u8 = 37;
+    pub(in crate::sim) const MSG_RING: u8 = 40;
+    pub(in crate::sim) const URING_CMD: u8 = 46;
+    pub(in crate::sim) const FTRUNCATE: u8 = 55;
+}
+
+/// Names of the modelled entries, for traces. `?` for one that is not.
+pub(super) fn name_of(opcode: u8) -> &'static str {
+    match opcode {
+        code::NOP => "nop",
+        code::FSYNC => "fsync",
+        code::READ_FIXED | code::READ => "read",
+        code::WRITE_FIXED | code::WRITE => "write",
+        code::POLL_ADD => "poll",
+        code::SYNC_FILE_RANGE => "sync_range",
+        code::SENDMSG => "sendmsg",
+        code::RECVMSG => "recvmsg",
+        code::TIMEOUT => "timeout",
+        code::ACCEPT => "accept",
+        code::ASYNC_CANCEL => "cancel",
+        code::FALLOCATE => "fallocate",
+        code::OPENAT | code::OPENAT2 => "open",
+        code::CLOSE => "close",
+        code::STATX => "statx",
+        code::FADVISE => "fadvise",
+        code::SEND => "send",
+        code::RECV => "recv",
+        code::SPLICE => "splice",
+        code::RENAMEAT => "rename",
+        code::UNLINKAT => "unlink",
+        code::MKDIRAT => "mkdir",
+        code::MSG_RING => "msg_ring",
+        code::URING_CMD => "uring_cmd",
+        code::FTRUNCATE => "ftruncate",
+        _ => "?",
+    }
+}
+
+/// Where a request stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Stage {
+    /// Waits for the link before it.
+    Held,
+    /// Task work issues it, again after a poll `woken`.
+    Start { woken: bool },
+    /// Waits for its descriptor to say one of these.
+    Armed(u32),
+    /// Waits for the clock.
+    Timer(u64),
+    /// With a worker thread, `running` once one took it, not done before `until`.
+    Worker {
+        running: bool,
+        killed: bool,
+        until: u64,
+    },
+    /// Over, task work posts it.
+    Finish { res: i32, flags: u32 },
+}
+
+/// What one try of a request came to.
+pub(super) enum Outcome {
+    Done(i32),
+    /// Final with a provided buffer.
+    DoneWith(i32, u16),
+    /// A multishot delivery, more to come.
+    More(i32),
+    MoreWith(i32, u16),
+    /// Would block until the descriptor says one of these.
+    Wait(u32),
+    /// Would block without a poll, so a worker does it.
+    Punt,
+    /// Waits for the clock, its stage is set.
+    Parked,
+}
+
+pub(super) struct Request {
+    pub(super) entry: Entry,
+    /// Shared by the links of one chain, zero for none.
+    pub(super) chain: u32,
+    pub(super) stage: Stage,
+    /// The open file once looked up, held until the end. A splice's source too.
+    pub(super) desc: u32,
+    pub(super) source: u32,
+    /// Data, control, name and length word, what the kernel may still touch.
+    pub(super) uses: [Span; 4],
+    /// Bytes moved by earlier tries.
+    pub(super) done: u32,
+    /// Copied at submission.
+    pub(super) paths: [Vec<u8>; 2],
+    /// Copied too, a timeout's nanoseconds, an open's flags, or the name and control room
+    /// of a multishot message in the two halves.
+    pub(super) number: u64,
+    pub(super) to: Option<std::net::SocketAddr>,
+}
+
+pub(super) struct Group {
+    pub(super) id: u16,
+    pub(super) base: usize,
+    pub(super) entries: u16,
+    pub(super) head: u16,
+}
+
+pub(super) struct Ring {
+    pub(super) entries: usize,
+    pub(super) cq_entries: usize,
+    pub(super) mode: Backing,
+    pub(super) sq: Vec<Entry>,
+    pub(super) cq: VecDeque<Reply>,
+    pub(super) overflow: VecDeque<Reply>,
+    pub(super) requests: Vec<Request>,
+    pub(super) groups: Vec<Group>,
+    pub(super) fixed: Vec<Span>,
+    pub(super) files: Vec<u32>,
+    pub(super) chains: u32,
+    /// Its last descriptor is closed.
+    pub(super) gone: bool,
+}
+
+impl Ring {
+    /// Requests that still use memory or descriptors of the program.
+    pub(super) fn in_use(&self) -> usize {
+        let used = self
+            .requests
+            .iter()
+            .filter(|request| !request.is(&[code::NOP]));
+        used.count()
+    }
+
+    /// Completions wait to be read.
+    pub(super) fn has_news(&self) -> bool {
+        !self.cq.is_empty() || !self.overflow.is_empty()
+    }
+}
+
+impl Request {
+    pub(super) fn is(&self, opcodes: &[u8]) -> bool {
+        opcodes.contains(&self.entry.opcode)
+    }
+
+    /// The result of a cancel, the bytes that moved before it if any did.
+    fn halted(&self) -> i32 {
+        match self.done {
+            0 => -libc::ECANCELED,
+            done => done as i32,
+        }
+    }
+
+    /// `MSG_WAITALL` keeps a transfer going until all of it moved.
+    pub(super) fn whole(&self) -> bool {
+        self.is(&[code::SEND, code::RECV]) && self.entry.op_flags & libc::MSG_WAITALL as u32 != 0
+    }
+
+    /// Whether the end with `res` breaks the chain, see io_uring_linked_requests(7).
+    pub(super) fn breaks(&self, res: i32) -> bool {
+        let exact = self.whole()
+            || self.is(&[
+                code::READ,
+                code::WRITE,
+                code::READ_FIXED,
+                code::WRITE_FIXED,
+                code::SPLICE,
+            ]);
+        res < 0 || (exact && res as u32 != self.entry.len)
+    }
+
+    /// Whether the kernel looks a number up when it issues it.
+    fn needs_file(&self) -> bool {
+        !self.is(&[
+            code::NOP,
+            code::TIMEOUT,
+            code::ASYNC_CANCEL,
+            code::OPENAT,
+            code::OPENAT2,
+            code::STATX,
+            code::RENAMEAT,
+            code::UNLINKAT,
+            code::MKDIRAT,
+            code::CLOSE,
+        ])
+    }
+
+    /// Its descriptor is the directory of a path.
+    fn on_path(&self) -> bool {
+        self.is(&[
+            code::OPENAT,
+            code::OPENAT2,
+            code::STATX,
+            code::RENAMEAT,
+            code::UNLINKAT,
+            code::MKDIRAT,
+        ])
+    }
+
+    /// Descriptor numbers it has still to look up, a path's directory too.
+    fn numbers(&self) -> [i32; 2] {
+        let none = -1;
+        let by_index = self.entry.flags & FIXED_FILE != 0;
+        let looked_up = self.desc != NONE || matches!(self.stage, Stage::Finish { .. });
+        if looked_up || by_index || self.is(&[code::NOP, code::TIMEOUT, code::ASYNC_CANCEL]) {
+            return [none; 2];
+        }
+        match self.entry.opcode {
+            code::SPLICE => [self.entry.fd, self.entry.other_fd],
+            code::RENAMEAT => [self.entry.fd, self.entry.len as i32],
+            _ => [self.entry.fd, none],
+        }
+    }
+}
+
+impl Kernel {
+    /// `io_uring_setup`. Refuses the flags this kernel is too old for.
+    pub(super) fn ring_setup(
+        &mut self,
+        entries: u32,
+        cq_entries: u32,
+        mode: Backing,
+    ) -> Result<(i32, u32), i32> {
+        let known = match self.backing {
+            Backing::Deferred => true,
+            Backing::Coop => mode != Backing::Deferred,
+            Backing::Plain => mode == Backing::Plain,
+            Backing::Epoll => return Err(libc::ENOSYS),
+        };
+        if !known {
+            return Err(libc::EINVAL);
+        }
+        let index = self.rings.len() as u32;
+        let cq_entries = match self.roll(Knob::small_cq) {
+            true => self.rng.between(2, 8),
+            false => cq_entries,
+        };
+        self.rings.push(Ring {
+            entries: entries as usize,
+            cq_entries: cq_entries as usize,
+            mode,
+            sq: Vec::with_capacity(entries as usize),
+            cq: VecDeque::with_capacity(cq_entries as usize),
+            overflow: VecDeque::new(),
+            requests: Vec::with_capacity(32),
+            groups: Vec::new(),
+            fixed: Vec::new(),
+            files: Vec::new(),
+            chains: 0,
+            gone: false,
+        });
+        let fd = self.open(Object::Ring(index), false, Owner::Crate);
+        Ok((fd, index))
+    }
+
+    fn ring(&mut self, ring: u32) -> &mut Ring {
+        &mut self.rings[ring as usize]
+    }
+
+    pub(super) fn request(&mut self, ring: u32, at: usize) -> &mut Request {
+        &mut self.rings[ring as usize].requests[at]
+    }
+
+    /// The program reads one of the queues. Time has passed since its last call, so workers
+    /// may be done, and a ring without `DEFER_TASKRUN` may have had its task work run.
+    pub(super) fn ring_look(&mut self, ring: u32) {
+        let mode = self.ring(ring).mode;
+        if mode == Backing::Deferred || self.ring(ring).requests.is_empty() {
+            return;
+        }
+        if self.calm || self.rng.chance(self.mix.get(Knob::late) / 2) {
+            self.workers(ring);
+            self.task_work(ring);
+        }
+    }
+
+    /// `IORING_SQ_TASKRUN`, set by the rings that asked for the flag.
+    pub(super) fn ring_taskrun(&mut self, ring: u32) -> bool {
+        self.ring(ring).mode != Backing::Plain && self.next_work(ring, true).is_some()
+    }
+
+    /// `io_uring_enter(2)`. `until` is the wait's deadline.
+    pub(super) fn ring_enter(
+        &mut self,
+        ring: u32,
+        submit: u32,
+        want: u32,
+        flags: u32,
+        until: Option<u64>,
+    ) -> i32 {
+        note!(
+            self,
+            "   enter(submit {submit}, want {want}, flags {flags:#x})"
+        );
+        let queued = self.ring(ring).sq.len().min(submit as usize);
+        let taken = self.admitted(ring, queued);
+        if queued > 0 && taken == 0 {
+            note!(self, "   enter gives EAGAIN");
+            return -libc::EAGAIN;
+        }
+        self.submit(ring, taken);
+        self.workers(ring);
+        let mut waited = 0;
+        if flags & GETEVENTS != 0 && taken == queued {
+            waited = self.get_events(ring, want as usize, until);
+        }
+        // Task work of the other setups runs on the way out of any call.
+        if self.ring(ring).mode != Backing::Deferred {
+            self.task_work(ring);
+        }
+        let res = match taken {
+            0 => waited,
+            taken => taken as i32,
+        };
+        if res != submit as i32 {
+            note!(self, "   enter gives {res}");
+        }
+        res
+    }
+
+    /// Entries the kernel has memory for. A cut in a chain moves before it, unless
+    /// `cut_chain` asks for what real memory pressure could do.
+    fn admitted(&mut self, ring: u32, queued: usize) -> usize {
+        if queued == 0 || !self.strikes(Knob::again) {
+            return queued;
+        }
+        let mut cut = self.rng.below(queued as u32) as usize;
+        if !self.strikes(Knob::cut_chain) {
+            let sq = &self.ring(ring).sq;
+            while cut > 0 && sq[cut - 1].flags & LINK != 0 {
+                cut -= 1;
+            }
+        }
+        cut
+    }
+
+    fn submit(&mut self, ring: u32, count: usize) {
+        let entries: Vec<Entry> = self.ring(ring).sq.drain(..count).collect();
+        let mut open = 0;
+        for entry in entries {
+            let linked = entry.flags & LINK != 0;
+            if open == 0 && linked {
+                self.ring(ring).chains += 1;
+                open = self.ring(ring).chains;
+            }
+            let request = self.prepare(entry, open);
+            note!(
+                self,
+                "   sqe {} fd {} len {} user {:#x} chain {open}",
+                name_of(entry.opcode),
+                entry.fd,
+                entry.len,
+                entry.user
+            );
+            self.ring(ring).requests.push(request);
+            if !linked {
+                self.issue_first(ring, open);
+                open = 0;
+            }
+        }
+        // The end of a submit ends a chain left open.
+        if open != 0 {
+            self.issue_first(ring, open);
+        }
+    }
+
+    /// Issue the entry just taken, or the first of the chain it closed.
+    fn issue_first(&mut self, ring: u32, chain: u32) {
+        let requests = &self.ring(ring).requests;
+        let at = match chain {
+            0 => requests.len() - 1,
+            _ => match requests.iter().position(|request| request.chain == chain) {
+                Some(at) => at,
+                None => return,
+            },
+        };
+        self.request(ring, at).stage = Stage::Start { woken: false };
+        self.attempt(ring, at, false);
+    }
+
+    /// Run a request until it ends, waits or goes to a worker.
+    pub(super) fn attempt(&mut self, ring: u32, at: usize, worker: bool) {
+        if !worker && self.request(ring, at).entry.flags & ASYNC != 0 && self.first_try(ring, at) {
+            return self.punt(ring, at);
+        }
+        let mut outcome = match self.look_up(ring, at) {
+            Ok(()) => self.perform(ring, at, worker),
+            Err(errno) => Outcome::Done(errno),
+        };
+        let mut turns = 0;
+        while let Outcome::More(_) | Outcome::MoreWith(..) = outcome {
+            let (res, flags) = match outcome {
+                Outcome::MoreWith(res, bid) => (res, F_BUFFER | u32::from(bid) << 16),
+                Outcome::More(res) => (res, 0),
+                _ => (0, 0),
+            };
+            // Without room in the queue, or by its own choice, the kernel ends it here.
+            let full = self.ring(ring).cq.len() >= self.ring(ring).cq_entries;
+            if full || !self.ring(ring).overflow.is_empty() || self.strikes(Knob::multi_end) {
+                return self.end(ring, at, res, flags, worker);
+            }
+            let user = self.request(ring, at).entry.user;
+            self.post(
+                ring,
+                Reply {
+                    user,
+                    res,
+                    flags: flags | F_MORE,
+                },
+            );
+            turns += 1;
+            outcome = match self.request(ring, at).is(&[code::POLL_ADD]) {
+                true => Outcome::Wait(self.request(ring, at).entry.op_flags),
+                false => self.perform(ring, at, worker),
+            };
+            debug_assert!(turns < 10_000, "a multishot never dries up");
+        }
+        match outcome {
+            Outcome::Done(res) => self.end(ring, at, res, 0, worker),
+            Outcome::DoneWith(res, bid) => {
+                self.end(ring, at, res, F_BUFFER | u32::from(bid) << 16, worker);
+            }
+            // The signal of a cancel ends what would wait.
+            Outcome::Wait(_) if self.killed(ring, at) => {
+                let res = self.request(ring, at).halted();
+                self.end(ring, at, res, 0, worker);
+            }
+            Outcome::Wait(events) => self.request(ring, at).stage = Stage::Armed(events),
+            Outcome::Punt if !worker => self.punt(ring, at),
+            _ => {}
+        }
+    }
+
+    fn killed(&mut self, ring: u32, at: usize) -> bool {
+        matches!(
+            self.request(ring, at).stage,
+            Stage::Worker { killed: true, .. }
+        )
+    }
+
+    fn first_try(&mut self, ring: u32, at: usize) -> bool {
+        self.request(ring, at).stage != Stage::Start { woken: true }
+    }
+
+    fn punt(&mut self, ring: u32, at: usize) {
+        let until = match self.strikes(Knob::wedge) {
+            true => self.now + 3_000_000_000,
+            false => 0,
+        };
+        self.request(ring, at).stage = Stage::Worker {
+            running: false,
+            killed: false,
+            until,
+        };
+    }
+
+    /// Look the number up, which happens when a request is issued and not before.
+    fn look_up(&mut self, ring: u32, at: usize) -> Result<(), i32> {
+        let request = self.request(ring, at);
+        if request.desc != NONE || !request.needs_file() {
+            return Ok(());
+        }
+        let entry = request.entry;
+        let desc = match entry.flags & FIXED_FILE != 0 {
+            true => self.ring(ring).files.get(entry.fd as usize).copied(),
+            false => self.desc_of(entry.fd),
+        };
+        let desc = desc.filter(|desc| *desc != NONE).ok_or(-libc::EBADF)?;
+        if entry.opcode == code::SPLICE {
+            let source = self.desc_of(entry.other_fd).ok_or(-libc::EBADF)?;
+            self.descs[source as usize].refs += 1;
+            self.request(ring, at).source = source;
+        }
+        self.descs[desc as usize].refs += 1;
+        self.request(ring, at).desc = desc;
+        Ok(())
+    }
+
+    /// A request ended. Its completion goes out here, or by task work from a worker.
+    fn end(&mut self, ring: u32, at: usize, res: i32, flags: u32, worker: bool) {
+        if worker && self.ring(ring).mode == Backing::Deferred {
+            self.request(ring, at).stage = Stage::Finish { res, flags };
+            return;
+        }
+        self.finish(ring, at, res, flags, worker);
+    }
+
+    fn finish(&mut self, ring: u32, at: usize, res: i32, flags: u32, worker: bool) {
+        let request = self.ring(ring).requests.remove(at);
+        let breaks = request.breaks(res);
+        let user = request.entry.user;
+        self.post(ring, Reply { user, res, flags });
+        for desc in [request.desc, request.source] {
+            if desc != NONE {
+                self.drop_ref(desc);
+            }
+        }
+        if request.chain == 0 {
+            return;
+        }
+        let in_worker = worker && self.strikes(Knob::punt);
+        let gone = self.ring(ring).gone;
+        let mut next = true;
+        for member in &mut self.ring(ring).requests {
+            if member.chain != request.chain || member.stage != Stage::Held {
+                continue;
+            }
+            if breaks || gone {
+                member.stage = Stage::Finish {
+                    res: -libc::ECANCELED,
+                    flags: 0,
+                };
+            } else if next {
+                // A worker goes on with the next link itself, or leaves it to task work.
+                member.stage = match in_worker {
+                    true => Stage::Worker {
+                        running: true,
+                        killed: false,
+                        until: 0,
+                    },
+                    false => Stage::Start { woken: false },
+                };
+                next = false;
+            }
+        }
+    }
+
+    fn post(&mut self, ring: u32, reply: Reply) {
+        let held = &self.rings[ring as usize];
+        if held.cq.len() >= held.cq_entries || !held.overflow.is_empty() {
+            note!(self, "   overflow");
+        }
+        note!(
+            self,
+            "   cqe user {:#x} res {} flags {:#x}",
+            reply.user,
+            reply.res,
+            reply.flags
+        );
+        let ring = self.ring(ring);
+        if ring.cq.len() < ring.cq_entries && ring.overflow.is_empty() {
+            ring.cq.push_back(reply);
+        } else {
+            ring.overflow.push_back(reply);
+        }
+    }
+
+    /// Something for task work to do. The links of a chain go in their order, else any.
+    fn next_work(&mut self, ring: u32, first: bool) -> Option<usize> {
+        let requests = &self.ring(ring).requests;
+        let mut ready: Vec<usize> = Vec::new();
+        for (at, request) in requests.iter().enumerate() {
+            let due = matches!(request.stage, Stage::Start { .. } | Stage::Finish { .. });
+            let blocked = request.chain != 0
+                && requests[..at]
+                    .iter()
+                    .any(|earlier| earlier.chain == request.chain);
+            if due && !blocked {
+                if first {
+                    return Some(at);
+                }
+                ready.push(at);
+            }
+        }
+        match ready.len() {
+            0 => None,
+            1 => Some(ready[0]),
+            count => Some(ready[self.rng.below(count as u32) as usize]),
+        }
+    }
+
+    /// Run all task work there is.
+    pub(super) fn task_work(&mut self, ring: u32) {
+        while let Some(at) = self.next_work(ring, self.calm) {
+            match self.request(ring, at).stage {
+                Stage::Finish { res, flags } => self.finish(ring, at, res, flags, false),
+                _ => self.attempt(ring, at, false),
+            }
+        }
+    }
+
+    /// Worker threads get on. True when one ended something.
+    fn workers(&mut self, ring: u32) -> bool {
+        let mut ended = false;
+        let mut at = 0;
+        while at < self.ring(ring).requests.len() {
+            let count = self.ring(ring).requests.len();
+            if let Stage::Worker {
+                running,
+                killed,
+                until,
+            } = self.request(ring, at).stage
+            {
+                let idle = !self.calm && self.rng.chance(self.mix.get(Knob::late));
+                // One may have taken it and not got to the call, too late for a cancel.
+                let started = Stage::Worker {
+                    running: running || !idle || self.rng.chance(500),
+                    killed,
+                    until,
+                };
+                self.request(ring, at).stage = started;
+                if !idle && until <= self.now {
+                    self.work(ring, at, killed);
+                    ended |= !matches!(
+                        self.ring(ring)
+                            .requests
+                            .get(at)
+                            .map(|request| request.stage),
+                        Some(Stage::Worker { .. })
+                    );
+                }
+            }
+            // An ended one left its place to the next.
+            at += usize::from(self.ring(ring).requests.len() == count);
+        }
+        ended
+    }
+
+    fn work(&mut self, ring: u32, at: usize, killed: bool) {
+        // A signal ends a call that waits, one that moves bytes runs to its end. The worker
+        // looks for a cancel before the call too.
+        if killed && self.request(ring, at).is(&[code::SPLICE]) {
+            return self.end(ring, at, -libc::EINTR, 0, true);
+        }
+        if killed && (self.request(ring, at).is(&[code::TIMEOUT]) || self.rng.chance(300)) {
+            let res = self.request(ring, at).halted();
+            return self.end(ring, at, res, 0, true);
+        }
+        self.attempt(ring, at, true);
+    }
+
+    /// The `IORING_ENTER_GETEVENTS` half of an enter.
+    fn get_events(&mut self, ring: u32, want: usize, until: Option<u64>) -> i32 {
+        loop {
+            self.task_work(ring);
+            let moved = self.flush_overflow(ring);
+            let ready = self.ring(ring).cq.len();
+            if !self.ring(ring).overflow.is_empty() && !moved && self.strikes(Knob::busy) {
+                return -libc::EBUSY;
+            }
+            if ready >= want.min(self.ring(ring).cq_entries) {
+                return 0;
+            }
+            if self.strikes(Knob::eintr) {
+                return -libc::EINTR;
+            }
+            if self.workers(ring) || self.idle_wait(until) {
+                continue;
+            }
+            if until.is_none() {
+                self.fail("io_uring_enter would never return".into());
+                return -libc::EINTR;
+            }
+            return -libc::ETIME;
+        }
+    }
+
+    /// Move what waited for room into the queue. True when all of it fit.
+    fn flush_overflow(&mut self, ring: u32) -> bool {
+        let ring = self.ring(ring);
+        while ring.cq.len() < ring.cq_entries {
+            let Some(reply) = ring.overflow.pop_front() else {
+                return true;
+            };
+            ring.cq.push_back(reply);
+        }
+        ring.overflow.is_empty()
+    }
+
+    /// The descriptor woke, so its waiting requests are tried again by task work.
+    pub(super) fn wake_requests(&mut self, desc: u32) {
+        for ring in 0..self.rings.len() {
+            for at in 0..self.rings[ring].requests.len() {
+                let Request {
+                    stage, desc: on, ..
+                } = self.rings[ring].requests[at];
+                let Stage::Armed(events) = stage else {
+                    continue;
+                };
+                if on == desc && self.readiness(desc) & (events | super::poll::ALWAYS) != 0 {
+                    self.rings[ring].requests[at].stage = Stage::Start { woken: true };
+                }
+            }
+        }
+    }
+
+    pub(super) fn expire_timeouts(&mut self) {
+        for ring in &mut self.rings {
+            for request in &mut ring.requests {
+                if matches!(request.stage, Stage::Timer(due) if due <= self.now) {
+                    request.stage = Stage::Finish {
+                        res: -libc::ETIME,
+                        flags: 0,
+                    };
+                }
+            }
+        }
+    }
+
+    /// A worker sits in a slow call, so what waits for it has a reason to.
+    pub(super) fn slow(&self) -> bool {
+        let slow = |request: &Request| matches!(request.stage, Stage::Worker { until, .. } if until > self.now);
+        self.rings.iter().any(|ring| ring.requests.iter().any(slow))
+    }
+
+    /// Timeouts and timer descriptors that run.
+    pub(super) fn timers(&self) -> usize {
+        let armed =
+            |desc: &&Desc| desc.refs > 0 && desc.object == Object::Timer && desc.word > self.now;
+        let descs = self.descs.iter().filter(armed).count();
+        let requests = self.rings.iter().flat_map(|ring| &ring.requests);
+        let runs = |request: &&Request| matches!(request.stage, Stage::Timer(_));
+        descs + requests.filter(runs).count()
+    }
+
+    /// When a ring's timeouts and slow workers are due.
+    pub(super) fn ring_deadlines(&self) -> impl Iterator<Item = u64> + '_ {
+        let requests = self.rings.iter().flat_map(|ring| &ring.requests);
+        requests.filter_map(|request| match request.stage {
+            Stage::Timer(due) => Some(due),
+            Stage::Worker { until, .. } if until > self.now => Some(until),
+            _ => None,
+        })
+    }
+
+    /// `IORING_OP_ASYNC_CANCEL` by user data, which stops the first match it finds.
+    pub(super) fn cancel(&mut self, ring: u32, target: u64) -> i32 {
+        let requests = &self.ring(ring).requests;
+        let hit = |request: &Request| {
+            request.entry.user == target && request.entry.opcode != code::ASYNC_CANCEL
+        };
+        let Some(at) = requests.iter().position(hit) else {
+            return -libc::ENOENT;
+        };
+        let request = self.request(ring, at);
+        let ended = Stage::Finish {
+            res: request.halted(),
+            flags: 0,
+        };
+        match &mut request.stage {
+            // Not in any of the tables a cancel looks at.
+            Stage::Held | Stage::Start { woken: false } | Stage::Finish { .. } => -libc::ENOENT,
+            Stage::Worker {
+                running: true,
+                killed,
+                ..
+            } => {
+                *killed = true;
+                -libc::EALREADY
+            }
+            stage => {
+                *stage = ended;
+                0
+            }
+        }
+    }
+
+    /// `IORING_OP_MSG_RING` with data. The target gets it by its own task work.
+    pub(super) fn message(&mut self, desc: u32, value: u64, res: i32) -> i32 {
+        let Object::Ring(target) = self.object(desc) else {
+            return -libc::EBADFD;
+        };
+        self.post(
+            target,
+            Reply {
+                user: value,
+                res,
+                flags: 0,
+            },
+        );
+        0
+    }
+
+    /// The next buffer of a provided ring, `ENOBUFS` for none.
+    pub(super) fn provided(&mut self, ring: u32, id: u16) -> Result<(Span, u16), i32> {
+        let groups = &self.ring(ring).groups;
+        let Some(group) = groups.iter().find(|group| group.id == id) else {
+            return Err(-libc::ENOBUFS);
+        };
+        if group.head == tail_of(group) {
+            return Err(-libc::ENOBUFS);
+        }
+        Ok(slot_of(group, group.head))
+    }
+
+    pub(super) fn take_provided(&mut self, ring: u32, id: u16) {
+        for group in &mut self.ring(ring).groups {
+            if group.id == id {
+                group.head = group.head.wrapping_add(1);
+            }
+        }
+    }
+
+    // Checks.
+
+    /// Who in the kernel may still touch these bytes. A provided buffer is only written for
+    /// a request that selects one, so without one it is no `use`, but it is still `lent`.
+    pub(super) fn user_of(&self, span: Span, lent: bool) -> Option<String> {
+        for ring in &self.rings {
+            let selects = |request: &Request| request.entry.flags & BUFFER_SELECT != 0;
+            let groups = match lent || ring.requests.iter().any(selects) {
+                true => ring.groups.as_slice(),
+                false => &[],
+            };
+            for entry in &ring.sq {
+                if data_of(entry).hits(span) {
+                    return Some(format!("a queued {}", name_of(entry.opcode)));
+                }
+            }
+            for request in &ring.requests {
+                if request.uses.iter().any(|used| used.hits(span)) {
+                    let name = name_of(request.entry.opcode);
+                    return Some(format!("{name} user {:#x}", request.entry.user));
+                }
+            }
+            for group in groups {
+                let mut head = group.head;
+                while head != tail_of(group) {
+                    let (buffer, bid) = slot_of(group, head);
+                    if buffer.hits(span) {
+                        return Some(format!("provided buffer {bid}"));
+                    }
+                    head = head.wrapping_add(1);
+                }
+            }
+        }
+        None
+    }
+
+    /// An entry that still has to look this number up.
+    pub(super) fn waits_for_number(&self, fd: i32) -> Option<String> {
+        for ring in &self.rings {
+            let queued = ring.sq.iter().filter(|entry| entry.opcode != code::CLOSE);
+            for entry in queued {
+                let names = entry.fd == fd && entry.flags & FIXED_FILE == 0;
+                let fileless =
+                    matches!(entry.opcode, code::NOP | code::TIMEOUT | code::ASYNC_CANCEL);
+                if names && !fileless {
+                    return Some(format!("a queued {}", name_of(entry.opcode)));
+                }
+            }
+            // Known, an entry on a path looks its directory up in a worker, and a drop that
+            // did not drain closes numbers of a ring a mailbox keeps alive.
+            let known = self.mix.get(Knob::known) > 0;
+            let late = |request: &&Request| {
+                request.numbers().contains(&fd) && (known || !(request.on_path() || self.dropping))
+            };
+            if let Some(request) = ring.requests.iter().find(late) {
+                let name = name_of(request.entry.opcode);
+                return Some(format!("{name} user {:#x}", request.entry.user));
+            }
+        }
+        None
+    }
+
+    /// The ring's last descriptor is gone. Requests are cancelled, but one a worker runs
+    /// ends in its own time and may touch its memory until then.
+    pub(super) fn ring_exit(&mut self, ring: u32) {
+        let gone = self.ring(ring);
+        gone.gone = true;
+        gone.sq.clear();
+        gone.groups.clear();
+        let requests = core::mem::take(&mut gone.requests);
+        let files = core::mem::take(&mut gone.files);
+        for request in requests {
+            if matches!(request.stage, Stage::Worker { .. }) {
+                self.ring(ring).requests.push(request);
+                continue;
+            }
+            for desc in [request.desc, request.source] {
+                if desc != NONE {
+                    self.drop_ref(desc);
+                }
+            }
+        }
+        for desc in files.into_iter().filter(|desc| *desc != NONE) {
+            self.drop_ref(desc);
+        }
+    }
+
+    /// Requests that outlived their ring end now. Their memory must still be there.
+    pub(super) fn finish_orphans(&mut self) {
+        for ring in 0..self.rings.len() as u32 {
+            for request in &self.rings[ring as usize].requests {
+                let lost = request.uses.iter().any(|span| !mapped(*span));
+                if lost {
+                    let name = name_of(request.entry.opcode);
+                    return self.fail(format!("memory of a {name} in flight is unmapped"));
+                }
+            }
+            self.pass(4_000_000_000);
+            let mut rounds = 0;
+            while !self.ring(ring).requests.is_empty() && rounds < 64 {
+                self.workers(ring);
+                self.task_work(ring);
+                rounds += 1;
+            }
+        }
+    }
+}
+
+/// The bytes an entry names itself, none for one that names a header.
+pub(super) fn data_of(entry: &Entry) -> Span {
+    let selects = entry.flags & BUFFER_SELECT != 0;
+    match entry.opcode {
+        code::READ | code::WRITE | code::READ_FIXED | code::WRITE_FIXED => {}
+        code::SEND | code::RECV if !selects => {}
+        _ => return Span::EMPTY,
+    }
+    Span {
+        at: entry.addr as usize,
+        len: entry.len as usize,
+    }
+}
+
+/// Whether the pages of a range are mapped, by `mincore(2)`.
+fn mapped(span: Span) -> bool {
+    if span.len == 0 {
+        return true;
+    }
+    let start = span.at & !4095;
+    let pages = (span.at + span.len - start).div_ceil(4096);
+    let mut resident = vec![0u8; pages];
+    // SAFETY: only asks about the range, and `resident` has a byte a page.
+    unsafe { libc::mincore(start as *mut _, pages * 4096, resident.as_mut_ptr()) == 0 }
+}
+
+/// The program's tail of a provided ring, in the first entry's reserved field.
+fn tail_of(group: &Group) -> u16 {
+    // SAFETY: registered memory, valid until the group is unregistered or the ring exits.
+    unsafe { AtomicU16::from_ptr((group.base + 14) as *mut u16) }.load(Ordering::Acquire)
+}
+
+fn slot_of(group: &Group, at: u16) -> (Span, u16) {
+    let entry = group.base + usize::from(at & (group.entries - 1)) * 16;
+    // SAFETY: as in `tail_of`, one entry of the ring, `struct io_uring_buf`.
+    let (addr, len, bid) = unsafe {
+        (
+            *(entry as *const u64),
+            *((entry + 8) as *const u32),
+            *((entry + 12) as *const u16),
+        )
+    };
+    let span = Span {
+        at: addr as usize,
+        len: len as usize,
+    };
+    (span, bid)
+}
