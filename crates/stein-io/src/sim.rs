@@ -55,6 +55,28 @@ impl Drop for Entered {
     }
 }
 
+thread_local! {
+    /// States the crate or the fake went through and how often, kept with `count=1`.
+    static SEEN: RefCell<Option<std::collections::BTreeMap<&'static str, u64>>> =
+        const { RefCell::new(None) };
+}
+
+/// Count a state worth reaching.
+pub(crate) fn seen(what: &'static str) {
+    if active() {
+        tally(what);
+    }
+}
+
+/// [`seen`] from within the fake kernel or a program.
+fn tally(what: &'static str) {
+    SEEN.with_borrow_mut(|seen| {
+        if let Some(seen) = seen {
+            *seen.entry(what).or_default() += 1;
+        }
+    });
+}
+
 /// Call into the fake kernel, `None` when no simulation runs.
 fn with<T>(work: impl FnOnce(&mut Kernel) -> T) -> Option<T> {
     let kernel = ACTIVE.replace(core::ptr::null_mut());
@@ -222,6 +244,7 @@ struct Order {
     keep: Option<Vec<usize>>,
     trace: u64,
     most: usize,
+    count: bool,
     mix: Mix,
 }
 
@@ -236,13 +259,14 @@ impl Order {
             keep: None,
             trace: 0,
             most: 1,
+            count: false,
             mix: Mix::new(),
         }
     }
 
     /// Words apart by spaces. `seeds=0..1000000` a range, `seed=77` one, `secs=60` a time
     /// limit, `threads=8`, `keep=1.4.5` the steps of a shortened schedule, `trace=1` traces
-    /// of those that hold too, `trace=2` printed at once for a crash, `most=5` failures to look for, and any [`mix::Knob`] by name.
+    /// of those that hold too, `trace=2` printed at once for a crash, `count=1` for how often each state was reached, `most=5` failures to look for, and any [`mix::Knob`] by name.
     fn parse(text: &str) -> Result<Order, String> {
         let mut order = Order {
             seconds: 0,
@@ -263,6 +287,7 @@ impl Order {
                 "secs" => order.seconds = number?,
                 "threads" => order.threads = number?.max(1) as usize,
                 "trace" => order.trace = number?,
+                "count" => order.count = number? > 0,
                 "most" => order.most = number?.max(1) as usize,
                 "keep" => {
                     let steps = value.split('.').filter(|step| !step.is_empty());
@@ -321,27 +346,12 @@ impl Order {
         let failed = std::sync::Mutex::new(Vec::new());
         let start = Instant::now();
         let limit = Duration::from_secs(self.seconds);
+        let totals = std::sync::Mutex::new(std::collections::BTreeMap::new());
         let one_thread = || {
-            while !stop.load(Ordering::Relaxed) {
-                let from = next.fetch_add(64, Ordering::Relaxed);
-                if from >= self.last || (self.seconds > 0 && start.elapsed() > limit) {
-                    return;
-                }
-                for seed in from..self.last.min(from + 64) {
-                    if self.trace > 1 {
-                        println!("seed {seed}");
-                    }
-                    let (failure, trace) = run(&self.plan(seed), &self.mix, self.trace);
-                    if self.trace == 1 && failure.is_none() {
-                        println!("seed {seed}\n{}", trace.join("\n"));
-                    }
-                    ran.fetch_add(1, Ordering::Relaxed);
-                    if let Some(failure) = failure {
-                        let mut failed = failed.lock().unwrap();
-                        failed.push((seed, failure));
-                        stop.store(failed.len() >= self.most, Ordering::Relaxed);
-                    }
-                }
+            SEEN.replace(self.count.then(Default::default));
+            self.work_on(&next, &ran, &stop, &failed, limit, start);
+            for (what, count) in SEEN.take().unwrap_or_default() {
+                *totals.lock().unwrap().entry(what).or_insert(0u64) += count;
             }
         };
         std::thread::scope(|scope| {
@@ -349,7 +359,43 @@ impl Order {
                 scope.spawn(one_thread);
             }
         });
+        for (what, count) in totals.into_inner().unwrap() {
+            println!("{count:12} {what}");
+        }
         (ran.into_inner(), failed.into_inner().unwrap())
+    }
+
+    /// One thread's share of [`Order::work`].
+    fn work_on(
+        &self,
+        next: &AtomicU64,
+        ran: &AtomicU64,
+        stop: &AtomicBool,
+        failed: &std::sync::Mutex<Vec<(u64, Failure)>>,
+        limit: Duration,
+        start: Instant,
+    ) {
+        while !stop.load(Ordering::Relaxed) {
+            let from = next.fetch_add(64, Ordering::Relaxed);
+            if from >= self.last || (self.seconds > 0 && start.elapsed() > limit) {
+                return;
+            }
+            for seed in from..self.last.min(from + 64) {
+                if self.trace > 1 {
+                    println!("seed {seed}");
+                }
+                let (failure, trace) = run(&self.plan(seed), &self.mix, self.trace);
+                if self.trace == 1 && failure.is_none() {
+                    println!("seed {seed}\n{}", trace.join("\n"));
+                }
+                ran.fetch_add(1, Ordering::Relaxed);
+                if let Some(failure) = failure {
+                    let mut failed = failed.lock().unwrap();
+                    failed.push((seed, failure));
+                    stop.store(failed.len() >= self.most, Ordering::Relaxed);
+                }
+            }
+        }
     }
 }
 

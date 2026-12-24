@@ -25,6 +25,16 @@ use super::slot::{Blocks, List, PushMode, Slot, State, TimerEntry, Watch};
 use super::{Cqe, F_BUFFER, F_MORE, FOREVER, Fd, Mem, NONE, Op, POSITION, Queue, ring_entry};
 use crate::error::IoError;
 
+/// Count a state the simulation wants to reach. Nothing in any other build.
+macro_rules! seen {
+    ($what:literal $(if $when:expr)?) => {
+        #[cfg(all(test, sim))]
+        if true $(&& $when)? {
+            crate::sim::seen($what);
+        }
+    };
+}
+
 /// Events per wait. The rest come on the next.
 pub(super) const EVENTS: usize = 64;
 
@@ -154,6 +164,7 @@ impl Queue {
             && matches!(self.slots[i as usize].op, Op::Read { .. });
         // A poll keeps no order with other polls, so it is tried at once.
         if on == Wait::Poll || self.list(fd, on).is_empty() {
+            seen!("push, tried at once");
             match self.attempt(i) {
                 Try::Again if nowait_read => {
                     return self.finish(i, -Errno::AGAIN.raw_os_error(), 0, true);
@@ -169,8 +180,10 @@ impl Queue {
                 }
             }
         } else if nowait_read {
+            seen!("push, a nowait read finds others waiting");
             return self.finish(i, -Errno::AGAIN.raw_os_error(), 0, true);
         }
+        seen!("push, waits behind others" if !self.list(fd, on).is_empty());
         self.wait(i, fd, on);
     }
 
@@ -202,6 +215,7 @@ impl Queue {
             Fd::Raw(fd) if fd >= 0 && sys::is_open(fd) => {
                 // Rare, the table starts sized for the expected descriptors.
                 if self.cover(fd as usize) {
+                    seen!("the watch table grows" if self.live > 1);
                     return Some(fd);
                 }
                 self.finish(i, -Errno::NOMEM.raw_os_error(), 0, true);
@@ -249,6 +263,8 @@ impl Queue {
     /// Append to the descriptor's wait list and register it with the poller.
     fn wait(&mut self, i: u32, fd: RawFd, on: Wait) {
         if let Err(e) = self.add(fd) {
+            seen!("no watch");
+            seen!("no watch after a part moved" if self.slots[i as usize].progress > 0);
             if self.slots[i as usize].state == State::Flying {
                 self.finish(i, -e.raw_os_error(), 0, true);
             }
@@ -323,6 +339,10 @@ impl Queue {
                     break;
                 }
                 self.unlink_after(fd, on, NONE, i);
+                seen!("forget, ends a waiter");
+                seen!("forget, a delivery is not taken" if self.slots[i as usize].state == State::Queued);
+                seen!("forget, a part had moved" if self.slots[i as usize].progress > 0);
+                seen!("forget, a retry was due" if self.slots[i as usize].on_retry);
                 self.end(i, -Errno::CANCELED.raw_os_error());
             }
         }
@@ -372,6 +392,8 @@ impl Queue {
             Op::Timeout { .. } => {
                 let prev_earliest = self.earliest();
                 if self.timer_remove(slot_idx) {
+                    seen!("cancel, the earliest timer" if self.earliest() != prev_earliest);
+                    seen!("cancel, a later timer" if self.earliest() == prev_earliest);
                     self.finish(slot_idx, -Errno::CANCELED.raw_os_error(), 0, true);
                     if self.earliest() != prev_earliest {
                         self.arm_timer();
@@ -379,6 +401,10 @@ impl Queue {
                 }
             }
             _ if slot_state == State::Flying => {
+                seen!("cancel, a waiter");
+                seen!("cancel, a part had moved" if self.slots[slot_idx as usize].progress > 0);
+                seen!("cancel, a retry was due" if self.slots[slot_idx as usize].on_retry);
+                seen!("cancel, others wait behind" if self.slots[slot_idx as usize].wait_next != NONE);
                 // `finish` takes it off the retry list too.
                 self.unlink(slot_idx);
                 // Bytes a half done receive or send moved are gone from the stream, so it
@@ -390,7 +416,9 @@ impl Queue {
                 self.finish(slot_idx, res, 0, true);
             }
             // A delivery is queued. `rearm` ends it.
-            _ => {}
+            _ => {
+                seen!("cancel, a delivery is not taken");
+            }
         }
     }
 
@@ -451,6 +479,8 @@ impl Queue {
         let s = &mut self.slots[i as usize];
         s.state = State::Flying;
         if s.cancel {
+            seen!("the last delivery of a cancelled one is taken");
+            seen!("the last delivery taken, others wait behind" if self.slots[i as usize].wait_next != NONE);
             self.unlink(i);
             self.finish(i, -Errno::CANCELED.raw_os_error(), 0, true);
             return;
@@ -500,9 +530,16 @@ impl Queue {
             (s.on_retry, s.retry_next) = (false, NONE);
             if s.state == State::Flying {
                 match self.attempt(i) {
-                    Try::Again => {}
-                    Try::More(r, f) => self.finish(i, r, f | F_MORE, false),
+                    Try::Again => {
+                        seen!("retry, nothing more");
+                    }
+                    Try::More(r, f) => {
+                        seen!("retry, more was there");
+                        self.finish(i, r, f | F_MORE, false);
+                    }
                     Try::Done(r, f) => {
+                        seen!("retry, ends it");
+                        seen!("retry, ends it before others" if self.slots[i as usize].wait_next != NONE);
                         self.unlink(i);
                         self.finish(i, r, f, true);
                     }
@@ -560,6 +597,7 @@ impl Queue {
             let next = self.slots[i as usize].wait_next;
             if self.slots[i as usize].state == State::Queued {
                 // Last delivery not yet taken.
+                seen!("edge, a delivery is not taken");
                 if on == Wait::Poll {
                     self.widen(i);
                 }
@@ -567,13 +605,23 @@ impl Queue {
                 continue;
             }
             match self.attempt(i) {
-                Try::Again if on != Wait::Poll => break,
+                Try::Again if on != Wait::Poll => {
+                    seen!("edge, would block");
+                    seen!("edge, would block before others" if next != NONE);
+                    seen!("edge, a part had moved" if self.slots[i as usize].progress > 0);
+                    break;
+                }
                 Try::Again => prev = i,
                 Try::More(r, f) => {
+                    seen!("edge, a delivery");
                     self.finish(i, r, f | F_MORE, false);
                     prev = i;
                 }
                 Try::Done(r, f) => {
+                    seen!("edge, ends a waiter");
+                    seen!("edge, ends one before others" if next != NONE && on != Wait::Poll);
+                    seen!("edge, ends one behind others" if prev != NONE && on != Wait::Poll);
+                    seen!("edge, ends a poll beside data" if on == Wait::Poll && !(self.list(fd, Wait::Read).is_empty() && self.list(fd, Wait::Write).is_empty()));
                     self.unlink_after(fd, on, prev, i);
                     self.finish(i, r, f, true);
                 }
@@ -587,7 +635,9 @@ impl Queue {
     fn widen(&mut self, i: u32) {
         let slot = &mut self.slots[i as usize];
         if let Op::Poll { fd, events, .. } = slot.op {
-            slot.res |= sys::poll(raw(fd), events).max(0);
+            let fired = sys::poll(raw(fd), events).max(0);
+            seen!("edge, widens a poll" if fired & !slot.res != 0);
+            slot.res |= fired;
         }
     }
 
@@ -608,6 +658,8 @@ impl Queue {
         if self.done.is_empty() && self.retry.is_empty() {
             return;
         }
+        seen!("submit, signals what waits");
+        seen!("submit, signals a retry" if self.done.is_empty());
         if let Some(poller) = self.poller() {
             poller.arm(Some(Instant::now()));
         }
@@ -618,6 +670,9 @@ impl Queue {
         let expired = fired && self.poller().is_some_and(|poller| poller.expired());
         let waiting = self.timer_heap.len();
         self.fire_due();
+        seen!("timers, several at once" if self.timer_heap.len() + 1 < waiting);
+        seen!("timers, one" if self.timer_heap.len() + 1 == waiting);
+        seen!("timers, the poller's went off for nothing" if expired && self.timer_heap.len() == waiting);
         if expired || self.timer_heap.len() != waiting {
             self.arm_timer();
         }
@@ -739,6 +794,7 @@ impl Queue {
         // Added to the poller means pollable, so no stat is needed past the first wait.
         let added = self.watches.get(fd as usize).is_some_and(|w| w.added);
         if !added && sys::regular(fd) {
+            seen!("a file op that would block, blocks");
             return once(sys::rw(fd, mem, write));
         }
         if !unsupported {
@@ -772,9 +828,15 @@ impl Queue {
             let have = self.slots[i as usize].progress;
             let r = sys::recv(fd, mem.part(have as usize, mem.len()));
             match r {
-                r if r == -Errno::AGAIN.raw_os_error() => return Try::Again,
+                r if r == -Errno::AGAIN.raw_os_error() => {
+                    seen!("a whole receive waits for the rest" if have > 0);
+                    return Try::Again;
+                }
                 r if r < 0 && have == 0 => return Try::Done(r, 0),
-                r if r <= 0 => return Try::Done(have as i32, 0),
+                r if r <= 0 => {
+                    seen!("a whole receive ends short");
+                    return Try::Done(have as i32, 0);
+                }
                 r if have as usize + r as usize >= mem.len() => {
                     return Try::Done(mem.len() as i32, 0);
                 }
@@ -791,9 +853,15 @@ impl Queue {
         loop {
             let have = self.slots[i as usize].progress as usize;
             match sys::send(fd, mem.part(have, end - have)) {
-                r if r == -Errno::AGAIN.raw_os_error() => return Try::Again,
+                r if r == -Errno::AGAIN.raw_os_error() => {
+                    seen!("a whole send waits for the rest" if have > 0);
+                    return Try::Again;
+                }
                 r if r < 0 && have == 0 => return Try::Done(r, 0),
-                r if r <= 0 => return Try::Done(have as i32, 0),
+                r if r <= 0 => {
+                    seen!("a whole send ends short");
+                    return Try::Done(have as i32, 0);
+                }
                 r if have + r as usize >= end => return Try::Done(end as i32, 0),
                 r => self.slots[i as usize].progress = (have + r as usize) as u32,
             }
