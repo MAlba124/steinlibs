@@ -568,6 +568,10 @@ fn check_datagrams_round_trip(back: Backend) {
 /// Lift the soft descriptor limit to the hard one, at most 8192, once. Darwin starts at
 /// 256, fewer than the busiest tests hold.
 fn raise_fd_limit() {
+    // Miri has no `getrlimit`.
+    if cfg!(miri) {
+        return;
+    }
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let mut lim = libc::rlimit {

@@ -622,3 +622,50 @@ fn slots_are_made_on_first_use_and_stay_put() {
     assert_eq!(table.slots.as_ptr(), place, "the table moved");
     assert_invariants(&table);
 }
+
+/// A range the kernel got.
+struct Lent(queue::Mem);
+
+// SAFETY: only read, by the thread, while the table holds its backing.
+unsafe impl Send for Lent {}
+
+/// For Miri. The kernel reads the rest of a shared send after its op was cancelled, while
+/// the table moves the payload to quarantine and makes room for others. Only its last
+/// completion frees the bytes.
+#[test]
+fn a_cancelled_shared_send_is_read_until_it_is_reaped() {
+    let mut table = Table::with_quarantine(2, 2);
+    let (payload, weak) = shared_payload((0..32).collect());
+    let mut send = Op::new(Kind::SendShared, 5);
+    send.len = 32;
+    let sending = table.insert_in_flight(send, payload).expect("slot");
+    table.mark_submitted(sending, queue::Key(7), false);
+    let rest = Lent(table.advance_send_shared(sending, 20).expect("the rest"));
+
+    let (cancel, cancelled) = std::sync::mpsc::channel();
+    let (finish, finished) = std::sync::mpsc::channel();
+    let kernel = std::thread::spawn(move || {
+        let rest = &rest;
+        cancelled.recv().expect("a cancel");
+        let sum: u32 = (0..rest.0.len())
+            // SAFETY: in flight until this thread says it finished.
+            .map(|at| u32::from(unsafe { rest.0.ptr().add(at).read() }))
+            .sum();
+        finish.send(sum).expect("a table that listens");
+    });
+    table.cancel_in_flight(sending).expect("cancel");
+    cancel.send(()).expect("kernel");
+    let other = table.insert_in_flight(op(), Payload::None).expect("room");
+    assert_eq!(finished.recv().expect("kernel"), (20..32).sum());
+    kernel.join().expect("kernel");
+
+    assert!(weak.upgrade().is_some());
+    drop(
+        table
+            .reap_quarantined(sending.to_user_data())
+            .expect("reap"),
+    );
+    assert!(weak.upgrade().is_none());
+    table.free_active(other).expect("free");
+    assert_invariants(&table);
+}

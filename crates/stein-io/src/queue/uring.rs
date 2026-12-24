@@ -113,6 +113,10 @@ pub(super) struct Ring {
 
 impl Ring {
     pub(super) fn new(setup: &Setup, slots: u32) -> Result<Ring, IoError> {
+        // Miri stops the program at `io_uring_setup`, so it sees a kernel without the ring.
+        if cfg!(miri) {
+            return Err(IoError::Kernel(Errno::NOSYS));
+        }
         let entries = slots.clamp(8, 4096).next_power_of_two();
         let (ring, flags) = build(setup, entries).map_err(errno_of)?;
         // Requires EXT_ARG (5.11) and RW_CUR_POS (5.6).

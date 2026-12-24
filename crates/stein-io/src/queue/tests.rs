@@ -1569,6 +1569,8 @@ mod behind_multi;
 mod chain_cancel;
 mod chain_room;
 #[cfg(target_os = "linux")]
+mod kernel_reach;
+#[cfg(target_os = "linux")]
 mod large_open;
 mod lazy;
 mod long_wait;

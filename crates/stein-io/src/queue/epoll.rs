@@ -34,6 +34,17 @@ pub(super) struct Poll {
 }
 
 impl Poll {
+    /// Miri has no `timerfd` and only edge triggered epoll. An unwatched eventfd stands in,
+    /// the tick's own timeout fires the timers.
+    #[cfg(miri)]
+    pub(super) fn new() -> Result<Poll, IoError> {
+        let ep = epoll::create(epoll::CreateFlags::CLOEXEC).map_err(IoError::Kernel)?;
+        let timer = rustix::event::eventfd(0, rustix::event::EventfdFlags::NONBLOCK);
+        let timer = timer.map_err(IoError::Kernel)?;
+        Ok(Poll { ep, timer })
+    }
+
+    #[cfg(not(miri))]
     pub(super) fn new() -> Result<Poll, IoError> {
         use rustix::time::{TimerfdClockId, TimerfdFlags, timerfd_create};
         let ep = epoll::create(epoll::CreateFlags::CLOEXEC).map_err(IoError::Kernel)?;
@@ -56,7 +67,12 @@ impl Poll {
         }
     }
 
+    /// Nothing to arm, see [`Poll::new`].
+    #[cfg(miri)]
+    pub(super) fn arm(&self, _at: Option<Instant>) {}
+
     /// Arm for `at`, or disarm. Past deadlines arm 1ns out since zero disarms.
+    #[cfg(not(miri))]
     pub(super) fn arm(&self, at: Option<Instant>) {
         use rustix::time::{Itimerspec, TimerfdTimerFlags, Timespec, timerfd_settime};
         let after = at.map_or(Duration::ZERO, |at| {

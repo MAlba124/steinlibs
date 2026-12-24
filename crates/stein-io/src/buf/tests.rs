@@ -336,3 +336,36 @@ fn a_reserve_is_refused_while_a_buffer_is_on_loan() {
     b.reserve(2).expect("all free");
     assert_eq!(b.available(), 2);
 }
+
+/// A pointer the kernel got.
+struct Lent(*mut u8, usize);
+
+// SAFETY: the test touches the buffer again only after joining the thread.
+unsafe impl Send for Lent {}
+
+/// For Miri. No view of another buffer may cover one the kernel writes meanwhile.
+#[test]
+fn the_kernel_fills_a_lent_buffer_beside_views_of_the_others() {
+    let mut b = Bufs::owned(3, 16).expect("arena");
+    let (left, middle, right) = (b.take().unwrap(), b.take().unwrap(), b.take().unwrap());
+    let kept = dup(&middle);
+    let index = b.lend(middle).expect("lent");
+    let (at, len) = b.raw(index).expect("its bytes");
+    let lent = Lent(at, len);
+    let kernel = std::thread::spawn(move || {
+        let lent = &lent;
+        for offset in 0..lent.1 {
+            // SAFETY: lent to this thread until the join.
+            unsafe { lent.0.add(offset).write(0xaa) };
+        }
+    });
+    b.bytes_mut(&left).fill(1);
+    let src = Buf { id: left, len: 16 };
+    assert_eq!(b.copy_into(&right, 0, &src), 16);
+    assert_eq!(b.bytes(&right), [1; 16]);
+    assert!(b.bytes(&kept).is_empty() && b.bytes_mut(&kept).is_empty());
+    kernel.join().expect("kernel");
+    let landed = b.land(index);
+    assert_eq!(b.bytes(&landed), [0xaa; 16]);
+    assert_eq!(b.filled(&src), [1; 16]);
+}

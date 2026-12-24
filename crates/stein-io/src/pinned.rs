@@ -88,3 +88,6 @@ impl<T> Drop for Pinned<T> {
 
 #[cfg(all(kani, feature = "driver"))]
 mod kani_proofs;
+
+#[cfg(all(test, feature = "driver"))]
+mod tests;
