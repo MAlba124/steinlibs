@@ -64,6 +64,8 @@ pub enum ArenaError {
     ZeroSized,
     /// Alignment is not a power of two. Carries the requested alignment.
     BadAlign(usize),
+    /// A [`Run`] given back to a [`Chunks`] that does not have all of it handed out.
+    NotOut(Run),
 }
 
 impl fmt::Display for ArenaError {
@@ -83,6 +85,7 @@ impl fmt::Display for ArenaError {
             ),
             Self::ZeroSized => write!(f, "zero sized element type"),
             Self::BadAlign(align) => write!(f, "alignment {align} is not a power of two"),
+            Self::NotOut(run) => write!(f, "{} chunks at {} are not out", run.count, run.at),
         }
     }
 }
@@ -357,12 +360,14 @@ pub(crate) fn reservation(bytes: usize, page: usize, limit: usize) -> Option<usi
 
 mod allocator;
 pub mod bump;
+pub mod chunks;
 pub mod counting;
 pub mod grow;
 pub mod interner;
 pub mod prefetch;
 pub mod text;
 pub use bump::{Bump, Zero};
+pub use chunks::{Chunks, Run};
 pub use counting::Counting;
 pub use grow::Grow;
 pub use interner::Interner;

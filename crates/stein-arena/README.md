@@ -11,6 +11,8 @@ full reservation is an `ArenaError::Full`, not a reallocation.
   for bytes that are stored once and looked up later.
 - `Grow`: a list of `Copy` values that grows in place inside its own reservation, so a
   pointer into it stays valid while it grows.
+- `Chunks`: equal chunks handed out in runs and taken back in any order, with idle ones
+  returned to the kernel on request. The backing for pools whose size classes share memory.
 - `Text`: UTF-8 text on a `Grow`, checked once when it is committed.
 - `Interner`: strings in, dense `u32` ids out, each distinct string stored once.
 
