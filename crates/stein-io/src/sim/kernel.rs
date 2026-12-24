@@ -150,6 +150,11 @@ impl Kernel {
         }
     }
 
+    /// A state worth counting was reached.
+    pub(super) fn saw(&mut self, state: &'static str) {
+        super::tally(state);
+    }
+
     /// Record a broken rule. The first one counts, what follows may be its doing.
     #[cold]
     pub(super) fn fail(&mut self, text: String) {

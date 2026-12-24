@@ -1,6 +1,6 @@
 //! A program on the driver, and what it must see.
 
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -75,6 +75,10 @@ struct Turn {
     count: usize,
     size: u32,
     ops: usize,
+    /// The queue was full since everything last settled, so a re-arm may have found no slot.
+    pressed: bool,
+    /// It waits on the driver's descriptor in a loop of its own, see [`Io::as_fd`].
+    embed: bool,
     /// No cancel or close since everything last settled, so the tables hold only flights.
     clean: bool,
     fds: Vec<i32>,
@@ -107,6 +111,11 @@ pub(super) fn run(plan: &Plan) -> Result<(), Broken> {
         });
         turn.rng = Rng::new(step.seed ^ 0x5eed);
         turn.step(*step)?;
+        turn.feel_pressure();
+        turn.count_states();
+        if let Some(text) = turn.io.unsound() {
+            return Err(broken(text));
+        }
         check()?;
     }
     turn.end(plan)
@@ -132,8 +141,19 @@ impl Turn {
         let mut rng = Rng::new(plan.seed ^ 0xf10e);
         let (ops, bufs) = (plan.ops as usize, plan.bufs as usize);
         let mut store = Storage::new(ops, bufs);
+        // Apart from the other choices, so they stay as they were without these.
+        let mut shape = Rng::new(plan.seed ^ 0xbed);
+        let (slots, embed) = kernel(|kernel| {
+            let per_op = kernel.mix.get(Knob::per_op);
+            let (least, most) = (
+                kernel.mix.get(Knob::spare_min),
+                kernel.mix.get(Knob::spare_max),
+            );
+            let slots = per_op * plan.ops + shape.between(least, most);
+            (slots as usize, shape.chance(kernel.mix.get(Knob::embed)))
+        });
         // The room the default makes, without its share for a large process.
-        store.queue = queue::Owned::with_rings(2 * ops + 16, 64, 1);
+        store.queue = queue::Owned::with_rings(slots.max(1), 64, 1);
         let size = if rng.chance(300) { 700 } else { 320 };
         let made = match plan.backing {
             Backing::Deferred => Io::single_issuer(store, size),
@@ -156,6 +176,8 @@ impl Turn {
             count: bufs,
             size,
             ops,
+            pressed: false,
+            embed,
             clean: true,
             fds: Vec::new(),
             most_fds: plan.fds as usize,
@@ -349,7 +371,61 @@ impl Turn {
             2 => Duration::from_millis(5),
             _ => Duration::from_millis(80),
         };
-        tolerate(self.io.tick(Some(timeout)).map(drop))
+        match self.embed {
+            true => self.embedded_turn(timeout),
+            false => tolerate(self.io.tick(Some(timeout)).map(drop)),
+        }
+    }
+
+    /// A turn of a loop that waits on the driver's descriptor. Flush, take what is done, and
+    /// tick only once the descriptor is readable, as [`Io::as_fd`] says.
+    fn embedded_turn(&mut self, limit: Duration) -> Result<(), Broken> {
+        self.feel_pressure();
+        // Known, a flush arms no receive that waited for a buffer.
+        if !super::known()
+            && self
+                .io
+                .odd()
+                .contains(&("a waiting receive could be armed", true))
+        {
+            return tolerate(self.io.tick(Some(Duration::ZERO)).map(drop));
+        }
+        self.chain_ends();
+        tolerate(self.io.flush())?;
+        if !self.io.queued().is_empty() {
+            return check();
+        }
+        let fd = self.io.as_fd().as_raw_fd();
+        let readable = kernel(|kernel| {
+            let until = kernel.now + limit.as_nanos() as u64;
+            kernel.wait_readable(fd, Some(until))
+        });
+        match readable {
+            true => tolerate(self.io.tick(Some(Duration::ZERO)).map(drop)),
+            false => check(),
+        }
+    }
+
+    /// Note a queue whose slots the waiting receives alone could use up. See `pressed`.
+    fn feel_pressure(&mut self) {
+        self.pressed |= self.io.room() <= self.ops || kernel(|kernel| kernel.sq_room() == 0);
+    }
+
+    /// For `count=1`.
+    fn count_states(&mut self) {
+        if !super::counting() {
+            return;
+        }
+        let odd = self.io.odd();
+        let unread = self.io.queued().len() > self.ops;
+        kernel(|kernel| {
+            for (state, _) in odd.iter().filter(|(_, now)| *now) {
+                kernel.saw(state);
+            }
+            if unread {
+                kernel.saw("more completions unread than ops");
+            }
+        });
     }
 
     fn pick_flight(&mut self) -> Option<usize> {
@@ -392,12 +468,14 @@ impl Turn {
             return Ok(());
         };
         let flight = self.flights[at].clone();
-        // The program would lose the socket's number, so it closes instead.
-        if flight.kind == Knob::d_connect {
+        // Its socket is the program's to close, by the number it asked for.
+        let connect = flight.kind == Knob::d_connect;
+        if (connect && self.ended(&flight)) || !self.may_close(flight.fd) {
             return Ok(());
         }
         // An open or accept that ended gave a descriptor, which the program has to see.
-        if !self.io.cancel(flight.op) {
+        // One the driver could not arm again lost its slot before its completion is taken.
+        if !self.io.cancel(flight.op) && !self.ended(&flight) {
             return Err(broken(format!(
                 "{:?} in flight could not be cancelled",
                 flight.kind
@@ -411,13 +489,35 @@ impl Turn {
             flight.kind, flight.fd
         ));
         self.forget(at);
-        check()
+        match connect {
+            true => self.close_fd(flight.fd),
+            false => check(),
+        }
+    }
+
+    /// False when a known fault would strike now.
+    fn may_close(&mut self, fd: i32) -> bool {
+        // Known, a submit that fails before a ring peer's close leaves posts naming it, and
+        // a close the queue has no slot for runs before the entries that wait. With the
+        // submission queue full and no memory to submit it that close does too, and a
+        // cancel is lost.
+        let peer = self.peer.is_some_and(|peer| peer.fd() == fd);
+        let entries = 2 * self.ops + 2;
+        let full = self.io.room() == 0 || kernel(|kernel| kernel.sq_room() < entries);
+        if self.ring && !super::known() && (peer || full) {
+            self.chain_ends();
+            return self.io.flush().is_ok();
+        }
+        true
     }
 
     fn stop(&mut self) -> Result<(), Broken> {
         let Some(at) = self.pick_flight() else {
             return Ok(());
         };
+        if !self.may_close(-1) {
+            return Ok(());
+        }
         let (op, kind) = (self.flights[at].op, self.flights[at].kind);
         let last = self
             .io
@@ -441,14 +541,8 @@ impl Turn {
         }
         let at = self.rng.below(count) as usize;
         let fd = self.fds[at];
-        // Known, a submit that fails before a ring peer's close leaves posts naming it, and
-        // a close the queue has no slot for runs before the entries that wait.
-        let peer = self.peer.is_some_and(|peer| peer.fd() == fd);
-        if self.ring && !super::known() && (peer || self.io.room() == 0) {
-            self.chain_ends();
-            if self.io.flush().is_err() {
-                return Ok(());
-            }
+        if !self.may_close(fd) {
+            return Ok(());
         }
         self.fds.swap_remove(at);
         self.close_fd(fd)
@@ -536,6 +630,7 @@ impl Turn {
         match error {
             IoError::OpsFull if !self.clean => Ok(()),
             IoError::OpsFull if self.flights.len() >= self.ops => Ok(()),
+            IoError::OpsFull if self.pressed || self.io.room() == 0 => Ok(()),
             IoError::BuffersFull | IoError::Kernel(Errno::AGAIN | Errno::BUSY) => Ok(()),
             // The epoll set takes memory.
             IoError::Kernel(Errno::NOMEM) if !self.ring => Ok(()),
@@ -856,7 +951,13 @@ impl Turn {
                 }
             }
             Knob::d_path => Some(match self.rng.below(3) {
-                0 => self.io.rename(dir, first, CWD, second),
+                // Often from one directory of the program's to another.
+                0 => {
+                    let other = self.pick_file(|object| object == Object::Dir);
+                    let other = other.map_or(CWD, |(fd, _)| fd);
+                    flight.other = if other == CWD { -1 } else { other };
+                    self.io.rename(dir, first, other, second)
+                }
                 1 => self.io.unlink(dir, first, self.rng.chance(200)),
                 _ => self.io.mkdir(dir, first, mode),
             }),
@@ -1234,6 +1335,8 @@ impl Turn {
             libc::ECANCELED => flight.stopped || (flight.chain != 0 && self.ring),
             libc::EINTR => flight.stopped,
             libc::ENOMEM => !self.ring,
+            // A re-arm, or the rest of a short send, found no queue slot.
+            libc::ENOBUFS | libc::EAGAIN if self.pressed => true,
             errno => of_kind.contains(&errno),
         };
         match known {
@@ -1251,7 +1354,11 @@ impl Turn {
         let mut quiet = 0;
         for _ in 0..200 {
             self.release_all()?;
-            tolerate(self.io.tick(Some(Duration::ZERO)).map(drop))?;
+            match self.embed {
+                // The flush signals by a timer a nanosecond out.
+                true => self.embedded_turn(Duration::from_micros(1))?,
+                false => self.looked_for_work()?,
+            }
             // Completions of cancels and closes are not shown.
             let more = kernel(|kernel| kernel.rings.iter().any(super::ring::Ring::has_news));
             quiet = if more { 0 } else { quiet + 1 };
@@ -1339,6 +1446,19 @@ impl Turn {
         }
         kernel(|kernel| kernel.calm = false);
         check()
+    }
+
+    /// A tick that does not wait finds nothing unless [`Io::pending`] said it may.
+    fn looked_for_work(&mut self) -> Result<(), Broken> {
+        self.feel_pressure();
+        let pending = self.io.pending();
+        // A worker or the clock may bring something between the two calls.
+        let moving = kernel(|kernel| kernel.timers() > 0 || kernel.worker_out());
+        tolerate(self.io.tick(Some(Duration::ZERO)).map(drop))?;
+        match pending || moving || self.io.queued().is_empty() {
+            true => check(),
+            false => Err(broken("a tick found work that was not pending".into())),
+        }
     }
 
     fn may_wait(&self, flight: &Flight) -> bool {
@@ -1453,7 +1573,11 @@ impl Turn {
         }
         for _ in 0..200 {
             self.release_all()?;
-            tolerate(self.io.tick(Some(Duration::from_millis(20))).map(drop))?;
+            self.feel_pressure();
+            match self.embed {
+                true => self.embedded_turn(Duration::from_millis(20))?,
+                false => tolerate(self.io.tick(Some(Duration::from_millis(20))).map(drop))?,
+            }
             while let Some(done) = self.io.next_completion() {
                 self.complete(done)?;
             }

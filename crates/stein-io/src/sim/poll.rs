@@ -231,6 +231,30 @@ impl Kernel {
         events
     }
 
+    /// `poll(2)` on a ring or an epoll for reading, until `until`. A ring is readable with
+    /// completions or, set up with `DEFER_TASKRUN`, task work to run, an epoll with a ready
+    /// descriptor. On the other rings the wait itself runs task work.
+    pub(super) fn wait_readable(&mut self, fd: RawFd, until: Option<u64>) -> bool {
+        let Some(desc) = self.desc_of(fd) else {
+            return false;
+        };
+        loop {
+            let ready = match self.object(desc) {
+                Object::Ring(ring) => self.ring_readable(ring),
+                _ => (0..self.interests.len()).any(|at| {
+                    let interest = self.interests[at];
+                    interest.epoll == desc
+                        && interest.since != 0
+                        && self.readiness(interest.desc) & (interest.events | ALWAYS) != 0
+                }),
+            };
+            if ready || !self.idle_wait(until) {
+                note!(self, "   poll(own fd) says {ready}");
+                return ready;
+            }
+        }
+    }
+
     /// `poll(2)` of one descriptor, without waiting.
     pub(super) fn poll_now(&mut self, fd: RawFd, events: u32) -> u32 {
         self.races();

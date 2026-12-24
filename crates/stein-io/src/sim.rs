@@ -12,8 +12,8 @@
 
 use std::cell::{Cell, RefCell};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Once;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Once;
 use std::time::{Duration, Instant};
 
 use kernel::Kernel;
@@ -66,6 +66,11 @@ pub(crate) fn seen(what: &'static str) {
     if active() {
         tally(what);
     }
+}
+
+/// States are counted in this run.
+fn counting() -> bool {
+    SEEN.with_borrow(Option::is_some)
 }
 
 /// [`seen`] from within the fake kernel or a program.

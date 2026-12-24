@@ -640,6 +640,84 @@ impl Io {
         self.q.room()
     }
 
+    /// The first count or index that does not agree with the tables, for the simulation.
+    #[cfg(all(test, sim))]
+    pub(crate) fn unsound(&self) -> Option<String> {
+        const CHECKED: usize = 64;
+        let mut live = [0; CHECKED];
+        let mut chained = [0; CHECKED];
+        self.ops.visit_fds(|fd, in_chain| {
+            let counts = if in_chain { &mut chained } else { &mut live };
+            if let Some(count) = counts.get_mut(fd as usize) {
+                *count += 1;
+            }
+        });
+        for (fd, counts) in self.fd_counts.iter().enumerate().take(CHECKED) {
+            if (counts.live, counts.chained) != (live[fd], chained[fd]) {
+                let (has, of) = (counts.live, counts.chained);
+                return Some(format!(
+                    "fd {fd} counts {has} and {of} for {} live and {} chained",
+                    live[fd], chained[fd]
+                ));
+            }
+        }
+        if let Some((fd, ..)) = self.parked.iter().find(|(fd, ..)| !self.is_fd_chained(*fd)) {
+            return Some(format!("the close of fd {fd} is parked for nothing"));
+        }
+        let ring_bufs = 0..self.bufs.reserved();
+        let in_ring = ring_bufs.filter(|bid| !self.bufs.loaned_at(*bid)).count();
+        if self.group.is_some() && usize::from(self.ring_free) != in_ring {
+            let free = self.ring_free;
+            return Some(format!("{free} ring buffers count as free, {in_ring} are"));
+        }
+        let spans = self.span_slots.iter().enumerate();
+        for (pos, slot_index) in spans {
+            let span = self.ops.slot_span(*slot_index);
+            if span.is_none_or(|span| span.pos() as usize != pos) {
+                return Some(format!("span {pos} is not that of slot {slot_index}"));
+            }
+        }
+        None
+    }
+
+    /// States a schedule should reach, for the simulation's count of them.
+    #[cfg(all(test, sim))]
+    pub(crate) fn odd(&mut self) -> [(&'static str, bool); 16] {
+        let waiting = self.ops.first_rearm();
+        let quarantined = self.ops.quarantined();
+        let peers = self.parked.iter().filter(|(_, _, ring)| *ring).count();
+        [
+            ("queue full", self.q.room() == 0),
+            ("op table full", self.ops.len() == self.ops.capacity()),
+            ("op table full of unread", {
+                self.ops.len() == self.ops.capacity() && self.ops.in_flight() == 0
+            }),
+            ("quarantined", quarantined > 0),
+            (
+                "quarantined past the op table",
+                quarantined > self.ops.capacity(),
+            ),
+            ("receive waits for a buffer", waiting.is_some()),
+            ("two receives wait for buffers", {
+                waiting.is_some() && waiting != self.ops.last_rearm()
+            }),
+            ("a waiting receive could be armed", {
+                waiting.is_some_and(|id| self.can_rearm(id))
+            }),
+            ("no buffer free", self.bufs.is_empty()),
+            (
+                "ring of buffers dry",
+                self.group.is_some() && self.ring_free == 0,
+            ),
+            ("mailbox poll deferred", self.mail_rearm),
+            ("wake poll deferred", self.wake_rearm),
+            ("close parked", !self.parked.is_empty()),
+            ("two closes parked", self.parked.len() > 1),
+            ("ring peer parked", peers > 0),
+            ("two region ranges lent", self.span_slots.len() > 1),
+        ]
+    }
+
     fn harvest(&mut self) {
         // Handlers may submit and finish more. This loop takes those in order, no nested harvest.
         if self.harvesting {

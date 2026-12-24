@@ -366,7 +366,14 @@ impl Kernel {
             "   enter(submit {submit}, want {want}, flags {flags:#x})"
         );
         let queued = self.ring(ring).sq.len().min(submit as usize);
+        let full = self.ring(ring).sq.len() == self.ring(ring).entries;
+        if full {
+            self.saw("submission queue full");
+        }
         let taken = self.admitted(ring, queued);
+        if full && taken < queued {
+            self.saw("submission queue full and no memory");
+        }
         if queued > 0 && taken == 0 {
             note!(self, "   enter gives EAGAIN");
             return -libc::EAGAIN;
@@ -502,6 +509,16 @@ impl Kernel {
             Outcome::Punt if !worker => self.punt(ring, at),
             _ => {}
         }
+    }
+
+    /// `io_uring_poll`, see [`Kernel::wait_readable`].
+    pub(super) fn ring_readable(&mut self, ring: u32) -> bool {
+        self.workers(ring);
+        if self.ring(ring).mode != Backing::Deferred {
+            self.task_work(ring);
+        }
+        self.ring(ring).has_news()
+            || (self.ring(ring).mode == Backing::Deferred && self.next_work(ring, true).is_some())
     }
 
     fn killed(&mut self, ring: u32, at: usize) -> bool {
@@ -774,6 +791,18 @@ impl Kernel {
     pub(super) fn slow(&self) -> bool {
         let slow = |request: &Request| matches!(request.stage, Stage::Worker { until, .. } if until > self.now);
         self.rings.iter().any(|ring| ring.requests.iter().any(slow))
+    }
+
+    /// Entries the submission queue still takes.
+    pub(super) fn sq_room(&self) -> usize {
+        let room = |ring: &Ring| ring.entries - ring.sq.len();
+        self.rings.first().map_or(usize::MAX, room)
+    }
+
+    /// A worker has a request, which may end at any time.
+    pub(super) fn worker_out(&self) -> bool {
+        let out = |request: &Request| matches!(request.stage, Stage::Worker { .. });
+        self.rings.iter().any(|ring| ring.requests.iter().any(out))
     }
 
     /// Timeouts and timer descriptors that run.

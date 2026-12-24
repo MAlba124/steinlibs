@@ -30,6 +30,10 @@ knobs! {
     bufs_min = 2,
     bufs_max = 20,
     fds = 4,
+    // The driver's queue slots, this many an op and some to spare. Its default is 2 and 16.
+    per_op = 2,
+    spare_min = 16,
+    spare_max = 16,
     // Room of a socket's two buffers, at most.
     sock_room = 600,
     // What the kernel does, in a thousand.
@@ -51,6 +55,8 @@ knobs! {
     drift = 250,
     // A worker's call that takes seconds, longer than a drain waits.
     wedge = 0,
+    // The program waits on the driver's descriptor in a loop of its own, not in a tick.
+    embed = 300,
     // The program takes a part of what is there.
     lazy = 300,
     // Memory pressure in the middle of a chain, which cuts it. Off, see SIM.md.
