@@ -53,16 +53,17 @@ struct Posted {
     dropped: bool,
 }
 
-impl Posted {
-    const EMPTY: Posted = Posted {
-        value: 0,
-        chained: false,
-        dropped: true,
-    };
+/// A second driver, which only gets values the first posts.
+struct Far {
+    /// `None` once dropped, which its mailboxes may outlive.
+    io: Option<Io>,
+    peers: Vec<Peer>,
+    posted: Vec<Posted>,
 }
 
 struct Turn {
     io: Io,
+    far: Option<Far>,
     ring: bool,
     rng: Rng,
     ledger: Ledger,
@@ -167,6 +168,7 @@ impl Turn {
         let mut turn = Turn {
             ring: io.backend() == Backend::Uring,
             io,
+            far: None,
             rng,
             ledger: Ledger::default(),
             flights: Vec::new(),
@@ -232,11 +234,10 @@ impl Turn {
     fn pick_fd(&mut self, write: bool, fits: impl Fn(Object) -> bool) -> Option<(i32, Object)> {
         let count = self.fds.len();
         let skip = self.rng.below(count as u32) as usize;
-        let mail = self.peer.map(|peer| peer.fd());
         for turn in 0..count {
             let fd = self.fds[(skip + turn) % count];
             // Bytes other than a post's are not for a mailbox.
-            if mail == Some(fd) {
+            if self.is_peer(fd) {
                 continue;
             }
             let object = self.object(fd);
@@ -337,6 +338,7 @@ impl Turn {
             }
             Knob::d_settle => self.settle()?,
             Knob::d_outside => self.wait_outside()?,
+            Knob::d_far => self.far_step()?,
             kind => self.start(kind)?,
         }
         Ok(())
@@ -443,10 +445,8 @@ impl Turn {
     fn forget(&mut self, at: usize) {
         let flight = self.flights.swap_remove(at);
         self.clean = false;
-        if flight.kind == Knob::d_post {
-            for posted in &mut self.posted {
-                posted.dropped |= posted.value == flight.at;
-            }
+        for posted in self.posted_by(flight.kind).into_iter().flatten() {
+            posted.dropped |= posted.value == flight.at;
         }
         let queued = self.queued(flight.op);
         if queued > 0 {
@@ -501,7 +501,7 @@ impl Turn {
         // a close the queue has no slot for runs before the entries that wait. With the
         // submission queue full and no memory to submit it that close does too, and a
         // cancel is lost.
-        let peer = self.peer.is_some_and(|peer| peer.fd() == fd);
+        let peer = self.is_peer(fd);
         let entries = 2 * self.ops + 2;
         let full = self.io.room() == 0 || kernel(|kernel| kernel.sq_room() < entries);
         if self.ring && !super::known() && (peer || full) {
@@ -552,6 +552,9 @@ impl Turn {
         kernel(|kernel| kernel.set_owner(fd, Owner::Closing));
         if self.peer.is_some_and(|peer| peer.fd() == fd) {
             self.peer = None;
+        }
+        if let Some(far) = &mut self.far {
+            far.peers.retain(|peer| peer.fd() != fd);
         }
         note_it(format!("   io.close({fd})"));
         if !self.io.close(fd) {
@@ -675,8 +678,8 @@ impl Turn {
                 check()
             }
             Err(error) => {
-                if kind == Knob::d_post {
-                    self.posted.pop();
+                if let Some(posted) = self.posted_by(kind) {
+                    posted.retain(|posted| posted.value != flight.at);
                 }
                 self.refused(kind, error)
             }
@@ -816,6 +819,7 @@ impl Turn {
                 some(self.io.timeout(Duration::from_nanos(flight.at)))
             }
             Knob::d_post => self.issue_post(flight),
+            Knob::d_far => self.issue_far(flight),
             Knob::d_sockopt => {
                 let buf = self.take_buf(&1i32.to_ne_bytes())?;
                 let level = libc::SOL_SOCKET;
@@ -830,8 +834,6 @@ impl Turn {
             let mailbox = match self.io.mailbox() {
                 Ok(mailbox) => mailbox,
                 Err(error) => {
-                    // No value to take back, `start` drops this one.
-                    self.posted.push(Posted::EMPTY);
                     return Some(Err(error));
                 }
             };
@@ -847,6 +849,127 @@ impl Turn {
             value: flight.at,
             chained: self.linking || self.open != 0,
             dropped: false,
+        });
+        Some(self.io.post(peer, flight.at))
+    }
+
+    /// Values the operations of one kind put on their way.
+    fn posted_by(&mut self, kind: Knob) -> Option<&mut Vec<Posted>> {
+        match kind {
+            Knob::d_post => Some(&mut self.posted),
+            Knob::d_far => self.far.as_mut().map(|far| &mut far.posted),
+            _ => None,
+        }
+    }
+
+    fn is_peer(&self, fd: i32) -> bool {
+        let far = self.far.iter().flat_map(|far| &far.peers);
+        self.peer.iter().chain(far).any(|peer| peer.fd() == fd)
+    }
+
+    /// The second driver comes, goes, looks at its mail or is sent some.
+    fn far_step(&mut self) -> Result<(), Broken> {
+        let pick = self.rng.below(100);
+        let Some(far) = &mut self.far else {
+            let store = Storage::new(1 + pick as usize % 3, 2);
+            let made = match self.ring {
+                true => Io::single_issuer(store, 64),
+                false => Io::with_backend(store, 64, Backend::Epoll),
+            };
+            let io = made.map_err(|error| broken(format!("no second driver, {error}")))?;
+            note_it(format!("   second driver {:?}", io.ring_flags()));
+            self.far = Some(Far {
+                io: Some(io),
+                peers: Vec::new(),
+                posted: Vec::new(),
+            });
+            return check();
+        };
+        match pick {
+            0..=1 => {
+                note_it("   drops the second driver".into());
+                far.io = None;
+                far.posted.clear();
+                check()
+            }
+            2..=34 => self.far_looks(Duration::from_micros(300)),
+            _ => self.start(Knob::d_far),
+        }
+    }
+
+    /// A turn of the second driver, whose values come in the order they were posted.
+    fn far_looks(&mut self, limit: Duration) -> Result<(), Broken> {
+        let Some(far) = &mut self.far else {
+            return Ok(());
+        };
+        let Some(io) = &mut far.io else {
+            return Ok(());
+        };
+        note_it("   second driver ticks".into());
+        tolerate(io.tick(Some(limit)).map(drop))?;
+        while let Some(done) = io.next_completion() {
+            note_it(format!("   <- second {:?} {:?}", done.kind, done.result));
+            if done.kind != Kind::Msg {
+                return Err(broken("the second driver got more than mail".into()));
+            }
+            if done.result.is_err() {
+                // No memory for the poll of its pipe, so its mail is gone.
+                if self.ring {
+                    return Err(broken("the second driver's mail failed".into()));
+                }
+                far.posted.clear();
+                far.io = None;
+                return check();
+            }
+            let value = done.value().unwrap_or(0);
+            take_posted(&mut far.posted, value)?;
+        }
+        check()
+    }
+
+    fn far_settles(&mut self) -> Result<(), Broken> {
+        for _ in 0..8 {
+            self.far_looks(Duration::ZERO)?;
+        }
+        let lost = |posted: &&Posted| !posted.dropped;
+        let posting = self.flights.iter().any(|flight| flight.kind == Knob::d_far);
+        let lost = self
+            .far
+            .iter()
+            .flat_map(|far| &far.posted)
+            .filter(lost)
+            .count();
+        match lost > 0 && !posting {
+            true => Err(broken(format!(
+                "{lost} values never reached the second driver"
+            ))),
+            false => check(),
+        }
+    }
+
+    fn issue_far(&mut self, flight: &mut Flight) -> Option<Result<OpId, IoError>> {
+        let most = self.rng.between(1, 3) as usize;
+        let far = self.far.as_mut()?;
+        if far.peers.len() < most
+            && let Some(io) = &mut far.io
+        {
+            let mailbox = match io.mailbox() {
+                Ok(mailbox) => mailbox,
+                Err(error) => return Some(Err(error)),
+            };
+            let peer = self.io.peer(mailbox);
+            kernel(|kernel| kernel.set_owner(peer.fd(), Owner::Program));
+            self.fds.push(peer.fd());
+            far.peers.push(peer);
+        }
+        let count = far.peers.len() as u32;
+        let peer = *far.peers.get(self.rng.below(count) as usize)?;
+        flight.fd = peer.fd();
+        flight.at = scramble(u64::from(flight.serial));
+        far.posted.push(Posted {
+            value: flight.at,
+            chained: self.linking || self.open != 0,
+            dropped: far.io.is_none(),
         });
         Some(self.io.post(peer, flight.at))
     }
@@ -1081,22 +1204,7 @@ impl Turn {
                 false => Ok(()),
             };
         }
-        let value = done.value().unwrap_or(0);
-        match self.posted.iter().position(|posted| posted.value == value) {
-            // One sender, so its values come in order.
-            Some(at)
-                if self.posted[..at]
-                    .iter()
-                    .all(|old| old.chained || old.dropped) =>
-            {
-                self.posted.remove(at);
-                Ok(())
-            }
-            Some(_) => Err(broken(format!("value {value:#x} overtook another"))),
-            None => Err(broken(format!(
-                "value {value:#x} was not posted, or came twice"
-            ))),
-        }
+        take_posted(&mut self.posted, done.value().unwrap_or(0))
     }
 
     fn look_at(&mut self, flight: &Flight, done: &Completion) -> Result<(), Broken> {
@@ -1179,7 +1287,12 @@ impl Turn {
                     false => wrong(),
                 }
             }
-            Knob::d_post | Knob::d_ready | Knob::d_path | Knob::d_sync | Knob::d_sockopt
+            Knob::d_post
+            | Knob::d_far
+            | Knob::d_ready
+            | Knob::d_path
+            | Knob::d_sync
+            | Knob::d_sockopt
                 if count != 0 =>
             {
                 wrong()
@@ -1292,8 +1405,8 @@ impl Turn {
         if done.buf.is_some() || done.more {
             return Err(broken(format!("{:?} failed and went on", flight.kind)));
         }
-        if flight.kind == Knob::d_post {
-            self.posted.retain(|posted| posted.value != flight.at);
+        if let Some(posted) = self.posted_by(flight.kind) {
+            posted.retain(|posted| posted.value != flight.at);
         }
         if flight.kind == Knob::d_connect {
             // The number is the program's to close, whatever came of it.
@@ -1312,7 +1425,7 @@ impl Turn {
                 &[libc::ECONNRESET, libc::EPIPE]
             }
             // Its own mailbox pipe is gone.
-            Knob::d_post if !self.ring => &[libc::EPIPE],
+            Knob::d_post | Knob::d_far if !self.ring => &[libc::EPIPE],
             Knob::d_accept | Knob::d_accept_multi => &[libc::ECONNABORTED, libc::EMFILE],
             Knob::d_connect | Knob::d_early => {
                 &[libc::ECONNREFUSED, libc::ECONNRESET, libc::ECONNABORTED]
@@ -1360,7 +1473,12 @@ impl Turn {
                 false => self.looked_for_work()?,
             }
             // Completions of cancels and closes are not shown.
-            let more = kernel(|kernel| kernel.rings.iter().any(super::ring::Ring::has_news));
+            let more = kernel(|kernel| {
+                kernel
+                    .rings
+                    .first()
+                    .is_some_and(super::ring::Ring::has_news)
+            });
             quiet = if more { 0 } else { quiet + 1 };
             while let Some(done) = self.io.next_completion() {
                 self.complete(done)?;
@@ -1396,6 +1514,7 @@ impl Turn {
         if self.dirty && !kernel(|kernel| kernel.slow()) {
             return Err(broken("a wake was lost".into()));
         }
+        self.far_settles()?;
         let posting = |flight: &Flight| flight.kind == Knob::d_post;
         let lost = self.posted.iter().filter(|posted| !posted.dropped).count();
         if lost > 0 && !self.flights.iter().any(posting) {
@@ -1510,6 +1629,7 @@ impl Turn {
         let quiet = plan.quiet_end;
         let Turn {
             io,
+            far,
             empty,
             full,
             mut ledger,
@@ -1526,7 +1646,11 @@ impl Turn {
                 number.owner = Owner::Closing;
             }
         });
-        drop(io);
+        // Either may go first.
+        match plan.seed % 2 {
+            0 => drop((far, io)),
+            _ => drop((io, far)),
+        }
         drop(waker);
         check()?;
         kernel(|kernel| {
@@ -1655,6 +1779,20 @@ fn stray(kernel: &Kernel) -> Option<String> {
         }
     }
     None
+}
+
+/// A posted value came. One sender, so its values come in order.
+fn take_posted(posted: &mut Vec<Posted>, value: u64) -> Result<(), Broken> {
+    match posted.iter().position(|posted| posted.value == value) {
+        Some(at) if posted[..at].iter().all(|old| old.chained || old.dropped) => {
+            posted.remove(at);
+            Ok(())
+        }
+        Some(_) => Err(broken(format!("value {value:#x} overtook another"))),
+        None => Err(broken(format!(
+            "value {value:#x} was not posted, or came twice"
+        ))),
+    }
 }
 
 /// Values and wakes have no operation behind them.

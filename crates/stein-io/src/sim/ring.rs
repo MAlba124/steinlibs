@@ -33,6 +33,28 @@ pub(super) struct Entry {
 
 const _: () = assert!(size_of::<Entry>() == 64);
 
+/// The chain of values posted to a ring, which only keeps them in order.
+const POSTS: u32 = u32::MAX;
+
+impl Entry {
+    const NOP: Entry = Entry {
+        opcode: code::NOP,
+        flags: 0,
+        ioprio: 0,
+        fd: -1,
+        off: 0,
+        addr: 0,
+        len: 0,
+        op_flags: 0,
+        user: 0,
+        buf: 0,
+        personality: 0,
+        other_fd: 0,
+        addr3: 0,
+        pad: 0,
+    };
+}
+
 /// `struct io_uring_cqe`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -857,11 +879,20 @@ impl Kernel {
         }
     }
 
-    /// `IORING_OP_MSG_RING` with data. The target gets it by its own task work.
+    /// `IORING_OP_MSG_RING` with data. A `DEFER_TASKRUN` target gets it by its own task
+    /// work, in the order of the posts, see `io_msg_data_remote`. Older kernels post at once.
     pub(super) fn message(&mut self, desc: u32, value: u64, res: i32) -> i32 {
         let Object::Ring(target) = self.object(desc) else {
             return -libc::EBADFD;
         };
+        if self.ring(target).mode == Backing::Deferred && !self.ring(target).gone {
+            let mut entry = Entry::NOP;
+            entry.user = value;
+            let mut posted = self.prepare(entry, POSTS);
+            posted.stage = Stage::Finish { res, flags: 0 };
+            self.ring(target).requests.push(posted);
+            return 0;
+        }
         self.post(
             target,
             Reply {

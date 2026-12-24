@@ -176,6 +176,8 @@ knobs! {
     // A receive on a socket still connecting, and waits on the driver's descriptor.
     d_early = 0,
     d_outside = 0,
+    // A second driver, that the first posts to. Off, so the plans of old seeds stay.
+    d_far = 0,
     // At one, faults SIM.md lists as known fail a schedule as any other does. At zero the
     // programs stay clear of them.
     known = 0,
