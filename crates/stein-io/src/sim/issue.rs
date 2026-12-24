@@ -38,6 +38,7 @@ impl Kernel {
             paths: [Vec::new(), Vec::new()],
             number: 0,
             to: None,
+            refused: 0,
             follows: false,
             ticket: 0,
             missed: 0,
@@ -72,6 +73,10 @@ impl Kernel {
             }
             code::OPENAT | code::OPENAT2 | code::UNLINKAT | code::MKDIRAT => {
                 request.paths[0] = self.path_in(entry.addr as usize, what);
+                // The name is copied in as the entry is taken, and an empty one is no name.
+                if request.paths[0].iter().all(|byte| *byte == 0) {
+                    request.refused = -libc::ENOENT;
+                }
                 request.number = u64::from(entry.op_flags);
                 if entry.opcode == code::OPENAT2 {
                     // SAFETY: the entry names an `open_how` in the slot's side, flags first.

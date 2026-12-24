@@ -54,6 +54,8 @@ knobs! {
     portion = 300,
     // Slots of the queue program near the end of their generations.
     aged = 50,
+    // An open of an empty path, which the ring refuses as it takes the entry.
+    bad_path = 40,
     // No memory for a new entry of an epoll set.
     no_watch = 15,
     late = 400,

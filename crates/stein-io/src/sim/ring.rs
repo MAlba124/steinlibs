@@ -196,6 +196,8 @@ pub(super) struct Request {
     /// of a multishot message in the two halves.
     pub(super) number: u64,
     pub(super) to: Option<std::net::SocketAddr>,
+    /// The errno the kernel gave as it took the entry, zero for none.
+    pub(super) refused: i32,
     /// Has a link before it.
     pub(super) follows: bool,
     /// Its place in the task work, zero for not in it yet.
@@ -420,7 +422,7 @@ impl Kernel {
         if taken < queued {
             self.saw("submit short");
         }
-        self.submit(ring, taken);
+        let taken = self.submit(ring, taken);
         self.workers(ring);
         let mut waited = 0;
         if flags & GETEVENTS != 0 && taken == queued {
@@ -469,10 +471,14 @@ impl Kernel {
         cut
     }
 
-    fn submit(&mut self, ring: u32, count: usize) {
-        let entries: Vec<Entry> = self.ring(ring).sq.drain(..count).collect();
+    /// Take `count` entries. Without `IORING_SETUP_SUBMIT_ALL` it stops behind one it refused.
+    fn submit(&mut self, ring: u32, count: usize) -> usize {
+        let mut entries: Vec<Entry> = self.ring(ring).sq.drain(..count).collect();
         let (mut open, mut members) = (0, 0);
-        for entry in entries {
+        let mut taken = 0;
+        while taken < entries.len() {
+            let entry = entries[taken];
+            taken += 1;
             let linked = entry.flags & LINK != 0;
             members = if open == 0 { 1 } else { members + 1 };
             if members == 3 {
@@ -494,28 +500,50 @@ impl Kernel {
             );
             self.ring(ring).requests.push(request);
             if !linked {
-                self.issue_first(ring, open);
+                let refused = self.issue_first(ring, open);
                 open = 0;
+                if refused && self.ring(ring).mode == Backing::Plain {
+                    break;
+                }
             }
         }
         // The end of a submit ends a chain left open.
         if open != 0 {
             self.issue_first(ring, open);
         }
+        let left = entries.split_off(taken);
+        self.ring(ring).sq.splice(0..0, left);
+        taken
     }
 
-    /// Issue the entry just taken, or the first of the chain it closed.
-    fn issue_first(&mut self, ring: u32, chain: u32) {
+    /// Issue the entry just taken, or the first of the chain it closed. A chain with a member
+    /// the kernel refused fails whole and runs nothing. True for that.
+    fn issue_first(&mut self, ring: u32, chain: u32) -> bool {
         let requests = &self.ring(ring).requests;
         let at = match chain {
             0 => requests.len() - 1,
             _ => match requests.iter().position(|request| request.chain == chain) {
                 Some(at) => at,
-                None => return,
+                None => return false,
             },
         };
+        let members = &mut self.ring(ring).requests[at..];
+        if members.iter().any(|member| member.refused != 0) {
+            for member in members {
+                let res = match member.refused {
+                    0 => -libc::ECANCELED,
+                    errno => errno,
+                };
+                member.stage = Stage::Finish { res, flags: 0 };
+            }
+            if chain != 0 {
+                self.saw("chain refused at submit");
+            }
+            return true;
+        }
         self.request(ring, at).stage = Stage::Start { woken: false };
         self.attempt(ring, at, false);
+        false
     }
 
     /// Run a request until it ends, waits or goes to a worker.

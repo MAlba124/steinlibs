@@ -79,6 +79,8 @@ struct Flow {
     failed: Vec<u32>,
     /// Chains with a close that failed, which breaks one only from its front.
     unsure: Vec<u32>,
+    /// Chains with a member the kernel refuses to take.
+    refused: Vec<u32>,
 }
 
 fn block_span(block: &[u8; BLOCK]) -> Span {
@@ -174,6 +176,7 @@ impl Flow {
             chains: 0,
             failed: Vec::new(),
             unsure: Vec::new(),
+            refused: Vec::new(),
         };
         kernel(|kernel| {
             for (block, _) in flow.blocks.iter().chain(&flow.lent) {
@@ -555,6 +558,11 @@ impl Flow {
             (_, open) => open,
         };
         self.open = if link { chain } else { 0 };
+        if chain != 0
+            && matches!(op, Op::Open { path, .. } | Op::Open2 { path, .. } if path.len() == 1)
+        {
+            self.refused.push(chain);
+        }
         self.flights.push(Flight {
             user,
             key,
@@ -897,6 +905,21 @@ impl Flow {
                     1 => OFlags::RDONLY,
                     _ => OFlags::RDWR | OFlags::CREATE,
                 };
+                let bad = self
+                    .rng
+                    .chance(kernel(|kernel| kernel.mix.get(Knob::bad_path)));
+                // Known, a close at the front of such a chain never runs and leaks its number.
+                let front = self
+                    .flights
+                    .iter()
+                    .find(|flight| self.open != 0 && flight.chain == self.open);
+                let closes = front.is_some_and(|flight| flight.kind == Knob::q_close);
+                let bad = bad && (super::known() || !closes);
+                let path = if bad {
+                    whole.part(first.len() - 1, 1)
+                } else {
+                    path
+                };
                 match self.rng.chance(300) {
                     true => Op::Open2 {
                         dir,
@@ -1036,6 +1059,10 @@ impl Flow {
                 "{:?} ended before the chain got to it",
                 flight.kind
             )));
+        }
+        // Known, the members before a refused one are cancelled though none failed.
+        if !super::known() && self.refused.contains(&flight.chain) {
+            return Ok(());
         }
         let broke = self.failed.contains(&flight.chain);
         if flight.kind == Knob::q_close && res < 0 {
