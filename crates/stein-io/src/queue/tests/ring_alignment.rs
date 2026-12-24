@@ -217,7 +217,9 @@ fn ring_pages_for_is_usable_in_a_constant() {
     const PAGES: usize = ring_pages_for(1024, 4096);
     assert_eq!(PAGES, 4);
     assert_eq!(ring_pages(1024), ring_pages_for(1024, page_size()));
-    assert_eq!(ring_pages_for(3, 0), 3);
+    // Pages smaller than an entry, and no page size at all.
+    assert_eq!(ring_pages_for(3, 8), 6);
+    assert_eq!(ring_pages_for(3, 0), 0);
 }
 
 /// The constructors only keep sizes, so the queue refuses them, and the store comes back.
