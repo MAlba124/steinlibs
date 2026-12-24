@@ -898,6 +898,7 @@ impl Kernel {
 
     /// The `IORING_ENTER_GETEVENTS` half of an enter.
     fn get_events(&mut self, ring: u32, want: usize, until: Option<u64>) -> i32 {
+        let mut looks = 0;
         loop {
             let once = self.ring(ring).mode == Backing::Deferred && self.strikes(Knob::portion);
             match once {
@@ -922,6 +923,12 @@ impl Kernel {
                 return -libc::EINTR;
             }
             if self.workers(ring) || self.idle_wait(until) {
+                continue;
+            }
+            // A worker that is late gets there. One that waits for good never does.
+            let at_worker = |request: &Request| matches!(request.stage, Stage::Worker { .. });
+            if until.is_none() && looks < 64 && self.ring(ring).requests.iter().any(at_worker) {
+                looks += 1;
                 continue;
             }
             if until.is_none() {

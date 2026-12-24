@@ -129,6 +129,8 @@ knobs! {
     q_stale = 10,
     q_submit = 60,
     q_tick = 150,
+    // A wait without a limit, while a timeout runs that must end it.
+    q_wait = 25,
     q_reap = 150,
     q_provide = 60,
     q_group = 8,

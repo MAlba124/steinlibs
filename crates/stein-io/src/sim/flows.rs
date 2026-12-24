@@ -294,9 +294,15 @@ impl Flow {
             Knob::q_stale => self.stale_cancel()?,
             Knob::q_submit => {
                 self.chain_ends();
-                tolerate(self.queue.submit())?;
+                let sent = self.queue.submit();
+                // The program may now wait on the descriptor, which knows nothing of these.
+                if sent.is_ok() && self.queue.unsubmitted() {
+                    return Err(broken("a submit that went well left entries behind".into()));
+                }
+                tolerate(sent)?;
             }
             Knob::q_tick => self.tick()?,
+            Knob::q_wait => self.wait()?,
             Knob::q_reap => self.reap()?,
             Knob::q_provide => self.provide(),
             Knob::q_group => self.swap_group(),
@@ -338,6 +344,23 @@ impl Flow {
             _ => Duration::from_millis(80),
         };
         tolerate(self.queue.tick(Some(timeout)))
+    }
+
+    /// A tick without a limit returns if a timeout runs, or else it hangs for good.
+    fn wait(&mut self) -> Result<(), Broken> {
+        let runs = |flight: &Flight| {
+            flight.kind == Knob::q_timeout && flight.chain == 0 && !flight.cancelled
+        };
+        if !self.flights.iter().any(runs) {
+            return Ok(());
+        }
+        self.chain_ends();
+        let waited = match self.rng.chance(200) {
+            true => Some(Duration::MAX),
+            false => None,
+        };
+        tolerate(self.queue.tick(waited))?;
+        check()
     }
 
     fn cancel(&mut self) {
