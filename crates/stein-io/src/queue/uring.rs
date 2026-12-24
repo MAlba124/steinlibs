@@ -305,7 +305,8 @@ impl Ring {
     }
 
     pub(super) fn wait(&mut self, timeout: Option<Duration>) -> Result<(), IoError> {
-        if !self.ring.completion().is_empty() {
+        // A wait for one with no time left would still arm a timer and sleep until it fires.
+        if !self.ring.completion().is_empty() || timeout == Some(Duration::ZERO) {
             return self.submit_or_reap();
         }
         let waited = match timeout {
