@@ -137,12 +137,20 @@ pub(super) struct Slot {
     pub(super) mode: PushMode,
 }
 
+/// A slot's first generation. Zero, but for a simulation of the last ones.
+#[cfg(not(all(test, sim)))]
+const fn first_generation() -> u32 {
+    0
+}
+#[cfg(all(test, sim))]
+use crate::sim::first_generation;
+
 impl Slot {
     pub(super) fn new() -> Slot {
         Slot {
             op: Op::Nop,
             user: 0,
-            generation: 0,
+            generation: first_generation(),
             state: State::Free,
             cancel: false,
             on_retry: false,

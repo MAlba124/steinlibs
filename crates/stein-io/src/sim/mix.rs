@@ -46,6 +46,14 @@ knobs! {
     again = 15,
     // A completion queue of a few entries, which overflows where a real one takes a crowd.
     small_cq = 300,
+    // A submission queue of a few entries, which is short of slots as one of more than 4096 is.
+    small_sq = 200,
+    // Readiness that comes between a request's try and its poll, which leaves it to task work.
+    race = 60,
+    // An enter that waits for nothing runs only the task work there was, 20 pieces at most.
+    portion = 300,
+    // Slots of the queue program near the end of their generations.
+    aged = 50,
     // No memory for a new entry of an epoll set.
     no_watch = 15,
     late = 400,
@@ -67,7 +75,7 @@ knobs! {
     // A wrong byte on a stream, which no kernel gives. Shows that a failure is found.
     corrupt = 0,
     // The world moves inside a call too, before it looks at its descriptor.
-    race = 0,
+    race_call = 0,
     // Pipes without `RWF_NOWAIT`, as before Linux 6.4.
     old_pipe = 0,
     // Queue program on epoll. A second operation on a side of a descriptor whose others

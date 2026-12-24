@@ -684,6 +684,8 @@ impl Turn {
             IoError::OpsFull if !self.clean => Ok(()),
             IoError::OpsFull if self.flights.len() >= self.ops => Ok(()),
             IoError::OpsFull if self.pressed || self.io.room() == 0 => Ok(()),
+            // A chain that fills the submission queue has no room for one more.
+            IoError::OpsFull if kernel(|kernel| kernel.sq_full()) => Ok(()),
             IoError::BuffersFull | IoError::Kernel(Errno::AGAIN | Errno::BUSY) => Ok(()),
             // The epoll set takes memory.
             IoError::Kernel(Errno::NOMEM) if !self.ring => Ok(()),

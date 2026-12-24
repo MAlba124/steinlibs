@@ -50,6 +50,8 @@ struct Flight {
 struct Flow {
     queue: Queue,
     ring: bool,
+    /// Slots retire in this schedule.
+    aged: bool,
     rng: Rng,
     ledger: Ledger,
     flights: Vec<Flight>,
@@ -128,6 +130,16 @@ impl Flow {
             punt_reads: rng.chance(200),
             ..Setup::new(want)
         };
+        // The last uses of a slot, after which it is gone.
+        let aged = kernel(|kernel| {
+            let aged = kernel.roll(Knob::aged);
+            kernel.born = if aged {
+                u32::MAX - kernel.rng.below(6)
+            } else {
+                0
+            };
+            aged
+        });
         let small = kernel(|kernel| kernel.strikes(Knob::small_watch));
         let watched = if small { rng.below(8) as usize } else { 64 };
         let store = Owned::with_rings(plan.ops as usize, watched, 4);
@@ -143,6 +155,7 @@ impl Flow {
         };
         let mut flow = Flow {
             ring: queue.backend() == Backend::Uring,
+            aged,
             queue,
             rng,
             ledger: Ledger::default(),
@@ -1461,7 +1474,14 @@ impl Flow {
             let kind = flight.kind;
             return Err(broken(format!("{kind:?} user {} never ends", flight.user)));
         }
-        if self.queue.in_flight() != 0 || self.queue.room() != self.queue_ops() {
+        let retired = self.queue.retired_slots();
+        if retired > 0 {
+            kernel(|kernel| kernel.saw("slot retired"));
+        }
+        if retired > 0 && !self.aged {
+            return Err(broken("a young slot retired".into()));
+        }
+        if self.queue.in_flight() != 0 || self.queue.room() + retired != self.queue_ops() {
             return Err(broken("a slot is lost".into()));
         }
         check()

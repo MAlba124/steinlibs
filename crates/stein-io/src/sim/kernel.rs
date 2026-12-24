@@ -86,6 +86,8 @@ pub(super) struct Kernel {
     pub(super) backing: Backing,
     /// No injected faults and a world that stands still, for checks of what must happen.
     pub(super) calm: bool,
+    /// The program is the driver and not a bare queue.
+    pub(super) driver: bool,
     /// The program drops its queue or driver.
     pub(super) dropping: bool,
     /// Nanoseconds since the start.
@@ -103,6 +105,8 @@ pub(super) struct Kernel {
     pub(super) edges: u32,
     /// Memory the program holds, which no request may touch.
     pub(super) held: Vec<Span>,
+    /// See [`super::first_generation`].
+    pub(super) born: u32,
     /// The first rule broken.
     pub(super) fault: Option<String>,
     pub(super) trace: Option<Vec<String>>,
@@ -131,6 +135,7 @@ impl Kernel {
             mix: mix.clone(),
             backing,
             calm: false,
+            driver: false,
             dropping: false,
             now: 0,
             numbers: Vec::with_capacity(32),
@@ -144,6 +149,7 @@ impl Kernel {
             interests: Vec::with_capacity(16),
             edges: 0,
             held: Vec::with_capacity(64),
+            born: 0,
             fault: None,
             trace: traced.then(Vec::new),
             loud: false,

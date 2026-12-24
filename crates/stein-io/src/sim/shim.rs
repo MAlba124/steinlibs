@@ -219,6 +219,8 @@ impl Submission<'_> {
             let room = queue.sq.len() < queue.entries;
             if room {
                 queue.sq.push(entry);
+            } else {
+                kernel.saw("sq full");
             }
             room
         });
@@ -246,7 +248,11 @@ impl Submission<'_> {
             Submission::Real(queue) => queue.is_full(),
             Submission::Fake(ring) => on_ring(*ring, |kernel, ring| {
                 let queue = &kernel.rings[ring as usize];
-                queue.sq.len() >= queue.entries
+                let full = queue.sq.len() >= queue.entries;
+                if full {
+                    kernel.saw("chain fills sq");
+                }
+                full
             }),
         }
     }
@@ -324,6 +330,7 @@ impl Submitter<'_> {
             // SAFETY: the caller's promise.
             Submitter::Real(real) => unsafe { real.enter::<Arg>(submit, want, flags, arg) },
             Submitter::Fake(ring) => counted(on_ring(*ring, |kernel, ring| {
+                kernel.saw("submit before chain");
                 kernel.ring_enter(ring, submit, want, flags, None)
             })),
         }

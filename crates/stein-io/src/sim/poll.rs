@@ -87,7 +87,7 @@ impl Kernel {
 
     /// The world does something while the crate is on its way into a call.
     pub(super) fn races(&mut self) {
-        if self.strikes(Knob::race) && !self.dropping {
+        if self.strikes(Knob::race_call) && !self.dropping {
             self.world_moves();
         }
     }

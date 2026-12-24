@@ -108,6 +108,12 @@ fn known() -> bool {
     kernel(|kernel| kernel.mix.get(mix::Knob::known) > 0)
 }
 
+/// The generation a new slot of the queue starts at, late in its life when the schedule
+/// asked for that.
+pub(crate) fn first_generation() -> u32 {
+    with(|kernel| kernel.born).unwrap_or(0)
+}
+
 /// Stop at the first broken rule.
 fn check() -> Result<(), Broken> {
     match kernel(|kernel| kernel.fault.is_some()) {
@@ -164,6 +170,7 @@ fn run(plan: &Plan, mix: &Mix, trace: u64) -> (Option<Failure>, Vec<String>) {
     let mut kernel = Box::new(Kernel::new(mix, plan.backing, trace > 0));
     kernel.rng = Rng::new(plan.seed);
     kernel.loud = trace > 1;
+    kernel.driver = plan.driver;
     ACTIVE.set(&raw mut *kernel);
     QUIET.set(true);
     let program = || match plan.driver {

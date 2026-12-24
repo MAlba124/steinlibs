@@ -71,6 +71,10 @@ const LINK: u8 = 1 << 2;
 const ASYNC: u8 = 1 << 4;
 pub(super) const BUFFER_SELECT: u8 = 1 << 5;
 const GETEVENTS: u32 = 1;
+/// `IO_LOCAL_TW_DEFAULT_MAX`, pieces of task work an enter runs when it waits for nothing.
+const PORTION: usize = 20;
+/// Times the crate asks for the cancel of a started member again.
+const ASKED_AGAIN: u8 = 3;
 const F_BUFFER: u32 = 1;
 const F_MORE: u32 = 2;
 
@@ -192,6 +196,12 @@ pub(super) struct Request {
     /// of a multishot message in the two halves.
     pub(super) number: u64,
     pub(super) to: Option<std::net::SocketAddr>,
+    /// Has a link before it.
+    pub(super) follows: bool,
+    /// Its place in the task work, zero for not in it yet.
+    pub(super) ticket: u32,
+    /// Cancels that missed it once it was task work's.
+    pub(super) missed: u8,
 }
 
 pub(super) struct Group {
@@ -213,6 +223,7 @@ pub(super) struct Ring {
     pub(super) fixed: Vec<Span>,
     pub(super) files: Vec<u32>,
     pub(super) chains: u32,
+    pub(super) tickets: u32,
     /// Its last descriptor is closed.
     pub(super) gone: bool,
 }
@@ -330,6 +341,10 @@ impl Kernel {
             true => self.rng.between(2, 8),
             false => cq_entries,
         };
+        let entries = match self.roll(Knob::small_sq) {
+            true => self.rng.between(2, 8),
+            false => entries,
+        };
         self.rings.push(Ring {
             entries: entries as usize,
             cq_entries: cq_entries as usize,
@@ -342,6 +357,7 @@ impl Kernel {
             fixed: Vec::new(),
             files: Vec::new(),
             chains: 0,
+            tickets: 0,
             gone: false,
         });
         let fd = self.open(Object::Ring(index), false, Owner::Crate);
@@ -398,7 +414,11 @@ impl Kernel {
         }
         if queued > 0 && taken == 0 {
             note!(self, "   enter gives EAGAIN");
+            self.saw("submit eagain");
             return -libc::EAGAIN;
+        }
+        if taken < queued {
+            self.saw("submit short");
         }
         self.submit(ring, taken);
         self.workers(ring);
@@ -420,10 +440,21 @@ impl Kernel {
         res
     }
 
+    /// No entry fits before the next submit.
+    pub(super) fn sq_full(&self) -> bool {
+        let full = |ring: &Ring| ring.sq.len() >= ring.entries;
+        self.rings.first().is_some_and(full)
+    }
+
     /// Entries the kernel has memory for. A cut in a chain moves before it, unless
     /// `cut_chain` asks for what real memory pressure could do.
     fn admitted(&mut self, ring: u32, queued: usize) -> usize {
         if queued == 0 || !self.strikes(Knob::again) {
+            return queued;
+        }
+        // Known, the driver forgets a cancel that finds the queue full and no memory.
+        let full = queued == self.ring(ring).entries;
+        if full && self.driver && self.mix.get(Knob::known) == 0 {
             return queued;
         }
         let mut cut = self.rng.below(queued as u32) as usize;
@@ -432,20 +463,27 @@ impl Kernel {
             while cut > 0 && sq[cut - 1].flags & LINK != 0 {
                 cut -= 1;
             }
+        } else if cut > 0 && self.ring(ring).sq[cut - 1].flags & LINK != 0 {
+            self.saw("chain cut");
         }
         cut
     }
 
     fn submit(&mut self, ring: u32, count: usize) {
         let entries: Vec<Entry> = self.ring(ring).sq.drain(..count).collect();
-        let mut open = 0;
+        let (mut open, mut members) = (0, 0);
         for entry in entries {
             let linked = entry.flags & LINK != 0;
+            members = if open == 0 { 1 } else { members + 1 };
+            if members == 3 {
+                self.saw("chain of three or more");
+            }
             if open == 0 && linked {
                 self.ring(ring).chains += 1;
                 open = self.ring(ring).chains;
             }
-            let request = self.prepare(entry, open);
+            let mut request = self.prepare(entry, open);
+            request.follows = members > 1;
             note!(
                 self,
                 "   sqe {} fd {} len {} user {:#x} chain {open}",
@@ -483,6 +521,7 @@ impl Kernel {
     /// Run a request until it ends, waits or goes to a worker.
     pub(super) fn attempt(&mut self, ring: u32, at: usize, worker: bool) {
         if !worker && self.request(ring, at).entry.flags & ASYNC != 0 && self.first_try(ring, at) {
+            self.saw("punted");
             return self.punt(ring, at);
         }
         let mut outcome = match self.look_up(ring, at) {
@@ -524,10 +563,16 @@ impl Kernel {
             }
             // The signal of a cancel ends what would wait.
             Outcome::Wait(_) if self.killed(ring, at) => {
-                let res = self.request(ring, at).halted();
+                let res = match self.request(ring, at).halted() {
+                    res if res < 0 && self.stays(ring, at) => -libc::EINTR,
+                    res => res,
+                };
                 self.end(ring, at, res, 0, worker);
             }
-            Outcome::Wait(events) => self.request(ring, at).stage = Stage::Armed(events),
+            Outcome::Wait(events) if worker && self.stays(ring, at) => {
+                self.block(ring, at, events);
+            }
+            Outcome::Wait(events) => self.arm(ring, at, events, worker),
             Outcome::Punt if !worker => self.punt(ring, at),
             _ => {}
         }
@@ -541,6 +586,64 @@ impl Kernel {
         }
         self.ring(ring).has_news()
             || (self.ring(ring).mode == Backing::Deferred && self.next_work(ring, true).is_some())
+    }
+
+    /// A worker that went on with a link makes the call as a blocking one and stays in it.
+    /// Only `IOSQE_ASYNC` lets it leave a request to a poll.
+    fn stays(&mut self, ring: u32, at: usize) -> bool {
+        let request = self.request(ring, at);
+        request.entry.flags & ASYNC == 0 && !request.is(&[code::POLL_ADD])
+    }
+
+    /// The call waits inside the worker, or fails as `O_NONBLOCK` asks. Receives and sends do
+    /// not look at that flag of the file, accept and read do.
+    fn block(&mut self, ring: u32, at: usize, events: u32) {
+        let request = self.request(ring, at);
+        let (desc, looks) = (
+            request.desc,
+            request.is(&[code::ACCEPT, code::READ, code::WRITE]),
+        );
+        if looks && self.descs[desc as usize].nonblock {
+            self.saw("worker eagain");
+            // Known, see SIM.md. Without it such a member waits as any other.
+            match self.mix.get(Knob::known) > 0 {
+                true => self.end(ring, at, -libc::EAGAIN, 0, true),
+                false => self.request(ring, at).stage = Stage::Armed(events),
+            }
+            return;
+        }
+        self.saw("member blocked on worker");
+        self.request(ring, at).stage = Stage::Worker {
+            running: true,
+            killed: false,
+            until: 0,
+        };
+    }
+
+    /// Wait for the descriptor. What becomes ready since the try is not polled for, task
+    /// work tries again. A multishot stands in the poll table all the same.
+    fn arm(&mut self, ring: u32, at: usize, events: u32, worker: bool) {
+        self.request(ring, at).stage = Stage::Armed(events);
+        let desc = self.request(ring, at).desc;
+        if worker || !self.strikes(Knob::race) {
+            return;
+        }
+        // Taken off the table, so a wake of the world leaves the request alone.
+        self.request(ring, at).stage = Stage::Held;
+        for _ in 0..3 {
+            self.world_moves();
+        }
+        let ready = self.readiness(desc) & (events | super::poll::ALWAYS) != 0;
+        let entry = self.request(ring, at).entry;
+        let multi = entry.ioprio != 0 || entry.opcode == code::POLL_ADD;
+        self.request(ring, at).stage = match ready {
+            true => Stage::Start { woken: multi },
+            false => Stage::Armed(events),
+        };
+        if ready && !multi {
+            note!(self, "   ready before its poll, left to task work");
+            self.saw("raced before poll");
+        }
     }
 
     fn killed(&mut self, ring: u32, at: usize) -> bool {
@@ -611,8 +714,15 @@ impl Kernel {
             return;
         }
         let in_worker = worker && self.strikes(Knob::punt);
+        if breaks {
+            self.saw(match res {
+                -125 => "chain broken by cancel",
+                0.. => "chain broken by short",
+                _ => "chain broken by error",
+            });
+        }
         let gone = self.ring(ring).gone;
-        let mut next = true;
+        let (mut next, mut onward) = (true, false);
         for member in &mut self.ring(ring).requests {
             if member.chain != request.chain || member.stage != Stage::Held {
                 continue;
@@ -633,7 +743,13 @@ impl Kernel {
                     false => Stage::Start { woken: false },
                 };
                 next = false;
+                if in_worker {
+                    onward = true;
+                }
             }
+        }
+        if onward {
+            self.saw("member on worker");
         }
     }
 
@@ -641,6 +757,7 @@ impl Kernel {
         let held = &self.rings[ring as usize];
         if held.cq.len() >= held.cq_entries || !held.overflow.is_empty() {
             note!(self, "   overflow");
+            self.saw("cq overflow");
         }
         note!(
             self,
@@ -678,6 +795,44 @@ impl Kernel {
             0 => None,
             1 => Some(ready[0]),
             count => Some(ready[self.rng.below(count as u32) as usize]),
+        }
+    }
+
+    /// What an enter runs that waits for nothing, the task work there is now in its order and
+    /// not what that adds. The rest stays, with `IORING_SQ_TASKRUN` set.
+    fn task_work_once(&mut self, ring: u32) {
+        let Ring {
+            requests, tickets, ..
+        } = self.ring(ring);
+        let due = |stage: Stage| matches!(stage, Stage::Start { .. } | Stage::Finish { .. });
+        for request in requests.iter_mut().filter(|request| due(request.stage)) {
+            if request.ticket == 0 {
+                *tickets += 1;
+                request.ticket = *tickets;
+            }
+        }
+        let last = *tickets;
+        for _ in 0..PORTION {
+            let requests = &self.ring(ring).requests;
+            let first = |at: usize| {
+                let chain = requests[at].chain;
+                chain == 0 || !requests[..at].iter().any(|earlier| earlier.chain == chain)
+            };
+            let ready = (0..requests.len()).filter(|at| {
+                let request = &requests[*at];
+                due(request.stage) && (1..=last).contains(&request.ticket) && first(*at)
+            });
+            let Some(at) = ready.min_by_key(|at| requests[*at].ticket) else {
+                break;
+            };
+            self.request(ring, at).ticket = 0;
+            match self.request(ring, at).stage {
+                Stage::Finish { res, flags } => self.finish(ring, at, res, flags, false),
+                _ => self.attempt(ring, at, false),
+            }
+        }
+        if self.next_work(ring, true).is_some() {
+            self.saw("enter left task work");
         }
     }
 
@@ -744,16 +899,26 @@ impl Kernel {
     /// The `IORING_ENTER_GETEVENTS` half of an enter.
     fn get_events(&mut self, ring: u32, want: usize, until: Option<u64>) -> i32 {
         loop {
-            self.task_work(ring);
+            let once = self.ring(ring).mode == Backing::Deferred && self.strikes(Knob::portion);
+            match once {
+                true => self.task_work_once(ring),
+                false => self.task_work(ring),
+            }
             let moved = self.flush_overflow(ring);
             let ready = self.ring(ring).cq.len();
             if !self.ring(ring).overflow.is_empty() && !moved && self.strikes(Knob::busy) {
+                self.saw("enter ebusy");
                 return -libc::EBUSY;
             }
             if ready >= want.min(self.ring(ring).cq_entries) {
                 return 0;
             }
+            // It goes on while it has work and too few completions.
+            if once && self.next_work(ring, true).is_some() {
+                continue;
+            }
             if self.strikes(Knob::eintr) {
+                self.saw("enter eintr");
                 return -libc::EINTR;
             }
             if self.workers(ring) || self.idle_wait(until) {
@@ -763,12 +928,17 @@ impl Kernel {
                 self.fail("io_uring_enter would never return".into());
                 return -libc::EINTR;
             }
+            self.saw("enter etime");
             return -libc::ETIME;
         }
     }
 
     /// Move what waited for room into the queue. True when all of it fit.
     fn flush_overflow(&mut self, ring: u32) -> bool {
+        let held = self.ring(ring);
+        if held.overflow.len() > held.cq_entries - held.cq.len() {
+            self.saw("cq flushed in parts");
+        }
         let ring = self.ring(ring);
         while ring.cq.len() < ring.cq_entries {
             let Some(reply) = ring.overflow.pop_front() else {
@@ -854,8 +1024,11 @@ impl Kernel {
             request.entry.user == target && request.entry.opcode != code::ASYNC_CANCEL
         };
         let Some(at) = requests.iter().position(hit) else {
+            self.saw("cancel missed ended");
             return -libc::ENOENT;
         };
+        self.cancel_seen(ring, at);
+        let known = self.mix.get(Knob::known) > 0;
         let request = self.request(ring, at);
         let ended = Stage::Finish {
             res: request.halted(),
@@ -863,6 +1036,14 @@ impl Kernel {
         };
         match &mut request.stage {
             // Not in any of the tables a cancel looks at.
+            // Known, a request task work holds is missed for good unless it is a chain's member,
+            // and that after a few cancels. Without it the last one finds it.
+            Stage::Start { woken: false }
+                if !known && (!request.follows || request.missed > ASKED_AGAIN) =>
+            {
+                request.stage = ended;
+                0
+            }
             Stage::Held | Stage::Start { woken: false } | Stage::Finish { .. } => -libc::ENOENT,
             Stage::Worker {
                 running: true,
@@ -876,6 +1057,29 @@ impl Kernel {
                 *stage = ended;
                 0
             }
+        }
+    }
+
+    /// Count what a cancel meets.
+    fn cancel_seen(&mut self, ring: u32, at: usize) {
+        let request = self.request(ring, at);
+        let started = request.stage == Stage::Start { woken: false };
+        request.missed += u8::from(started);
+        let (chained, missed) = (request.chain != 0, request.missed);
+        let state = match request.stage {
+            Stage::Held => "cancel missed held",
+            Stage::Start { woken: false } if chained => "cancel missed started",
+            Stage::Start { woken: false } => "cancel missed raced",
+            Stage::Finish { .. } => "cancel missed ended",
+            Stage::Worker { running: true, .. } => "cancel of running",
+            _ => "cancel hit",
+        };
+        self.saw(state);
+        if started && missed == 2 {
+            self.saw("cancel asked again");
+        }
+        if started && missed == ASKED_AGAIN + 1 {
+            self.saw("cancel asked four times");
         }
     }
 
@@ -908,12 +1112,18 @@ impl Kernel {
     pub(super) fn provided(&mut self, ring: u32, id: u16) -> Result<(Span, u16), i32> {
         let groups = &self.ring(ring).groups;
         let Some(group) = groups.iter().find(|group| group.id == id) else {
+            self.saw("group gone in flight");
             return Err(-libc::ENOBUFS);
         };
         if group.head == tail_of(group) {
+            self.saw("group dry");
             return Err(-libc::ENOBUFS);
         }
-        Ok(slot_of(group, group.head))
+        let (wrapped, picked) = (group.head == group.entries, slot_of(group, group.head));
+        if wrapped {
+            self.saw("group ring wrapped");
+        }
+        Ok(picked)
     }
 
     pub(super) fn take_provided(&mut self, ring: u32, id: u16) {
@@ -997,6 +1207,7 @@ impl Kernel {
         let files = core::mem::take(&mut gone.files);
         for request in requests {
             if matches!(request.stage, Stage::Worker { .. }) {
+                self.saw("left ring at worker");
                 self.ring(ring).requests.push(request);
                 continue;
             }

@@ -38,6 +38,9 @@ impl Kernel {
             paths: [Vec::new(), Vec::new()],
             number: 0,
             to: None,
+            follows: false,
+            ticket: 0,
+            missed: 0,
         };
         let what = name_of(entry.opcode);
         match entry.opcode {
@@ -326,7 +329,10 @@ impl Kernel {
         let object = self.object(desc);
         if matches!(object, Object::File { .. }) && !worker && self.strikes(Knob::punt) {
             return match nowait {
-                true => Outcome::Done(-libc::EAGAIN),
+                true => {
+                    self.saw("nowait eagain");
+                    Outcome::Done(-libc::EAGAIN)
+                }
                 false => Outcome::Punt,
             };
         }
