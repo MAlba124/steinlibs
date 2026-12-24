@@ -1840,6 +1840,16 @@ impl Queue {
         })
     }
 
+    /// What no op holds once none is in flight, group uses, removed groups and timers, for
+    /// the simulation.
+    #[cfg(all(test, sim))]
+    pub(crate) fn leftovers(&self) -> usize {
+        let uses: u32 = self.groups.ops.iter().sum();
+        let removed = self.groups.entry.iter().flatten();
+        let removed = removed.filter(|entry| entry.removed).count();
+        uses as usize + removed + self.timer_heap.len()
+    }
+
     /// Leak the kernel mapping and skip the drain on drop. For a drain that timed out.
     fn abandon(&mut self) {
         core::mem::forget(self.kernel.take());

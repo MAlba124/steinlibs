@@ -8,7 +8,7 @@ use super::ledger::{Ledger, Sent, message};
 use super::mix::{Backing, Knob, Plan, Step};
 use super::rng::Rng;
 use super::sock::{Phase, peer_of};
-use super::{Broken, broken, check, kernel};
+use super::{Broken, alarm_for, broken, check, kernel, task_work_ran};
 use crate::error::IoError;
 use crate::msg;
 use crate::queue::{
@@ -114,6 +114,20 @@ fn tolerate(result: Result<(), IoError>) -> Result<(), Broken> {
             Ok(())
         }
         Err(error) => Err(broken(format!("the queue failed, {error}"))),
+    }
+}
+
+/// How long a tick waits at most.
+pub(super) fn patience(rng: &mut Rng) -> Duration {
+    if rng.chance(kernel(|kernel| kernel.mix.get(Knob::far))) {
+        // More milliseconds than an epoll wait counts, which are 24.8 days.
+        return Duration::from_secs(30 * 24 * 3600);
+    }
+    match rng.below(4) {
+        0 => Duration::ZERO,
+        1 => Duration::from_micros(300),
+        2 => Duration::from_millis(5),
+        _ => Duration::from_millis(80),
     }
 }
 
@@ -233,7 +247,8 @@ impl Flow {
         for turn in 0..count {
             let fd = self.fds[(skip + turn) % count];
             let object = self.object(fd);
-            let used = |flight: &&Flight| flight.fd == fd && writes(flight.kind) == write;
+            let used =
+                |flight: &&Flight| names(&flight.op).contains(&fd) && writes(flight.kind) == write;
             let busy = self.flights.iter().filter(used).any(|flight| {
                 let joined = self.open != 0 && flight.chain == self.open;
                 // One that repeats takes what the next would, until it is cancelled.
@@ -273,7 +288,9 @@ impl Flow {
     /// Offer every buffer the program holds to the group.
     fn provide(&mut self) {
         let Some(group) = self.group else { return };
-        for bid in 0..self.lent.len() {
+        let count = self.lent.len();
+        let first = self.rng.below(count as u32) as usize;
+        for bid in (first..count).chain(0..first) {
             if !self.lent[bid].1 {
                 continue;
             }
@@ -281,8 +298,14 @@ impl Flow {
             kernel(|kernel| kernel.unhold(block_span(&self.lent[bid].0)));
             // SAFETY: as in `mem`, the buffer's until a completion hands it back.
             let mem = unsafe { Mem::raw(at, 160 + BLOCK / 4) };
-            if self.queue.provide(group, bid as u16, mem).is_err() {
-                return kernel(|kernel| kernel.hold(block_span(&self.lent[bid].0)));
+            if let Err(error) = self.queue.provide(group, bid as u16, mem) {
+                let lent = self.lent.iter().filter(|(_, held)| !held).count();
+                return kernel(|kernel| {
+                    kernel.hold(block_span(&self.lent[bid].0));
+                    if lent < RING as usize {
+                        kernel.fail(format!("{lent} buffers are lent and {error}"));
+                    }
+                });
             }
             self.lent[bid].1 = false;
         }
@@ -297,12 +320,14 @@ impl Flow {
             Knob::q_stale => self.stale_cancel()?,
             Knob::q_submit => {
                 self.chain_ends();
-                let sent = self.queue.submit();
-                // The program may now wait on the descriptor, which knows nothing of these.
-                if sent.is_ok() && self.queue.unsubmitted() {
-                    return Err(broken("a submit that went well left entries behind".into()));
+                let submitted = self.queue.submit();
+                self.all_out(submitted.is_ok())?;
+                task_work_ran(submitted.is_ok())?;
+                if !self.ring && !self.queue.ready() {
+                    let timeouts = self.flights.iter().filter(|flight| !flight.cancelled);
+                    alarm_for(timeouts.filter_map(due_of).min())?;
                 }
-                tolerate(sent)?;
+                tolerate(submitted)?;
             }
             Knob::q_tick => self.tick()?,
             Knob::q_wait => self.wait()?,
@@ -323,6 +348,7 @@ impl Flow {
             Knob::q_close => self.close(),
             Knob::q_forget => self.close_outside(),
             Knob::q_outside => self.wait_outside()?,
+            Knob::q_alarms => self.alarms()?,
             kind => self.push(kind)?,
         }
         Ok(())
@@ -340,13 +366,27 @@ impl Flow {
 
     fn tick(&mut self) -> Result<(), Broken> {
         self.chain_ends();
-        let timeout = match self.rng.below(4) {
-            0 => Duration::ZERO,
-            1 => Duration::from_micros(300),
-            2 => Duration::from_millis(5),
-            _ => Duration::from_millis(80),
-        };
-        tolerate(self.queue.tick(Some(timeout)))
+        let timeout = patience(&mut self.rng);
+        let had = self.queue.ready();
+        let slept = kernel(|kernel| kernel.slept);
+        let ticked = self.queue.tick(Some(timeout));
+        if (had || timeout.is_zero()) && slept != kernel(|kernel| kernel.slept) {
+            return Err(broken("a tick slept with no reason to".into()));
+        }
+        if had && ticked.is_err() {
+            return Err(broken("a tick failed with completions to take".into()));
+        }
+        self.all_out(ticked.is_ok())?;
+        tolerate(ticked)
+    }
+
+    /// After a submit that went well nothing waits for the next, unless completions must be
+    /// taken first.
+    fn all_out(&mut self, submitted: bool) -> Result<(), Broken> {
+        match submitted && !self.queue.ready() && self.queue.unsubmitted() {
+            true => Err(broken("entries stay behind a good submit".into())),
+            false => Ok(()),
+        }
     }
 
     /// A tick without a limit returns if a timeout runs, or else it hangs for good.
@@ -460,6 +500,17 @@ impl Flow {
                 self.chain_ends();
             }
         }
+    }
+
+    /// Many timeouts at once and a few cancelled, for the order they are kept in.
+    fn alarms(&mut self) -> Result<(), Broken> {
+        for _ in 0..self.rng.between(6, 12) {
+            self.push(Knob::q_timeout)?;
+        }
+        for _ in 0..self.rng.between(1, 4) {
+            self.cancel();
+        }
+        Ok(())
     }
 
     /// Close a number without the queue and tell it, as [`Queue::forget`] asks.
@@ -609,7 +660,13 @@ impl Flow {
         self.users += 1;
         let user = self.users;
         let since = kernel(|kernel| kernel.now);
-        let apart = kind == Knob::q_apart;
+        // One of its own next to an open chain waits for that to end.
+        let alone = !self
+            .flights
+            .iter()
+            .any(|flight| names(&flight.op).contains(&fd));
+        let aside = kind == Knob::q_send && self.open != 0 && alone && self.rng.chance(300);
+        let apart = kind == Knob::q_apart || aside;
         let pushed = match kind {
             Knob::q_send_msg => {
                 let control = [16u8, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0];
@@ -668,6 +725,18 @@ impl Flow {
             Knob::q_send => self.pick_fd(true, stream),
             Knob::q_send_msg => self.pick_fd(true, |object| stream(object) || dgram(object)),
             Knob::q_send_to => self.pick_fd(true, dgram),
+            Knob::q_connect => {
+                if let Some(idle) = self.pick_idle() {
+                    return Some(idle);
+                }
+                let fd = kernel(|kernel| {
+                    let nonblock = kernel.rng.chance(500);
+                    let stream = kernel.add_stream(Phase::Idle);
+                    kernel.give(Object::Stream(stream), nonblock)
+                });
+                self.fds.push(fd);
+                Some((fd, self.object(fd)))
+            }
             Knob::q_accept | Knob::q_accept_multi => {
                 self.pick_fd(false, |object| matches!(object, Object::Listener(_)))
             }
@@ -683,8 +752,7 @@ impl Flow {
             Knob::q_append => self.pick_fd(true, file(true)),
             Knob::q_sockopt => self.pick_fd(true, stream),
             Knob::q_splice => self.pick_fd(true, piped),
-            Knob::q_connect | Knob::q_write_stream | Knob::q_splice_pipe if self.ring => None,
-            Knob::q_connect => self.pick_idle(),
+            Knob::q_splice_pipe if self.ring => None,
             Knob::q_write_stream | Knob::q_splice_pipe => {
                 self.pick_fd(true, |object| stream(object) || piped(object))
             }
@@ -695,7 +763,9 @@ impl Flow {
     /// A socket nobody connected yet.
     fn pick_idle(&mut self) -> Option<(i32, Object)> {
         let mut fds = self.fds.iter().copied();
-        let fd = fds.find(|fd| unconnected(self.object(*fd)))?;
+        // On a ring the connect may be pushed and not begun.
+        let begun = |fd: i32| self.flights.iter().any(|flight| flight.fd == fd);
+        let fd = fds.find(|fd| unconnected(self.object(*fd)) && !begun(*fd))?;
         Some((fd, self.object(fd)))
     }
 
@@ -790,11 +860,7 @@ impl Flow {
                     Knob::q_write_stream => Op::Write {
                         fd,
                         mem,
-                        at: if serial.is_multiple_of(2) {
-                            POSITION
-                        } else {
-                            0
-                        },
+                        at: self.offset(),
                     },
                     _ => Op::SendMsg {
                         fd,
@@ -810,7 +876,7 @@ impl Flow {
             Knob::q_read_stream => Op::Read {
                 fd,
                 mem,
-                at: if self.rng.chance(500) { POSITION } else { 0 },
+                at: self.offset(),
             },
             Knob::q_read => Op::Read {
                 fd,
@@ -847,6 +913,16 @@ impl Flow {
         })
     }
 
+    /// Where to read or write what has no offsets. A pipe ignores it and a socket refuses all
+    /// but zero.
+    fn offset(&mut self) -> u64 {
+        match self.rng.below(5) {
+            0 => 7,
+            1 | 2 => 0,
+            _ => POSITION,
+        }
+    }
+
     /// What a file takes besides bytes.
     fn build_file(&mut self, fd: Fd, len: u32) -> Op {
         match self.rng.below(5) {
@@ -872,8 +948,20 @@ impl Flow {
         }
     }
 
-    /// From a file at an offset, which never waits.
+    /// From a file at an offset, which never waits, or from a stream.
     fn build_splice(&mut self, to: Fd, len: u32) -> Option<Op> {
+        if self.rng.chance(300) {
+            let stream = |object: Object| matches!(object, Object::Stream(_));
+            let (from, object) = self.pick_fd(false, stream)?;
+            // Its bytes go to the pipe and not to the program.
+            self.ledger.dropped_receive(object);
+            return Some(Op::Splice {
+                from: Fd::Raw(from),
+                at: POSITION,
+                to,
+                len,
+            });
+        }
         let (from, _) = self.pick_file(|object| matches!(object, Object::File { .. }))?;
         Some(Op::Splice {
             from: Fd::Raw(from),
@@ -890,8 +978,11 @@ impl Flow {
         let whole = self.mem(block, BLOCK);
         let path = whole.part(0, first.len());
         let mode = Mode::from_raw_mode(0o644);
-        let known = self.pick_file(|object| object == Object::Dir);
-        let dir = known.map_or(queue::CWD, |(fd, _)| fd);
+        let mut some_dir = || {
+            let known = self.pick_file(|object| object == Object::Dir);
+            known.map_or(queue::CWD, |(fd, _)| fd)
+        };
+        let (dir, to_dir) = (some_dir(), some_dir());
         Some(match kind {
             Knob::q_statx => Op::Statx {
                 dir,
@@ -940,7 +1031,7 @@ impl Flow {
                 0 => Op::Rename {
                     from_dir: dir,
                     from: path,
-                    to_dir: queue::CWD,
+                    to_dir,
                     to: whole.part(first.len(), second.len()),
                 },
                 1 => Op::Unlink {
@@ -1141,6 +1232,9 @@ impl Flow {
             };
         }
         let count = cqe.res as u32;
+        if seeks_socket(flight) {
+            return wrong();
+        }
         match flight.kind {
             Knob::q_recv | Knob::q_recv_all | Knob::q_read_stream | Knob::q_recv_from => {
                 if count > flight.len {
@@ -1165,7 +1259,9 @@ impl Flow {
                     kernel(|kernel| self.ledger.packet(kernel, index, &[], None));
                 }
             }
-            Knob::q_send | Knob::q_send_msg | Knob::q_send_to if count > flight.len => {
+            Knob::q_send | Knob::q_send_msg | Knob::q_send_to | Knob::q_write_stream
+                if count > flight.len =>
+            {
                 return wrong();
             }
             Knob::q_connect => {
@@ -1176,7 +1272,9 @@ impl Flow {
                     }
                     _ => false,
                 });
-                if count != 0 || !done {
+                // Known, a receive that waits too takes the error, and an event of the file
+                // that had the number before ends it early.
+                if count != 0 || (!done && super::known()) {
                     return Err(broken("a connect that did not succeed says it did".into()));
                 }
             }
@@ -1213,12 +1311,15 @@ impl Flow {
         if errno == libc::ENOMEM && !self.ring {
             return flight.fd >= 0;
         }
+        if errno == libc::ESPIPE {
+            return seeks_socket(flight);
+        }
         let refused = kernel(|kernel| match flight.object {
             Object::Stream(index) => kernel.streams[index as usize].refused,
             _ => false,
         });
         if errno == libc::ECONNREFUSED {
-            return refused;
+            return refused || flight.kind == Knob::q_splice;
         }
         match flight.kind {
             Knob::q_connect => [libc::ECONNRESET, libc::ECONNABORTED].contains(&errno),
@@ -1234,7 +1335,13 @@ impl Flow {
                     return false;
                 };
                 let due = flight.since + after.as_nanos() as u64;
-                errno == libc::ETIME && kernel(|kernel| kernel.now >= due)
+                // Readiness fires them in the order they are due.
+                let running = self.flights.iter().filter(|other| !other.cancelled);
+                let passed = running
+                    .filter_map(due_of)
+                    .any(|other| other + 1_000_000 < due);
+                let in_turn = self.ring || !passed;
+                errno == libc::ETIME && in_turn && kernel(|kernel| kernel.now >= due)
             }
             Knob::q_recv_multi | Knob::q_recv_msg if errno == libc::ENOBUFS => true,
             // A group that is gone.
@@ -1251,7 +1358,10 @@ impl Flow {
                 [libc::ECONNABORTED, libc::EMFILE].contains(&errno)
             }
             Knob::q_read | Knob::q_write | Knob::q_append | Knob::q_fsync | Knob::q_splice => {
-                [libc::EIO, libc::EAGAIN, libc::ENOSPC, libc::EBADF].contains(&errno)
+                let moved = [libc::EIO, libc::EAGAIN, libc::ENOSPC, libc::EBADF];
+                let gone = [libc::ECONNRESET, libc::EPIPE].contains(&errno);
+                let peer = flight.kind == Knob::q_splice && gone;
+                peer || moved.contains(&errno)
             }
             Knob::q_open | Knob::q_path | Knob::q_statx => true,
             Knob::q_close => errno == libc::EIO,
@@ -1376,6 +1486,13 @@ impl Flow {
                 break;
             }
             let flight = self.flights[at].clone();
+            // A send tells of its bytes as they go out, unless a chain needs it whole.
+            if flight.kind == Knob::q_send && flight.chain == 0 {
+                let untold = kernel(|kernel| self.ledger.untold(kernel, flight.object));
+                if untold > 0 {
+                    return Err(broken(format!("a send keeps {untold} bytes to itself")));
+                }
+            }
             let earlier = |other: &Flight| other.chain == flight.chain && other.user < flight.user;
             if self.ring && flight.chain != 0 && self.flights.iter().any(earlier) {
                 continue;
@@ -1435,6 +1552,20 @@ impl Flow {
             | Op::Read {
                 at: 0 | POSITION, ..
             } => ready & (read | super::poll::ALWAYS) == 0,
+            Op::Read { .. } if flight.kind == Knob::q_read_stream => {
+                ready & (read | super::poll::ALWAYS) == 0
+            }
+            Op::Splice {
+                from: Fd::Raw(from),
+                at: POSITION,
+                ..
+            } if kernel(|kernel| match kernel.desc_of(from) {
+                Some(desc) => kernel.readiness(desc) & (read | super::poll::ALWAYS) == 0,
+                None => false,
+            }) =>
+            {
+                true
+            }
             Op::Send { .. }
             | Op::SendTo { .. }
             | Op::SendMsg { .. }
@@ -1443,6 +1574,9 @@ impl Flow {
             | Op::Write {
                 at: 0 | POSITION, ..
             } => ready & (write | super::poll::ALWAYS) == 0,
+            Op::Write { .. } if flight.kind == Knob::q_write_stream => {
+                ready & (write | super::poll::ALWAYS) == 0
+            }
             _ => false,
         }
     }
@@ -1477,6 +1611,9 @@ impl Flow {
                 .iter()
                 .map(super::ring::Ring::in_use)
                 .sum::<usize>();
+            if !drained && plan.backing == Backing::Epoll {
+                kernel.fail("a drain gave up with no kernel to wait for".into());
+            }
             if drained && left > 0 {
                 kernel.fail(format!(
                     "a drained queue left {left} operations in the kernel"
@@ -1534,7 +1671,11 @@ impl Flow {
         if self.queue.in_flight() != 0 || self.queue.room() + retired != self.queue_ops() {
             return Err(broken("a slot is lost".into()));
         }
-        check()
+        // A group is removed by the program, and its last operation ends it.
+        match self.queue.leftovers() {
+            0 => check(),
+            left => Err(broken(format!("{left} counts or timers belong to no one"))),
+        }
     }
 
     fn queue_ops(&self) -> usize {
@@ -1562,6 +1703,20 @@ pub(super) fn ended(kernel: &super::kernel::Kernel, object: Object) -> bool {
 /// An append writes messages and not the file's own bytes, so a read cannot tell them.
 fn append_node(node: u32) -> bool {
     kernel(|kernel| kernel.nodes[node as usize].appended)
+}
+
+/// When a timeout ends.
+fn due_of(flight: &Flight) -> Option<u64> {
+    match flight.op {
+        Op::Timeout { after } => Some(flight.since + after.as_nanos() as u64),
+        _ => None,
+    }
+}
+
+/// Refused before it moves anything, see [`Flow::offset`].
+fn seeks_socket(flight: &Flight) -> bool {
+    let sought = matches!(flight.op, Op::Read { at: 7, .. } | Op::Write { at: 7, .. });
+    sought && matches!(flight.object, Object::Stream(_))
 }
 
 fn multi(kind: Knob) -> bool {

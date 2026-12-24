@@ -12,8 +12,8 @@
 
 use std::cell::{Cell, RefCell};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Once;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use kernel::Kernel;
@@ -32,6 +32,13 @@ mod rng;
 pub(crate) mod shim;
 mod sock;
 mod turns;
+
+/// Calls into the kernel a schedule never comes near.
+const MOST_CALLS: u64 = 4_000_000;
+/// Seconds of real time a schedule never comes near, for a loop that calls nothing.
+const MOST_SECONDS: f32 = 20.0;
+/// Two gigabytes in pages of 4096 bytes.
+const MOST_PAGES: u64 = 1 << 19;
 
 thread_local! {
     /// The kernel of the simulation this thread runs, null for none and while it is in use,
@@ -84,6 +91,17 @@ fn tally(what: &'static str) {
 
 /// Call into the fake kernel, `None` when no simulation runs.
 fn with<T>(work: impl FnOnce(&mut Kernel) -> T) -> Option<T> {
+    let endless = |kernel: &mut Kernel| {
+        // Once, so the drops of an unwind may still call.
+        kernel.calls > MOST_CALLS && !core::mem::replace(&mut kernel.endless, true)
+    };
+    let endless = with_no_unwind(endless)?;
+    assert!(!endless, "a loop that does not end");
+    with_no_unwind(work)
+}
+
+/// [`with`] for a caller that cannot unwind.
+fn with_no_unwind<T>(work: impl FnOnce(&mut Kernel) -> T) -> Option<T> {
     let kernel = ACTIVE.replace(core::ptr::null_mut());
     if kernel.is_null() {
         return None;
@@ -91,7 +109,9 @@ fn with<T>(work: impl FnOnce(&mut Kernel) -> T) -> Option<T> {
     let _entered = Entered(kernel);
     // SAFETY: `run` keeps the kernel alive while it is set, and it is unset during the call,
     // so this is the only reference.
-    Some(work(unsafe { &mut *kernel }))
+    let kernel = unsafe { &mut *kernel };
+    kernel.calls += 1;
+    Some(work(kernel))
 }
 
 /// [`with`] from a program, which only runs in a simulation.
@@ -127,6 +147,26 @@ fn check() -> Result<(), Broken> {
 fn broken(text: String) -> Broken {
     kernel(|kernel| kernel.fail(text));
     Broken
+}
+
+/// A submit that went well leaves no completion in the kernel that only waits for a call.
+fn task_work_ran(submitted: bool) -> Result<(), Broken> {
+    match submitted && kernel(|kernel| kernel.task_work_left()) {
+        true => Err(broken("task work waits behind a good submit".into())),
+        false => Ok(()),
+    }
+}
+
+/// A program that sleeps on the descriptor of a readiness queue wakes for the first of
+/// these times, read a little before the queue read its clock.
+fn alarm_for(first: Option<u64>) -> Result<(), Broken> {
+    let (alarm, now) = kernel(|kernel| (kernel.alarm(), kernel.now));
+    match first {
+        Some(due) if alarm.is_none_or(|alarm| alarm > (due + 1_000_000).max(now + 1000)) => {
+            Err(broken(format!("a timeout due at {due} has no alarm")))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// A schedule that broke a rule.
@@ -165,9 +205,9 @@ thread_local! {
 }
 
 /// Run one schedule.
-fn run(plan: &Plan, mix: &Mix, trace: u64) -> (Option<Failure>, Vec<String>) {
+fn run(plan: &Plan, trace: u64) -> (Option<Failure>, Vec<String>) {
     quiet_panics();
-    let mut kernel = Box::new(Kernel::new(mix, plan.backing, trace > 0));
+    let mut kernel = Box::new(Kernel::new(&plan.mix, plan.backing, trace > 0));
     kernel.rng = Rng::new(plan.seed);
     kernel.loud = trace > 1;
     kernel.driver = plan.driver;
@@ -201,9 +241,9 @@ fn kept(plan: &Plan, keep: &[usize]) -> Plan {
 }
 
 /// Drop steps while the same rule still breaks, in halves first and then one by one.
-fn shorten(plan: &Plan, mix: &Mix, class: &str) -> Vec<usize> {
+fn shorten(plan: &Plan, class: &str) -> Vec<usize> {
     let fails = |keep: &[usize]| {
-        let (failure, _) = run(&kept(plan, keep), mix, 0);
+        let (failure, _) = run(&kept(plan, keep), 0);
         failure.is_some_and(|failure| failure.class() == class)
     };
     let mut keep: Vec<usize> = (0..plan.steps.len()).collect();
@@ -326,10 +366,10 @@ impl Order {
         let plan = Plan::new(seed, &self.mix);
         let keep = match &self.keep {
             Some(keep) => keep.clone(),
-            None => shorten(&plan, &self.mix, &failure.class()),
+            None => shorten(&plan, &failure.class()),
         };
         let short = kept(&plan, &keep);
-        let (again, _) = run(&short, &self.mix, 1);
+        let (again, _) = run(&short, 1);
         let steps: Vec<String> = keep.iter().map(usize::to_string).collect();
         let (text, trace) = match again {
             Some(again) => (again.text, folded(&again.trace)),
@@ -355,21 +395,27 @@ impl Order {
         let next = AtomicU64::new(self.first);
         let ran = AtomicU64::new(0);
         let stop = AtomicBool::new(false);
+        let left = AtomicUsize::new(self.threads);
         let failed = std::sync::Mutex::new(Vec::new());
         let start = Instant::now();
         let limit = Duration::from_secs(self.seconds);
         let totals = std::sync::Mutex::new(std::collections::BTreeMap::new());
-        let one_thread = || {
+        // What each thread runs, for `watch`.
+        let running: Vec<AtomicU64> = (0..self.threads).map(|_| AtomicU64::new(IDLE)).collect();
+        let one_thread = |now: &AtomicU64| {
             SEEN.replace(self.count.then(Default::default));
-            self.work_on(&next, &ran, &stop, &failed, limit, start);
+            self.work_on(now, &next, &ran, &stop, &failed, limit, start);
             for (what, count) in SEEN.take().unwrap_or_default() {
                 *totals.lock().unwrap().entry(what).or_insert(0u64) += count;
             }
+            now.store(IDLE, Ordering::Relaxed);
+            left.fetch_sub(1, Ordering::Relaxed);
         };
         std::thread::scope(|scope| {
-            for _ in 0..self.threads {
-                scope.spawn(one_thread);
+            for now in &running {
+                scope.spawn(|| one_thread(now));
             }
+            scope.spawn(|| watch(&running, &left));
         });
         for (what, count) in totals.into_inner().unwrap() {
             println!("{count:12} {what}");
@@ -378,8 +424,10 @@ impl Order {
     }
 
     /// One thread's share of [`Order::work`].
+    #[allow(clippy::too_many_arguments)]
     fn work_on(
         &self,
+        now: &AtomicU64,
         next: &AtomicU64,
         ran: &AtomicU64,
         stop: &AtomicBool,
@@ -396,7 +444,8 @@ impl Order {
                 if self.trace > 1 {
                     println!("seed {seed}");
                 }
-                let (failure, trace) = run(&self.plan(seed), &self.mix, self.trace);
+                now.store(seed, Ordering::Relaxed);
+                let (failure, trace) = run(&self.plan(seed), self.trace);
                 if self.trace == 1 && failure.is_none() {
                     println!("seed {seed}\n{}", trace.join("\n"));
                 }
@@ -409,6 +458,39 @@ impl Order {
             }
         }
     }
+}
+
+/// No seed runs on a thread.
+const IDLE: u64 = u64::MAX;
+
+/// End the process when a schedule does not, as nothing else can, and say which. One that
+/// fills memory on the way ends before it takes the machine along.
+fn watch(running: &[AtomicU64], left: &AtomicUsize) {
+    let mut since: Vec<(u64, Instant)> = vec![(IDLE, Instant::now()); running.len()];
+    while left.load(Ordering::Relaxed) > 0 {
+        std::thread::sleep(Duration::from_millis(5));
+        let full = resident_pages() > MOST_PAGES;
+        for (now, since) in running.iter().zip(&mut since) {
+            let seed = now.load(Ordering::Relaxed);
+            if seed != since.0 {
+                *since = (seed, Instant::now());
+            }
+            let seconds = since.1.elapsed().as_secs_f32();
+            if seed != IDLE && (seconds > MOST_SECONDS || full && seconds > 0.5) {
+                eprintln!(
+                    "1 seeds failed\nseed {seed} is in a loop that does not end, see trace=2"
+                );
+                std::process::exit(101);
+            }
+        }
+    }
+}
+
+/// Memory of the process, zero where the kernel does not say.
+fn resident_pages() -> u64 {
+    let text = std::fs::read_to_string("/proc/self/statm").unwrap_or_default();
+    let pages = text.split(' ').nth(1);
+    pages.and_then(|pages| pages.parse().ok()).unwrap_or(0)
 }
 
 #[test]
@@ -429,7 +511,14 @@ fn schedules() {
     for (seed, failure) in &failed {
         if !seen.contains(&failure.class()) {
             seen.push(failure.class());
-            text.push_str(&order.report(*seed, failure));
+            let (now, left) = ([AtomicU64::new(*seed)], AtomicUsize::new(1));
+            let report = std::thread::scope(|scope| {
+                scope.spawn(|| watch(&now, &left));
+                let report = order.report(*seed, failure);
+                left.store(0, Ordering::Relaxed);
+                report
+            });
+            text.push_str(&report);
         }
     }
     assert!(failed.is_empty(), "{} seeds failed\n{text}", failed.len());
@@ -441,7 +530,7 @@ fn a_seed_replays_exactly() {
     let mix = Mix::new();
     for seed in 0..200 {
         let plan = Plan::new(seed, &mix);
-        let (first, second) = (run(&plan, &mix, 1), run(&plan, &mix, 1));
+        let (first, second) = (run(&plan, 1), run(&plan, 1));
         assert_eq!(
             first.0.map(|failure| failure.text),
             second.0.map(|failure| failure.text)
@@ -458,9 +547,9 @@ fn a_failure_is_shortened() {
     let (_, failed) = order.work();
     let (seed, failure) = failed.first().expect("corrupt=300 shows in 2000 seeds");
     let plan = Plan::new(*seed, &order.mix);
-    let keep = shorten(&plan, &order.mix, &failure.class());
+    let keep = shorten(&plan, &failure.class());
     assert!(keep.len() < plan.steps.len());
-    let (again, _) = run(&kept(&plan, &keep), &order.mix, 1);
+    let (again, _) = run(&kept(&plan, &keep), 1);
     let again = again.expect("the short schedule fails too");
     assert_eq!(again.class(), failure.class());
     assert!(

@@ -232,10 +232,19 @@ impl Kernel {
 
     /// A receive that does not wait. `EAGAIN` for nothing there.
     pub(super) fn receive(&mut self, desc: u32, into: Span, what: &str) -> Received {
+        self.taken_unread(what);
         match self.object(desc) {
             Object::Stream(index) => Received::plain(self.receive_stream(index, into, what)),
             Object::Dgram(index) => self.receive_packet(index, into, what),
             _ => Received::plain(-libc::ENOTSOCK),
+        }
+    }
+
+    /// A readiness queue that goes has cancelled its operations, so it makes no call that
+    /// takes bytes nobody will read. The socket may outlive it.
+    fn taken_unread(&mut self, what: &str) {
+        if self.dropping && self.backing == super::mix::Backing::Epoll {
+            self.fail(format!("a drop calls {what} for nobody"));
         }
     }
 
@@ -328,6 +337,7 @@ impl Kernel {
         let Object::Listener(index) = self.object(desc) else {
             return Err(-libc::ENOTSOCK);
         };
+        self.taken_unread("accept");
         if self.listeners[index as usize].waiting.is_empty() {
             return Err(-libc::EAGAIN);
         }
@@ -559,6 +569,17 @@ impl Kernel {
     }
 
     fn pipe_drained(&mut self, index: u32) -> bool {
+        let ends = self.roll(Knob::fin);
+        let pipe = &mut self.pipes[index as usize];
+        if pipe.drained && !pipe.readable_end {
+            return false;
+        }
+        if pipe.drained && ends {
+            pipe.readable_end = false;
+            note!(self, "   ~ pipe {index} loses its reader");
+            self.wake(Object::PipeWrite(index));
+            return true;
+        }
         let pipe = &mut self.pipes[index as usize];
         if !pipe.drained || pipe.bytes.is_empty() {
             return false;

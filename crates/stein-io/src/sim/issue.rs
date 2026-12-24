@@ -59,6 +59,9 @@ impl Kernel {
                 };
                 request.uses[3] = word;
             }
+            code::CONNECT => {
+                request.to = addr_in(self, entry.addr as usize, entry.off as usize, what);
+            }
             code::TIMEOUT => {
                 let spec = Span {
                     at: entry.addr as usize,
@@ -171,6 +174,7 @@ impl Kernel {
                 }
             }
             code::ACCEPT => self.perform_accept(ring, at, entry, desc),
+            code::CONNECT => self.perform_connect(ring, at, desc),
             code::RECV | code::RECVMSG if entry.flags & BUFFER_SELECT != 0 => {
                 self.perform_select(ring, entry, desc, number)
             }
@@ -215,6 +219,29 @@ impl Kernel {
             self.copy_out(word.at, &(peer.len() as u32).to_ne_bytes(), "accept");
         }
         Outcome::Done(fd)
+    }
+
+    fn perform_connect(&mut self, ring: u32, at: usize, desc: u32) -> Outcome {
+        let request = self.request(ring, at);
+        // Begun by an earlier try, which `number` tells.
+        if core::mem::replace(&mut request.number, 1) == 0 {
+            let to = request.to;
+            return match to.map(|to| self.connect(desc, to)) {
+                Some(errno) if errno == -libc::EINPROGRESS && self.readiness(desc) & OUT == 0 => {
+                    Outcome::Wait(OUT)
+                }
+                // It ended before the poll, which finds that as it is armed.
+                Some(errno) if errno == -libc::EINPROGRESS => {
+                    Outcome::Done(-self.stream_error(desc))
+                }
+                Some(res) => Outcome::Done(res),
+                None => Outcome::Done(-libc::EAFNOSUPPORT),
+            };
+        }
+        match self.readiness(desc) & OUT {
+            0 => Outcome::Wait(OUT),
+            _ => Outcome::Done(-self.stream_error(desc)),
+        }
     }
 
     fn perform_receive(&mut self, ring: u32, at: usize, entry: Entry, desc: u32) -> Outcome {

@@ -64,7 +64,7 @@ knobs! {
     spurious = 40,
     drift = 250,
     // A worker's call that takes seconds, longer than a drain waits.
-    wedge = 0,
+    wedge = 2,
     // The program waits on the driver's descriptor in a loop of its own, not in a tick.
     embed = 300,
     // A receive or send on a socket that still connects, by the number `Io::op_fd` gives.
@@ -117,6 +117,8 @@ knobs! {
     q_read_stream = 20,
     q_statx = 10,
     q_append = 15,
+    q_write_stream = 15,
+    q_connect = 12,
     q_sockopt = 8,
     q_open = 20,
     q_path = 15,
@@ -136,14 +138,13 @@ knobs! {
     q_reap = 150,
     q_provide = 60,
     q_group = 8,
+    q_forget = 8,
+    q_alarms = 10,
     q_world = 150,
     q_settle = 12,
-    // Epoll only. The program closes a number itself, waits on the queue's descriptor
-    // rather than in it, writes to a stream and splices from a pipe.
-    q_connect = 0,
-    q_forget = 0,
+    // Epoll only. The program waits on the queue's descriptor rather than in it, and
+    // splices from a pipe.
     q_outside = 0,
-    q_write_stream = 0,
     q_splice_pipe = 0,
     // Weights of the driver program's steps.
     d_recv = 50,
@@ -176,6 +177,8 @@ knobs! {
     d_ready = 15,
     d_timeout = 25,
     d_post = 12,
+    d_stale_post = 5,
+    d_crowd = 12,
     d_wake = 15,
     d_chain = 80,
     d_cancel = 70,
@@ -198,6 +201,13 @@ knobs! {
     // At one, faults SIM.md lists as known fail a schedule as any other does. At zero the
     // programs stay clear of them.
     known = 0,
+    // Schedules that leave out half the kinds of steps, crowd a few, and turn each fault of
+    // the kernel off or up.
+    swarm = 500,
+    // Drivers with fewer queue slots than their operations can fill.
+    tight = 200,
+    // Ticks that wait longer than one epoll wait can.
+    far = 5,
     // How a schedule ends, weights. All ops ended first, or a drop with ops in flight.
     end_quiet = 60,
     end_drop = 40,
@@ -235,6 +245,28 @@ impl Mix {
             }
         }
         found
+    }
+
+    /// Leave out steps and change the moods, by the schedule's own choice.
+    fn swarm(&mut self, rng: &mut Rng) {
+        for (index, (name, knob, _)) in KNOBS.iter().enumerate() {
+            let step = name.starts_with("q_") || name.starts_with("d_");
+            if step && !NEEDED.contains(knob) {
+                self.values[index] *= match rng.below(8) {
+                    0..4 => 0,
+                    4 => 8,
+                    _ => 1,
+                };
+            }
+        }
+        for knob in MOODS {
+            let value = &mut self.values[knob as usize];
+            *value = match rng.below(4) {
+                0 => 0,
+                1 => (*value * 5).min(900),
+                _ => *value,
+            };
+        }
     }
 
     /// The knobs that differ from their default, as `STEIN_SIM` takes them.
@@ -288,8 +320,47 @@ pub(super) struct Plan {
     pub(super) ops: u32,
     pub(super) bufs: u32,
     pub(super) fds: u32,
+    /// Fewer queue slots than the driver makes by default, zero for the default.
+    pub(super) slots: u32,
+    /// The mix of this schedule, see [`Knob::swarm`].
+    pub(super) mix: Mix,
     pub(super) steps: Vec<Step>,
 }
+
+/// Faults and habits of the kernel and the world a swarm turns off or up.
+const MOODS: [Knob; 21] = [
+    Knob::portion,
+    Knob::race,
+    Knob::small_sq,
+    Knob::instant,
+    Knob::refuse,
+    Knob::punt,
+    Knob::short_io,
+    Knob::io_error,
+    Knob::eintr,
+    Knob::again,
+    Knob::small_cq,
+    Knob::no_watch,
+    Knob::late,
+    Knob::multi_end,
+    Knob::busy,
+    Knob::spurious,
+    Knob::lazy,
+    Knob::world,
+    Knob::fin,
+    Knob::reset,
+    Knob::empty,
+];
+
+/// Steps without which nothing gets anywhere.
+const NEEDED: [Knob; 6] = [
+    Knob::q_tick,
+    Knob::q_reap,
+    Knob::q_world,
+    Knob::d_tick,
+    Knob::d_take,
+    Knob::d_world,
+];
 
 impl Plan {
     pub(super) fn new(seed: u64, mix: &Mix) -> Plan {
@@ -308,6 +379,11 @@ impl Plan {
         let bufs = rng.between(mix.get(Knob::bufs_min), mix.get(Knob::bufs_max));
         let count = rng.between(mix.get(Knob::steps_min), mix.get(Knob::steps_max));
         let prefix = if driver { "d_" } else { "q_" };
+        let mut own = mix.clone();
+        if rng.chance(mix.get(Knob::swarm)) {
+            own.swarm(&mut rng);
+        }
+        let mix = &own;
         let kinds: Vec<Knob> = KNOBS
             .iter()
             .filter(|(name, _, _)| name.starts_with(prefix))
@@ -330,7 +406,12 @@ impl Plan {
             ops: ops.max(1),
             bufs: bufs.max(1),
             fds: mix.get(Knob::fds).max(1),
+            slots: match rng.chance(mix.get(Knob::tight)) {
+                true => rng.between(1, ops + 2),
+                false => 0,
+            },
             steps,
+            mix: own,
         }
     }
 }

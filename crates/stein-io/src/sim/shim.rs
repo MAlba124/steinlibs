@@ -16,7 +16,7 @@ use super::kernel::{Kernel, Object, Owner, Span};
 use super::mix::{Backing, Knob};
 use super::ring::{Entry, Group, Reply};
 use super::sock::sockaddr;
-use super::with;
+use super::{with, with_no_unwind};
 use crate::queue::Mem;
 
 fn refused(errno: i32) -> io::Error {
@@ -503,6 +503,27 @@ impl Kernel {
         res
     }
 
+    /// [`Kernel::call`] of a kind that sleeps on a blocking descriptor with nothing there,
+    /// unless a flag says not to. The queue has one thread, which would hang.
+    fn socket_call(
+        &mut self,
+        fd: RawFd,
+        flags: i32,
+        work: impl FnOnce(&mut Kernel, u32) -> i32,
+    ) -> i32 {
+        let res = self.call(fd, work);
+        self.may_block(fd, flags & libc::MSG_DONTWAIT != 0, res);
+        res
+    }
+
+    fn may_block(&mut self, fd: RawFd, flagged: bool, res: i32) {
+        let blocks = [-libc::EAGAIN, -libc::EINPROGRESS].contains(&res);
+        let blocking = |desc: u32| !self.descs[desc as usize].nonblock;
+        if blocks && !flagged && self.desc_of(fd).is_some_and(blocking) {
+            self.fail(format!("a call on blocking fd {fd} hangs"));
+        }
+    }
+
     /// A call on a path.
     fn path_call(
         &mut self,
@@ -576,15 +597,6 @@ impl Kernel {
         let draw = super::rng::scramble(u64::from(pipe) ^ 0x01d) % 1000;
         draw < u64::from(self.mix.get(Knob::old_pipe))
     }
-
-    /// A call without a flag that keeps it from waiting. One that finds nothing on a
-    /// blocking descriptor would hold up the loop.
-    fn may_block(&mut self, desc: u32, res: i32, what: &str) -> i32 {
-        if res == -libc::EAGAIN && !self.descs[desc as usize].nonblock {
-            self.fail(format!("{what} blocks the loop"));
-        }
-        res
-    }
 }
 
 /// An `openat2`.
@@ -626,21 +638,15 @@ pub(crate) mod os {
 
     calls! {
         fn recv(fd: c_int, buf: *mut c_void, len: size_t, flags: c_int) -> ssize_t =
-            |kernel| kernel.call(fd, |kernel, desc| kernel.receive(desc, span(buf, len), "recv").res);
+            |kernel| kernel.socket_call(fd, flags, |kernel, desc| kernel.receive(desc, span(buf, len), "recv").res);
         fn send(fd: c_int, buf: *const c_void, len: size_t, flags: c_int) -> ssize_t =
-            |kernel| kernel.call(fd, |kernel, desc| kernel.transmit(desc, span(buf, len), None, "send"));
+            |kernel| kernel.socket_call(fd, flags, |kernel, desc| kernel.transmit(desc, span(buf, len), None, "send"));
         fn recvmsg(fd: c_int, header: *mut msghdr, flags: c_int) -> ssize_t =
-            |kernel| kernel.call(fd, |kernel, desc| kernel.receive_message(desc, header));
+            |kernel| kernel.socket_call(fd, flags, |kernel, desc| kernel.receive_message(desc, header));
         fn read(fd: c_int, buf: *mut c_void, len: size_t) -> ssize_t =
-            |kernel| kernel.call(fd, |kernel, desc| {
-                let res = kernel.read(desc, -1, span(buf, len), "read");
-                kernel.may_block(desc, res, "read")
-            });
+            |kernel| kernel.socket_call(fd, 0, |kernel, desc| kernel.read(desc, -1, span(buf, len), "read"));
         fn write(fd: c_int, buf: *const c_void, len: size_t) -> ssize_t =
-            |kernel| kernel.call(fd, |kernel, desc| {
-                let res = kernel.write(desc, -1, span(buf, len), "write");
-                kernel.may_block(desc, res, "write")
-            });
+            |kernel| kernel.socket_call(fd, 0, |kernel, desc| kernel.write(desc, -1, span(buf, len), "write"));
         fn pread64(fd: c_int, buf: *mut c_void, len: size_t, at: off64_t) -> ssize_t =
             |kernel| kernel.call(fd, |kernel, desc| kernel.pread(desc, at, span(buf, len)));
         fn pwrite64(fd: c_int, buf: *const c_void, len: size_t, at: off64_t) -> ssize_t =
@@ -686,13 +692,8 @@ pub(crate) mod os {
         let run = |kernel: &mut crate::sim::kernel::Kernel| {
             let to = kernel.copy_in(span(to.cast(), len as usize), "connect");
             let to = crate::queue::addr_of(&to);
-            kernel.call(fd, |kernel, desc| match to {
-                Some(to) => match kernel.connect(desc, to) {
-                    waits if waits == -EINPROGRESS && !kernel.descs[desc as usize].nonblock => {
-                        kernel.may_block(desc, -EAGAIN, "connect")
-                    }
-                    res => res,
-                },
+            kernel.socket_call(fd, 0, |kernel, desc| match to {
+                Some(to) => kernel.connect(desc, to),
                 None => -EAFNOSUPPORT,
             })
         };
@@ -714,7 +715,7 @@ pub(crate) mod os {
         let run = |kernel: &mut crate::sim::kernel::Kernel| {
             let to = kernel.copy_in(span(to.cast(), len as usize), "sendto");
             let to = crate::queue::addr_of(&to);
-            kernel.call(fd, |kernel, desc| {
+            kernel.socket_call(fd, flags, |kernel, desc| {
                 kernel.transmit(desc, span(buf, size), to, "sendto")
             })
         };
@@ -734,7 +735,7 @@ pub(crate) mod os {
         len: *mut socklen_t,
     ) -> ssize_t {
         let run = |kernel: &mut crate::sim::kernel::Kernel| {
-            kernel.call(fd, |kernel, desc| {
+            kernel.socket_call(fd, flags, |kernel, desc| {
                 let got = kernel.receive(desc, span(buf, size), "recvfrom");
                 let from = got.from.map(sockaddr).unwrap_or_default();
                 if got.res >= 0 {
@@ -763,7 +764,7 @@ pub(crate) mod os {
                     crate::queue::addr_of(&kernel.copy_in(name, "sendmsg"))
                 }
             };
-            kernel.call(fd, |kernel, desc| {
+            kernel.socket_call(fd, flags, |kernel, desc| {
                 kernel.touch(span(head.msg_control, head.msg_controllen), "sendmsg");
                 kernel.transmit(desc, span(data.iov_base, data.iov_len), to, "sendmsg")
             })
@@ -782,7 +783,8 @@ pub(crate) mod os {
         flags: c_int,
     ) -> c_int {
         let run = |kernel: &mut crate::sim::kernel::Kernel| {
-            kernel.call(fd, |kernel, desc| {
+            // The flags are for the new socket.
+            kernel.socket_call(fd, 0, |kernel, desc| {
                 match kernel.accept(desc, flags & SOCK_NONBLOCK != 0) {
                     Ok((new, stream)) => {
                         if !name.is_null() {
@@ -792,7 +794,7 @@ pub(crate) mod os {
                         }
                         new
                     }
-                    Err(errno) => kernel.may_block(desc, errno, "accept4"),
+                    Err(errno) => errno,
                 }
             })
         };
@@ -817,13 +819,16 @@ pub(crate) mod os {
                 true => -1,
                 false => unsafe { *from_at },
             };
-            kernel.call(to, |kernel, target| match kernel.desc_of(from) {
-                Some(source) => {
-                    let res = kernel.splice(source, at, target, len as u32);
-                    kernel.may_block(target, res, "splice")
-                }
+            let res = kernel.call(to, |kernel, target| match kernel.desc_of(from) {
+                Some(source) => kernel.splice(source, at, target, len as u32),
                 None => -EBADF,
-            })
+            });
+            // The flag keeps only the pipe from blocking, see splice(2).
+            for fd in [from, to] {
+                let socket = matches!(kernel.object_of(fd), Some(Object::Stream(_)));
+                kernel.may_block(fd, flags & SPLICE_F_NONBLOCK != 0 && !socket, res);
+            }
+            res
         };
         match with(run) {
             Some(res) => answer(res),
@@ -903,12 +908,21 @@ pub(crate) mod os {
 }
 
 impl Kernel {
+    /// The error a stream has pending, which taking clears.
+    pub(super) fn stream_error(&mut self, desc: u32) -> i32 {
+        match self.object(desc) {
+            Object::Stream(index) => core::mem::take(&mut self.streams[index as usize].error),
+            _ => 0,
+        }
+    }
+
     /// `SO_ERROR`, which clears it.
     pub(super) fn socket_error(&mut self, fd: RawFd) -> Result<i32, i32> {
         self.races();
         match self.object_of(fd) {
-            Some(Object::Stream(index)) => {
-                Ok(core::mem::take(&mut self.streams[index as usize].error))
+            Some(Object::Stream(_)) => {
+                let desc = self.desc_of(fd).ok_or(libc::EBADF)?;
+                Ok(self.stream_error(desc))
             }
             Some(Object::Listener(_) | Object::Dgram(_)) => Ok(0),
             Some(_) => Err(libc::ENOTSOCK),
@@ -1018,6 +1032,11 @@ pub(crate) mod rx {
                 timeout: Option<&Timespec>,
             ) -> Result<Filled<'room>, Errno> {
                 let set = epoll.as_fd().as_raw_fd();
+                // What `rustix` says of one too long for `epoll_wait` over libc.
+                let most = i32::MAX as i64 / 1000;
+                if timeout.is_some_and(|spec| spec.tv_sec > most) && crate::sim::active() {
+                    return Err(Errno::INVAL);
+                }
                 let run = |kernel: &mut Kernel| {
                     let nanos =
                         |spec: &Timespec| spec.tv_sec as u64 * 1_000_000_000 + spec.tv_nsec as u64;
@@ -1305,7 +1324,7 @@ pub(crate) mod rx {
 /// As `close(2)`.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn close(fd: libc::c_int) -> libc::c_int {
-    match with(|kernel| kernel.close(fd)) {
+    match with_no_unwind(|kernel| kernel.close(fd)) {
         Some(res) => answer(res) as libc::c_int,
         // SAFETY: the caller's promise.
         None => unsafe { libc::syscall(libc::SYS_close, fd) as libc::c_int },
@@ -1321,6 +1340,11 @@ unsafe extern "C" fn close(fd: libc::c_int) -> libc::c_int {
 unsafe extern "C" fn fcntl(fd: libc::c_int, op: libc::c_int, arg: libc::c_long) -> libc::c_int {
     let run = |kernel: &mut Kernel| {
         let Some(desc) = kernel.desc_of(fd) else {
+            // The standard library asks before a close, and ends the process at `EBADF`.
+            if op == libc::F_GETFD {
+                kernel.fail(format!("fd {fd} is owned and not open"));
+                return 0;
+            }
             return -libc::EBADF;
         };
         let desc = &mut kernel.descs[desc as usize];
@@ -1333,7 +1357,7 @@ unsafe extern "C" fn fcntl(fd: libc::c_int, op: libc::c_int, arg: libc::c_long) 
             _ => 0,
         }
     };
-    match with(run) {
+    match with_no_unwind(run) {
         Some(res) => answer(res) as libc::c_int,
         // SAFETY: the caller's promise.
         None => unsafe { libc::syscall(libc::SYS_fcntl, fd, op, arg) as libc::c_int },
@@ -1357,7 +1381,7 @@ unsafe extern "C" fn clock_gettime(
         kernel.pass(step);
         kernel.now
     };
-    let Some(now) = with(run) else {
+    let Some(now) = with_no_unwind(run) else {
         // SAFETY: the caller's promise.
         return unsafe { libc::syscall(libc::SYS_clock_gettime, clock, out) as libc::c_int };
     };
@@ -1384,7 +1408,7 @@ unsafe extern "C" fn clock_nanosleep(
     // SAFETY: the caller passes a timespec.
     let spec = unsafe { *wait };
     let nanos = Duration::new(spec.tv_sec as u64, spec.tv_nsec as u32).as_nanos() as u64;
-    if with(|kernel| kernel.pass(nanos)).is_some() {
+    if with_no_unwind(|kernel| kernel.pass(nanos)).is_some() {
         return 0;
     }
     // SAFETY: the caller's promise.
@@ -1417,7 +1441,7 @@ struct Watched;
 
 fn freed(at: *mut u8, len: usize) {
     if super::active() {
-        with(|kernel| {
+        with_no_unwind(|kernel| {
             kernel.freed(Span {
                 at: at as usize,
                 len,

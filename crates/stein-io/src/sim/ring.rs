@@ -90,6 +90,7 @@ pub(super) mod code {
     pub(in crate::sim) const TIMEOUT: u8 = 11;
     pub(in crate::sim) const ACCEPT: u8 = 13;
     pub(in crate::sim) const ASYNC_CANCEL: u8 = 14;
+    pub(in crate::sim) const CONNECT: u8 = 16;
     pub(in crate::sim) const FALLOCATE: u8 = 17;
     pub(in crate::sim) const OPENAT: u8 = 18;
     pub(in crate::sim) const CLOSE: u8 = 19;
@@ -123,6 +124,7 @@ pub(super) fn name_of(opcode: u8) -> &'static str {
         code::TIMEOUT => "timeout",
         code::ACCEPT => "accept",
         code::ASYNC_CANCEL => "cancel",
+        code::CONNECT => "connect",
         code::FALLOCATE => "fallocate",
         code::OPENAT | code::OPENAT2 => "open",
         code::CLOSE => "close",
@@ -243,6 +245,13 @@ impl Ring {
     /// Completions wait to be read.
     pub(super) fn has_news(&self) -> bool {
         !self.cq.is_empty() || !self.overflow.is_empty()
+    }
+
+    /// What a poll of the ring's descriptor tells, task work put off for the program included.
+    pub(super) fn has_work(&self) -> bool {
+        let runs =
+            |request: &Request| matches!(request.stage, Stage::Start { .. } | Stage::Finish { .. });
+        self.has_news() || self.requests.iter().any(runs)
     }
 }
 
@@ -392,6 +401,17 @@ impl Kernel {
         self.ring(ring).mode != Backing::Plain && self.next_work(ring, true).is_some()
     }
 
+    /// A ring in use has completions that only wait for a call to run them.
+    pub(super) fn task_work_left(&mut self) -> bool {
+        // One that runs task work in portions tells of the rest by its descriptor.
+        let portions = self.mix.get(Knob::portion) > 0;
+        (0..self.rings.len() as u32).any(|ring| {
+            let held = self.ring(ring);
+            let told = portions && held.mode == Backing::Deferred;
+            !held.gone && !told && self.ring_taskrun(ring)
+        })
+    }
+
     /// `io_uring_enter(2)`. `until` is the wait's deadline.
     pub(super) fn ring_enter(
         &mut self,
@@ -461,7 +481,18 @@ impl Kernel {
     /// Entries the kernel has memory for. A cut in a chain moves before it, unless
     /// `cut_chain` asks for what real memory pressure could do.
     fn admitted(&mut self, ring: u32, queued: usize) -> usize {
-        if queued == 0 || !self.strikes(Knob::again) {
+        if queued == 0 || self.calm {
+            return queued;
+        }
+        if self.short > 0 {
+            self.short -= 1;
+            // Mostly not even for one.
+            if self.rng.chance(500) {
+                return 0;
+            }
+        } else if self.strikes(Knob::again) {
+            self.short = self.rng.below(6);
+        } else {
             return queued;
         }
         // Known, the driver forgets a cancel that finds the queue full and no memory.
@@ -956,6 +987,7 @@ impl Kernel {
             if once && self.next_work(ring, true).is_some() {
                 continue;
             }
+            self.slept += 1;
             if self.strikes(Knob::eintr) {
                 self.saw("enter eintr");
                 return -libc::EINTR;
@@ -1036,10 +1068,35 @@ impl Kernel {
         self.rings.first().map_or(usize::MAX, room)
     }
 
-    /// A worker has a request, which may end at any time.
-    pub(super) fn worker_out(&self) -> bool {
-        let out = |request: &Request| matches!(request.stage, Stage::Worker { .. });
-        self.rings.iter().any(|ring| ring.requests.iter().any(out))
+    /// Workers go on while the program does nothing. Task work waits for its next call on a
+    /// ring that asked for that.
+    pub(super) fn background(&mut self) {
+        for ring in 0..self.rings.len() as u32 {
+            self.workers(ring);
+            if self.ring(ring).mode == Backing::Plain {
+                self.task_work(ring);
+            }
+        }
+    }
+
+    /// Whether an entry that names `fd` has not ended, or a nop that stands for a close waits
+    /// in a chain.
+    pub(super) fn holds_up(&self, fd: i32) -> bool {
+        let names = |entry: &Entry| {
+            if entry.opcode == code::NOP {
+                return true;
+            }
+            let other = match entry.opcode {
+                code::SPLICE => entry.other_fd,
+                code::RENAMEAT => entry.len as i32,
+                _ => -1,
+            };
+            entry.fd == fd || other == fd
+        };
+        self.rings.iter().any(|ring| {
+            let mut requests = ring.requests.iter();
+            requests.any(|request| names(&request.entry)) || ring.sq.iter().any(names)
+        })
     }
 
     /// Timeouts and timer descriptors that run.
@@ -1231,7 +1288,8 @@ impl Kernel {
             // did not drain closes numbers of a ring a mailbox keeps alive.
             let known = self.mix.get(Knob::known) > 0;
             let late = |request: &&Request| {
-                request.numbers().contains(&fd) && (known || !(request.on_path() || self.dropping))
+                let excused = self.dropping && !self.parked.contains(&fd);
+                request.numbers().contains(&fd) && (known || !(request.on_path() || excused))
             };
             if let Some(request) = ring.requests.iter().find(late) {
                 let name = name_of(request.entry.opcode);
@@ -1250,6 +1308,18 @@ impl Kernel {
         gone.groups.clear();
         let requests = core::mem::take(&mut gone.requests);
         let files = core::mem::take(&mut gone.files);
+        // Only a worker's call holds a drain up, over by now or not, and the links behind it.
+        let works = |request: &Request| {
+            matches!(request.stage, Stage::Worker { .. } | Stage::Finish { .. })
+        };
+        // Nothing waits for the queue's own nops and cancels.
+        let own = [code::NOP, code::ASYNC_CANCEL];
+        let count = requests.iter().filter(|request| !request.is(&own)).count();
+        if self.dropping && count > 0 && !requests.iter().any(works) {
+            self.fail(format!(
+                "a drain gave up on {count} operations that can end"
+            ));
+        }
         for request in requests {
             if matches!(request.stage, Stage::Worker { .. }) {
                 self.saw("left ring at worker");
@@ -1269,6 +1339,7 @@ impl Kernel {
 
     /// Requests that outlived their ring end now. Their memory must still be there.
     pub(super) fn finish_orphans(&mut self) {
+        self.calm = true;
         for ring in 0..self.rings.len() as u32 {
             for request in &self.rings[ring as usize].requests {
                 let lost = request.uses.iter().any(|span| !mapped(*span));

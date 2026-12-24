@@ -196,6 +196,19 @@ impl Kernel {
         }
     }
 
+    /// Whether a wait on the epoll set itself comes back at once.
+    pub(super) fn set_readable(&mut self, epoll: RawFd) -> bool {
+        let Some(epoll) = self.desc_of(epoll) else {
+            return false;
+        };
+        (0..self.interests.len()).any(|at| {
+            let interest = self.interests[at];
+            interest.epoll == epoll
+                && interest.since != 0
+                && self.readiness(interest.desc) & (interest.events | ALWAYS) != 0
+        })
+    }
+
     /// An edge with no news, as a wake meant for another waiter gives.
     fn wake_anyone(&mut self) {
         let count = self.interests.len() as u32;

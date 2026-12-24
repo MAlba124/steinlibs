@@ -162,6 +162,18 @@ impl Ledger {
         }
     }
 
+    /// Bytes on the wire no finished send told of, zero once that is unknown.
+    pub(super) fn untold(&mut self, kernel: &Kernel, object: Object) -> usize {
+        let Object::Stream(index) = object else {
+            return 0;
+        };
+        let side = side_of(&mut self.streams, index);
+        match side.lost_track {
+            true => 0,
+            false => kernel.streams[index as usize].wire.len() - side.settled,
+        }
+    }
+
     /// A send on a stream ended. Sends end in the order the program made them.
     pub(super) fn sent(
         &mut self,

@@ -634,6 +634,62 @@ impl Io {
         &self.done
     }
 
+    /// Receives that wait for a free list buffer, oldest first, for the simulation. Empty
+    /// while one waits for the provided ring, whose turn depends on the kernel.
+    #[cfg(all(test, sim))]
+    pub(crate) fn waiting(&self) -> Vec<OpId> {
+        let mut next = self.ops.first_rearm();
+        let mut waiting = Vec::new();
+        while let Some(id) = next {
+            let ring = match self.ops.get(id) {
+                Some(SlotState::WaitingRearm { op, .. }) => {
+                    op.multishot && op.kind != Kind::RecvFrom && self.group.is_some()
+                }
+                _ => true,
+            };
+            if ring {
+                return Vec::new();
+            }
+            waiting.push(id);
+            next = self.ops.next_rearm(id);
+        }
+        waiting
+    }
+
+    /// A receive waits that the next tick has a buffer for, for the simulation.
+    #[cfg(all(test, sim))]
+    pub(crate) fn rearms(&self) -> bool {
+        let mut waiting = self.ops.first_rearm();
+        while let Some(id) = waiting {
+            if self.can_rearm(id) {
+                return true;
+            }
+            waiting = self.ops.next_rearm(id);
+        }
+        false
+    }
+
+    /// Numbers whose close waits for an op, for the simulation.
+    #[cfg(all(test, sim))]
+    pub(crate) fn parked_numbers(&self) -> Vec<RawFd> {
+        let files = self.parked.iter().map(|(_, file, _)| file);
+        files.map(AsRawFd::as_raw_fd).collect()
+    }
+
+    /// Start with a small count table, as if the numbers were past a full sized one.
+    #[cfg(all(test, sim))]
+    pub(crate) fn shrink_fd_counts(&mut self, len: usize) {
+        self.fd_counts.truncate(len);
+    }
+
+    /// Counts and lists that are empty once no op is in flight, for the simulation.
+    #[cfg(all(test, sim))]
+    pub(crate) fn leftovers(&self) -> usize {
+        let counted = self.fd_counts.iter();
+        let counted: u32 = counted.map(|counts| counts.live + counts.chained).sum();
+        self.span_slots.len() + self.parked.len() + counted as usize + self.q.leftovers()
+    }
+
     /// Queue slots free for a push, for the simulation.
     #[cfg(all(test, sim))]
     pub(crate) fn room(&mut self) -> usize {

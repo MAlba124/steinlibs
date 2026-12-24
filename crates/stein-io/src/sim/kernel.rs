@@ -90,6 +90,16 @@ pub(super) struct Kernel {
     pub(super) driver: bool,
     /// The program drops its queue or driver.
     pub(super) dropping: bool,
+    /// Numbers whose close waited for an operation when the drop began.
+    pub(super) parked: Vec<i32>,
+    /// Calls so far.
+    pub(super) calls: u64,
+    /// It ran past the most of them.
+    pub(super) endless: bool,
+    /// Submits that still find no memory, as a shortage lasts for a while.
+    pub(super) short: u32,
+    /// Waits that did not come back at once.
+    pub(super) slept: u32,
     /// Nanoseconds since the start.
     pub(super) now: u64,
     pub(super) numbers: Vec<Number>,
@@ -137,6 +147,11 @@ impl Kernel {
             calm: false,
             driver: false,
             dropping: false,
+            parked: Vec::new(),
+            calls: 0,
+            endless: false,
+            short: 0,
+            slept: 0,
             now: 0,
             numbers: Vec::with_capacity(32),
             descs: Vec::with_capacity(32),
@@ -257,7 +272,8 @@ impl Kernel {
     pub(super) fn close(&mut self, fd: RawFd) -> i32 {
         let Some(desc) = self.desc_of(fd) else {
             self.fail(format!("close of fd {fd}, which is not open"));
-            return -libc::EBADF;
+            // Not `EBADF`, at which the standard library ends the process.
+            return 0;
         };
         let number = &mut self.numbers[fd as usize];
         let owner = core::mem::replace(&mut number.owner, Owner::Crate);
@@ -367,6 +383,13 @@ impl Kernel {
         self.ring_deadlines().chain(timers).min()
     }
 
+    /// When the first timer descriptor that is set goes off.
+    pub(super) fn alarm(&self) -> Option<u64> {
+        let set = |desc: &&Desc| desc.refs > 0 && desc.object == Object::Timer && desc.word > 0;
+        let descs = self.descs.iter().filter(set);
+        descs.map(|desc| desc.word).min()
+    }
+
     pub(super) fn pass(&mut self, nanos: u64) {
         let before = self.now;
         self.now = self.now.saturating_add(nanos);
@@ -386,6 +409,7 @@ impl Kernel {
         if until.is_some_and(|until| self.now >= until) {
             return false;
         }
+        self.slept += 1;
         if self.strikes(Knob::world) || (until.is_none() && self.next_due().is_none()) {
             if !self.calm && self.world_moves() {
                 return true;

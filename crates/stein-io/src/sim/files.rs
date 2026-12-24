@@ -305,7 +305,11 @@ impl Kernel {
                 if !pipe.readable_end {
                     return -libc::EPIPE;
                 }
-                pipe.room - pipe.bytes.len()
+                // A pipe of one page has one slot, and a splice never adds to a page there.
+                match pipe.bytes.is_empty() {
+                    true => pipe.room,
+                    false => 0,
+                }
             }
             Object::Stream(stream) if self.streams[stream as usize].dead => return -libc::EPIPE,
             Object::Stream(stream) => {
