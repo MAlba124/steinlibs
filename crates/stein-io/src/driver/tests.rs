@@ -1279,7 +1279,8 @@ fn check_fallocate_reserves_space(back: Backend) {
     assert_eq!(c.kind, Kind::Fallocate);
     assert_eq!(c.result, Ok(0));
     assert_eq!(std::fs::metadata(&p).expect("stat").len(), 65536);
-    let bad = io.fallocate(99, 0, 16).expect("submit");
+    // No low number, a test beside this one may have it open.
+    let bad = io.fallocate(RawFd::MAX, 0, 16).expect("submit");
     let c = pump(&mut io).expect("bad completion");
     assert_eq!(c.op, bad);
     assert!(c.result.is_err());
