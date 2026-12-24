@@ -2,7 +2,7 @@
 //! ASCII but for diagrams, rustfmt, clippy and rustdoc with warnings as errors, a lockfile that is up to date,
 //! the tests (nextest when it is installed, the doctests through cargo test since nextest
 //! runs none), a build of every fuzz target when cargo-fuzz is installed, what Miri can run
-//! of the crates with raw memory when it is installed, and stein-io's proofs when Kani is.
+//! of the crates with raw memory when it is installed, and the proofs of stein-io and stein-arena when Kani is.
 //! Every feature is on, so the h3 client and the json oracle are checked too. stein-json is also built without its default
 //! features for a target with no standard library, when that target is installed.
 
@@ -106,7 +106,8 @@ fn check() -> Result<(), XtaskError> {
         eprintln!("xtask: fuzz build skipped, cargo-fuzz is not installed");
     }
     miri(&root)?;
-    kani(&root)?;
+    kani(&root, "stein-io")?;
+    kani(&root, "stein-arena")?;
     eprintln!("xtask: all checks passed");
     Ok(())
 }
@@ -142,15 +143,16 @@ fn miri(root: &Path) -> Result<(), XtaskError> {
 /// Harnesses at once. Each solver takes up to a few gigabytes.
 const KANI_JOBS: &str = "4";
 
-/// stein-io's proofs. Nothing else compiles them, so they break unseen otherwise.
-fn kani(root: &Path) -> Result<(), XtaskError> {
+/// The proofs of `package`. Nothing else compiles them, so they break unseen otherwise. Some
+/// stub the system calls they reach.
+fn kani(root: &Path, package: &str) -> Result<(), XtaskError> {
     if !installed(root, "kani") {
         eprintln!("xtask: kani skipped, it is not installed");
         return Ok(());
     }
-    let step = "kani stein-io";
+    let step = &format!("kani {package}");
     eprintln!("xtask: {step}");
-    let args = ["kani", "-p", "stein-io", "--all-features"];
+    let args = ["kani", "-p", package, "--all-features", "-Z", "stubbing"];
     let mut child = Command::new(cargo_bin())
         .args(args)
         .args(["--output-format", "terse", "-j", KANI_JOBS])
