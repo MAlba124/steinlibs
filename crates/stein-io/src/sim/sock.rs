@@ -30,6 +30,8 @@ pub(super) struct Stream {
     pub(super) fin: bool,
     /// An error the next call reports, as `SO_ERROR` does.
     pub(super) error: i32,
+    /// The connect failed.
+    pub(super) refused: bool,
     /// Reset or refused, nothing moves any more.
     pub(super) dead: bool,
     /// Every byte the program sent, and how many the peer read.
@@ -182,6 +184,7 @@ impl Kernel {
             taken: 0,
             fin: false,
             error: 0,
+            refused: false,
             dead: false,
             wire: Vec::new(),
             read: 0,
@@ -354,6 +357,14 @@ impl Kernel {
         };
         match self.streams[index as usize].phase {
             Phase::Connecting => return -libc::EALREADY,
+            // Asked again, a connect that failed says why, or that it was aborted when
+            // another call took the reason, as `inet_stream_connect` does.
+            Phase::Open if self.streams[index as usize].refused => {
+                return match core::mem::take(&mut self.streams[index as usize].error) {
+                    0 => -libc::ECONNABORTED,
+                    error => -error,
+                };
+            }
             Phase::Open => return -libc::EISCONN,
             Phase::Idle => {}
         }
@@ -363,6 +374,8 @@ impl Kernel {
             return -libc::EINPROGRESS;
         }
         self.settle_connect(index);
+        // The answer wakes whoever polls the socket, though this call has it already.
+        self.wake(Object::Stream(index));
         -core::mem::take(&mut self.streams[index as usize].error)
     }
 
@@ -372,6 +385,7 @@ impl Kernel {
         stream.phase = Phase::Open;
         if refused {
             (stream.dead, stream.error) = (true, libc::ECONNREFUSED);
+            stream.refused = true;
         }
     }
 

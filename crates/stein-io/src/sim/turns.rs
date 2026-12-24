@@ -314,6 +314,7 @@ impl Turn {
                 }
             }
             Knob::d_settle => self.settle()?,
+            Knob::d_outside => self.wait_outside()?,
             kind => self.start(kind)?,
         }
         Ok(())
@@ -587,6 +588,15 @@ impl Turn {
         }
     }
 
+    /// A socket whose connect is still in flight, which [`Io::op_fd`] names.
+    fn pick_connecting(&mut self) -> Option<(i32, Object)> {
+        let connects = |flight: &&Flight| flight.kind == Knob::d_connect && !flight.stopped;
+        let fd = self.flights.iter().find(connects)?.fd;
+        let taken = |flight: &Flight| flight.fd == fd && flight.kind == Knob::d_early;
+        let open = kernel(|kernel| kernel.object_of(fd))?;
+        (!self.flights.iter().any(taken)).then_some((fd, open))
+    }
+
     fn target(&mut self, kind: Knob) -> Option<(i32, Object)> {
         let stream = |object: Object| matches!(object, Object::Stream(_));
         let dgram = |object: Object| matches!(object, Object::Dgram(_));
@@ -596,6 +606,7 @@ impl Turn {
             Knob::d_recv | Knob::d_recv_multi => self.pick_fd(false, socket),
             Knob::d_recv_msg => self.pick_fd(false, socket),
             Knob::d_recv_into => self.pick_fd(false, stream),
+            Knob::d_early => self.pick_connecting(),
             Knob::d_recv_from => self.pick_fd(false, dgram),
             // The second of two linked sends follows the first on its stream.
             Knob::d_send | Knob::d_send_shared => match self.sending {
@@ -641,7 +652,7 @@ impl Turn {
         let (fd, len, serial) = (flight.fd, flight.len, flight.serial);
         let some = Some;
         match flight.kind {
-            Knob::d_recv => some(self.io.recv(fd, false)),
+            Knob::d_recv | Knob::d_early => some(self.io.recv(fd, false)),
             Knob::d_recv_multi => {
                 flight.repeating = true;
                 some(self.io.recv(fd, true))
@@ -1010,9 +1021,11 @@ impl Turn {
         };
         let wrong = || Err(broken(format!("{:?} gave {count}", flight.kind)));
         match flight.kind {
-            Knob::d_recv | Knob::d_recv_multi | Knob::d_recv_into | Knob::d_read_stream => {
-                self.received(flight, done, count)
-            }
+            Knob::d_recv
+            | Knob::d_early
+            | Knob::d_recv_multi
+            | Knob::d_recv_into
+            | Knob::d_read_stream => self.received(flight, done, count),
             Knob::d_recv_from | Knob::d_recv_msg => self.received(flight, done, count),
             // The driver goes on until all is out, unless stopped.
             Knob::d_send | Knob::d_send_shared | Knob::d_write | Knob::d_append
@@ -1038,7 +1051,8 @@ impl Turn {
                 self.adopt(done.fd);
                 let open = kernel(|kernel| match kernel.object_of(done.fd) {
                     Some(Object::Stream(index)) => {
-                        kernel.streams[index as usize].phase == Phase::Open
+                        let stream = &kernel.streams[index as usize];
+                        stream.phase == Phase::Open && !stream.refused
                     }
                     _ => false,
                 });
@@ -1199,7 +1213,9 @@ impl Turn {
             // Its own mailbox pipe is gone.
             Knob::d_post if !self.ring => &[libc::EPIPE],
             Knob::d_accept | Knob::d_accept_multi => &[libc::ECONNABORTED, libc::EMFILE],
-            Knob::d_connect => &[libc::ECONNREFUSED, libc::ECONNRESET],
+            Knob::d_connect | Knob::d_early => {
+                &[libc::ECONNREFUSED, libc::ECONNRESET, libc::ECONNABORTED]
+            }
             Knob::d_open | Knob::d_path | Knob::d_stat | Knob::d_stat_opened => {
                 return check();
             }
@@ -1282,6 +1298,49 @@ impl Turn {
         check()
     }
 
+    /// Wait on the driver's descriptor, as a program with a loop of its own does.
+    fn wait_outside(&mut self) -> Result<(), Broken> {
+        if self.ring {
+            return Ok(());
+        }
+        kernel(|kernel| kernel.calm = true);
+        self.chain_ends();
+        for turn in 0.. {
+            self.release_all()?;
+            tolerate(self.io.flush())?;
+            let mut took = false;
+            while let Some(done) = self.io.next_completion() {
+                self.complete(done)?;
+                took = true;
+            }
+            // Their buffers go back first, and a flush comes before each wait.
+            if took {
+                continue;
+            }
+            let set = std::os::fd::AsRawFd::as_raw_fd(&self.io.as_fd());
+            let news = kernel(|kernel| {
+                kernel.pass(2_000);
+                kernel.poll_now(set, libc::POLLIN as u32) != 0
+            });
+            if !news {
+                break;
+            }
+            if turn > 400 {
+                return Err(broken("the driver's descriptor never gets quiet".into()));
+            }
+            super::tally("the driver's descriptor polls readable");
+            tolerate(self.io.tick(Some(Duration::ZERO)).map(drop))?;
+        }
+        for flight in self.flights.clone() {
+            if !self.may_wait(&flight) {
+                let kind = flight.kind;
+                return Err(broken(format!("{kind:?} waits, the descriptor is quiet")));
+            }
+        }
+        kernel(|kernel| kernel.calm = false);
+        check()
+    }
+
     fn may_wait(&self, flight: &Flight) -> bool {
         if flight.stopped {
             return false;
@@ -1297,9 +1356,10 @@ impl Turn {
             Knob::d_stat_opened => self.flights.iter().any(|open| open.kind == Knob::d_open),
             Knob::d_ready => ready & (read & write) == 0,
             // It waits for one of the buffers other operations have.
-            Knob::d_recv | Knob::d_recv_from if self.io.bufs().is_empty() => true,
+            Knob::d_recv | Knob::d_early | Knob::d_recv_from if self.io.bufs().is_empty() => true,
             Knob::d_recv_multi if self.io.available() == 0 => true,
             Knob::d_recv
+            | Knob::d_early
             | Knob::d_recv_multi
             | Knob::d_recv_into
             | Knob::d_recv_from

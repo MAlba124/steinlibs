@@ -57,6 +57,23 @@ knobs! {
     cut_chain = 0,
     // A wrong byte on a stream, which no kernel gives. Shows that a failure is found.
     corrupt = 0,
+    // The world moves inside a call too, before it looks at its descriptor.
+    race = 0,
+    // Pipes without `RWF_NOWAIT`, as before Linux 6.4.
+    old_pipe = 0,
+    // Queue program on epoll. A second operation on a side of a descriptor whose others
+    // are all cancelled, or on any.
+    follow = 0,
+    crowd = 0,
+    // Sockets that start unconnected, for `q_connect`.
+    idle = 0,
+    // Schedules that start with a watch table of a few numbers.
+    small_watch = 0,
+    // Polls for the end of the other side alone, and timers so short that a turn finds several.
+    poll_end = 0,
+    short_time = 0,
+    // A close linked behind the operation it waits for, epoll too.
+    chain_close = 0,
     // What the world does by itself while the program waits, in a thousand.
     world = 500,
     fin = 25,
@@ -100,6 +117,13 @@ knobs! {
     q_group = 8,
     q_world = 150,
     q_settle = 12,
+    // Epoll only. The program closes a number itself, waits on the queue's descriptor
+    // rather than in it, writes to a stream and splices from a pipe.
+    q_connect = 0,
+    q_forget = 0,
+    q_outside = 0,
+    q_write_stream = 0,
+    q_splice_pipe = 0,
     // Weights of the driver program's steps.
     d_recv = 50,
     d_recv_multi = 60,
@@ -143,6 +167,9 @@ knobs! {
     d_region = 15,
     d_world = 150,
     d_settle = 12,
+    // A receive on a socket still connecting, and waits on the driver's descriptor.
+    d_early = 0,
+    d_outside = 0,
     // At one, faults SIM.md lists as known fail a schedule as any other does. At zero the
     // programs stay clear of them.
     known = 0,

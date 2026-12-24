@@ -71,7 +71,24 @@ impl Kernel {
                 let due = self.descs[desc as usize].word;
                 when(due != 0 && due <= self.now, IN)
             }
-            Object::Epoll | Object::Ring(_) => 0,
+            Object::Epoll => when(self.epoll_has_news(desc), IN),
+            Object::Ring(_) => 0,
+        }
+    }
+
+    /// An epoll set polls readable while an entry on its ready list still is ready.
+    fn epoll_has_news(&mut self, epoll: u32) -> bool {
+        (0..self.interests.len()).any(|at| {
+            let interest = self.interests[at];
+            let listed = interest.epoll == epoll && interest.since != 0;
+            listed && self.readiness(interest.desc) & (interest.events | ALWAYS) != 0
+        })
+    }
+
+    /// The world does something while the crate is on its way into a call.
+    pub(super) fn races(&mut self) {
+        if self.strikes(Knob::race) && !self.dropping {
+            self.world_moves();
         }
     }
 
@@ -102,6 +119,7 @@ impl Kernel {
         events: u32,
         data: u64,
     ) -> i32 {
+        self.races();
         let (Some(epoll), Some(desc)) = (self.desc_of(epoll), self.desc_of(fd)) else {
             return -libc::EBADF;
         };
@@ -215,6 +233,7 @@ impl Kernel {
 
     /// `poll(2)` of one descriptor, without waiting.
     pub(super) fn poll_now(&mut self, fd: RawFd, events: u32) -> u32 {
+        self.races();
         match self.desc_of(fd) {
             Some(desc) => self.readiness(desc) & (events | ALWAYS),
             None => libc::POLLNVAL as u32,

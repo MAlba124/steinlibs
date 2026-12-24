@@ -487,6 +487,7 @@ impl Kernel {
         if sleeps && self.strikes(Knob::eintr) {
             return -libc::EINTR;
         }
+        self.races();
         let res = match self.desc_of(fd) {
             Some(desc) => work(self, desc),
             None => -libc::EBADF,
@@ -540,6 +541,10 @@ pub(crate) fn nowait(fd: RawFd, mem: Mem, at: u64, write: bool) -> i32 {
             if file && kernel.strikes(Knob::punt) {
                 return -libc::EAGAIN;
             }
+            if kernel.old_pipe(desc) {
+                super::tally("a pipe has no RWF_NOWAIT");
+                return -libc::EOPNOTSUPP;
+            }
             match write {
                 true => kernel.write(desc, at as i64, data, "pwritev2"),
                 false => kernel.read(desc, at as i64, data, "preadv2"),
@@ -552,6 +557,26 @@ pub(crate) fn nowait(fd: RawFd, mem: Mem, at: u64, write: bool) -> i32 {
             None => return -libc::ENOSYS,
             _ => {}
         }
+    }
+}
+
+impl Kernel {
+    /// Whether this pipe is of a kernel that cannot read or write it with `RWF_NOWAIT`.
+    fn old_pipe(&self, desc: u32) -> bool {
+        let (Object::PipeRead(pipe) | Object::PipeWrite(pipe)) = self.object(desc) else {
+            return false;
+        };
+        let draw = super::rng::scramble(u64::from(pipe) ^ 0x01d) % 1000;
+        draw < u64::from(self.mix.get(Knob::old_pipe))
+    }
+
+    /// A call without a flag that keeps it from waiting. One that finds nothing on a
+    /// blocking descriptor would hold up the loop.
+    fn may_block(&mut self, desc: u32, res: i32, what: &str) -> i32 {
+        if res == -libc::EAGAIN && !self.descs[desc as usize].nonblock {
+            self.fail(format!("{what} blocks the loop"));
+        }
+        res
     }
 }
 
@@ -600,9 +625,15 @@ pub(crate) mod os {
         fn recvmsg(fd: c_int, header: *mut msghdr, flags: c_int) -> ssize_t =
             |kernel| kernel.call(fd, |kernel, desc| kernel.receive_message(desc, header));
         fn read(fd: c_int, buf: *mut c_void, len: size_t) -> ssize_t =
-            |kernel| kernel.call(fd, |kernel, desc| kernel.read(desc, -1, span(buf, len), "read"));
+            |kernel| kernel.call(fd, |kernel, desc| {
+                let res = kernel.read(desc, -1, span(buf, len), "read");
+                kernel.may_block(desc, res, "read")
+            });
         fn write(fd: c_int, buf: *const c_void, len: size_t) -> ssize_t =
-            |kernel| kernel.call(fd, |kernel, desc| kernel.write(desc, -1, span(buf, len), "write"));
+            |kernel| kernel.call(fd, |kernel, desc| {
+                let res = kernel.write(desc, -1, span(buf, len), "write");
+                kernel.may_block(desc, res, "write")
+            });
         fn pread64(fd: c_int, buf: *mut c_void, len: size_t, at: off64_t) -> ssize_t =
             |kernel| kernel.call(fd, |kernel, desc| kernel.pread(desc, at, span(buf, len)));
         fn pwrite64(fd: c_int, buf: *const c_void, len: size_t, at: off64_t) -> ssize_t =
@@ -649,7 +680,12 @@ pub(crate) mod os {
             let to = kernel.copy_in(span(to.cast(), len as usize), "connect");
             let to = crate::queue::addr_of(&to);
             kernel.call(fd, |kernel, desc| match to {
-                Some(to) => kernel.connect(desc, to),
+                Some(to) => match kernel.connect(desc, to) {
+                    waits if waits == -EINPROGRESS && !kernel.descs[desc as usize].nonblock => {
+                        kernel.may_block(desc, -EAGAIN, "connect")
+                    }
+                    res => res,
+                },
                 None => -EAFNOSUPPORT,
             })
         };
@@ -749,7 +785,7 @@ pub(crate) mod os {
                         }
                         new
                     }
-                    Err(errno) => errno,
+                    Err(errno) => kernel.may_block(desc, errno, "accept4"),
                 }
             })
         };
@@ -775,7 +811,10 @@ pub(crate) mod os {
                 false => unsafe { *from_at },
             };
             kernel.call(to, |kernel, target| match kernel.desc_of(from) {
-                Some(source) => kernel.splice(source, at, target, len as u32),
+                Some(source) => {
+                    let res = kernel.splice(source, at, target, len as u32);
+                    kernel.may_block(target, res, "splice")
+                }
                 None => -EBADF,
             })
         };
@@ -859,6 +898,7 @@ pub(crate) mod os {
 impl Kernel {
     /// `SO_ERROR`, which clears it.
     pub(super) fn socket_error(&mut self, fd: RawFd) -> Result<i32, i32> {
+        self.races();
         match self.object_of(fd) {
             Some(Object::Stream(index)) => {
                 Ok(core::mem::take(&mut self.streams[index as usize].error))
@@ -1201,7 +1241,11 @@ pub(crate) mod rx {
         pub(crate) fn getpeername(fd: impl AsFd) -> Result<Option<SocketAddrAny>, Errno> {
             let number = fd.as_fd().as_raw_fd();
             let run = |kernel: &mut Kernel| match kernel.object_of(number) {
-                Some(Object::Stream(index)) => Ok(kernel.streams[index as usize].peer),
+                // A connect that failed or still runs has no peer, see `inet_getname`.
+                Some(Object::Stream(index)) => match &kernel.streams[index as usize] {
+                    stream if stream.refused || stream.phase != Phase::Open => Err(Errno::NOTCONN),
+                    stream => Ok(stream.peer),
+                },
                 Some(_) => Err(Errno::NOTCONN),
                 None => Err(Errno::BADF),
             };
