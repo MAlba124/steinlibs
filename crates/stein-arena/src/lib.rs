@@ -264,7 +264,7 @@ const RESERVE: MapFlags = MapFlags::PRIVATE;
 
 /// Miri cannot overcommit virtual address space, so cap heap-backed test mappings.
 #[cfg(miri)]
-const MIRI_MAX_MAP: usize = 16 << 20;
+const MIRI_MAX_MAP: usize = 32 << 20;
 
 /// A fresh anonymous mapping of `bytes`, page aligned, untouched.
 #[cfg(not(miri))]
