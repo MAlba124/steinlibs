@@ -17,4 +17,11 @@ unreachable = "deny"
 too_many_lines = "deny"
 excessive_nesting = "warn"
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }
+
 [dependencies]
+
+# Model checking, `RUSTFLAGS="--cfg loom" cargo test -p stein-jobs --release`.
+[target.'cfg(loom)'.dependencies]
+loom = "0.7"

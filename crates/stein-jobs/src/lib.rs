@@ -24,9 +24,9 @@
 //! in every caller.
 
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread::JoinHandle;
+use std::sync::atomic::Ordering;
+
+use sync::{Arc, AtomicUsize, Condvar, JoinHandle, Mutex, MutexGuard, spawn};
 
 /// The job the workers currently see: the erased closure and how many
 /// tasks it has. Present only between fork and join.
@@ -69,7 +69,15 @@ struct Shared {
     /// back into its own pool, finds it taken and runs inline instead of
     /// corrupting the fork state.
     busy: Mutex<()>,
+    /// Stands for the borrow behind [`Job::f`]. Read while a lane may use the pointer,
+    /// written once `run` gives the borrow back, so a use past that fails the model.
+    #[cfg(loom)]
+    lent: sync::UnsafeCell<()>,
 }
+
+// SAFETY: loom checks every access to `lent`, the rest is `Sync` by itself.
+#[cfg(loom)]
+unsafe impl Sync for Shared {}
 
 /// The pool. Create one and keep it; the threads persist and park between
 /// runs, so a run costs two condvar sweeps rather than thread spawns.
@@ -97,11 +105,13 @@ impl Pool {
             active: Mutex::new(0),
             poisoned: AtomicUsize::new(0),
             busy: Mutex::new(()),
+            #[cfg(loom)]
+            lent: sync::UnsafeCell::new(()),
         });
         let workers = (1..lanes)
             .map(|w| {
                 let shared = Arc::clone(&shared);
-                std::thread::spawn(move || worker(w, &shared))
+                spawn(move || worker(w, &shared))
             })
             .collect();
         Pool {
@@ -150,6 +160,8 @@ impl Pool {
         self.fork(job);
         work(0, job, &self.shared);
         self.join();
+        #[cfg(loom)]
+        self.shared.lent.with_mut(|_| ());
         // Counted before the next run may start and add its own.
         let p = self.shared.poisoned.swap(0, Ordering::Relaxed);
         drop(guard);
@@ -252,6 +264,8 @@ fn write_slot<T>(slots: &Slots<T>, i: usize, v: T) {
 
 /// Pull task indices until they run out. Shared by workers and the caller.
 fn work(index: usize, job: Job, shared: &Shared) {
+    #[cfg(loom)]
+    let _in_use = shared.lent.get();
     // SAFETY: `run` does not return until every worker has left this loop,
     // so the closure behind the pointer outlives every call through it.
     let f = unsafe { &*job.f };
@@ -306,14 +320,14 @@ impl<T> Slots<T> {
 /// tiny critical sections, which hold no invariant a poisoned lock could
 /// break. Taking the data over a panic-poisoned lock is strictly better
 /// than deadlocking the pool.
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     match m.lock() {
         Ok(g) => g,
         Err(e) => e.into_inner(),
     }
 }
 
-fn wait<'a, T>(cv: &Condvar, g: std::sync::MutexGuard<'a, T>) -> std::sync::MutexGuard<'a, T> {
+fn wait<'a, T>(cv: &Condvar, g: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
     match cv.wait(g) {
         Ok(g) => g,
         Err(e) => e.into_inner(),
@@ -321,6 +335,10 @@ fn wait<'a, T>(cv: &Condvar, g: std::sync::MutexGuard<'a, T>) -> std::sync::Mute
 }
 
 pub mod stream;
+mod sync;
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests;
+
+#[cfg(all(test, loom))]
+mod loom_models;

@@ -4,6 +4,8 @@ use super::*;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+mod open_faults;
+
 #[test]
 fn every_task_runs_exactly_once() {
     let pool = Pool::new(4);
@@ -166,14 +168,16 @@ fn a_ring_keeps_order_and_reports_full() {
 
 #[test]
 fn loans_cross_to_a_worker_and_values_come_back_in_order() {
+    // Fewer under Miri, still past the ring's room.
+    const LOANS: u32 = if cfg!(miri) { 70 } else { 500 };
     let (mut jobs, mut work) = stream::spsc::<(u32, stream::Loan), 64>();
     let (mut answers, mut got) = stream::spsc::<(u32, u64), 64>();
-    let data: Vec<Vec<u8>> = (0..500u32)
+    let data: Vec<Vec<u8>> = (0..LOANS)
         .map(|i| vec![(i % 251) as u8; 1000 + i as usize])
         .collect();
     let worker = std::thread::spawn(move || {
         let mut seen = 0;
-        while seen < 500 {
+        while seen < LOANS {
             let Some((i, loan)) = work.pop() else {
                 std::thread::yield_now();
                 continue;
@@ -187,8 +191,8 @@ fn loans_cross_to_a_worker_and_values_come_back_in_order() {
     });
     let mut next = 0u32;
     let mut back = 0;
-    while back < 500 {
-        if next < 500
+    while back < LOANS {
+        if next < LOANS
             && jobs
                 .push((next, stream::Loan::new(&data[next as usize])))
                 .is_ok()

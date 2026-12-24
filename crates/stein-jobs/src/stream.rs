@@ -19,10 +19,10 @@
 //! back. That promise is the crate's one job here, as with the pool's
 //! closure, so the unsafe lives in this file and callers stay safe.
 
-use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use core::sync::atomic::Ordering;
+
+use crate::sync::{Arc, AtomicUsize, UnsafeCell};
 
 /// A slice lent to another thread.
 ///
@@ -119,7 +119,7 @@ impl<T: Copy, const N: usize> Sender<T, N> {
         }
         // SAFETY: the producer alone writes at tail, and the consumer will
         // not read this slot until tail moves past it below.
-        unsafe { (*r.slots[tail].get()).write(v) };
+        r.slots[tail].with_mut(|slot| unsafe { (*slot).write(v) });
         r.tail.store(next, Ordering::Release);
         Ok(())
     }
@@ -145,7 +145,7 @@ impl<T: Copy, const N: usize> Receiver<T, N> {
         }
         // SAFETY: tail moved past head with release, so the producer wrote
         // this slot and will not write it again until head moves on below.
-        let v = unsafe { (*r.slots[head].get()).assume_init() };
+        let v = r.slots[head].with(|slot| unsafe { (*slot).assume_init() });
         r.head.store((head + 1) % N, Ordering::Release);
         Some(v)
     }
