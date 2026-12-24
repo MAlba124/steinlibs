@@ -98,6 +98,9 @@ struct Turn {
     /// call that queues nothing, so this says what may be linked and not what is.
     open: u32,
     chains: u32,
+    /// Chains with a member that failed, came short or was given up, whose rest may be
+    /// cancelled.
+    spoilt: Vec<u32>,
     /// The stream of a send in the open chain, which the next send may use too.
     sending: Option<i32>,
     shared: Vec<Weak<Vec<u8>>>,
@@ -194,6 +197,7 @@ impl Turn {
             open: 0,
             chains: 0,
             sending: None,
+            spoilt: Vec::new(),
             shared: Vec::new(),
         };
         kernel(|kernel| {
@@ -247,6 +251,19 @@ impl Turn {
             }
         }
         None
+    }
+
+    /// A socket that still connects, with nothing else going the same way.
+    fn early_fd(&mut self, write: bool) -> Option<(i32, Object)> {
+        if !kernel(|kernel| kernel.roll(Knob::early)) {
+            return None;
+        }
+        let connects = |flight: &&Flight| flight.kind == Knob::d_connect && !self.ended(flight);
+        let fd = self.flights.iter().find(connects)?.fd;
+        let busy = |flight: &Flight| {
+            flight.fd == fd && flight.kind != Knob::d_connect && writes(flight.kind) == write
+        };
+        (!self.flights.iter().any(busy)).then(|| (fd, self.object(fd)))
     }
 
     // Buffers.
@@ -339,6 +356,7 @@ impl Turn {
             Knob::d_settle => self.settle()?,
             Knob::d_outside => self.wait_outside()?,
             Knob::d_far => self.far_step()?,
+            Knob::d_wait => self.wait_for_a_wake()?,
             kind => self.start(kind)?,
         }
         Ok(())
@@ -448,6 +466,7 @@ impl Turn {
         for posted in self.posted_by(flight.kind).into_iter().flatten() {
             posted.dropped |= posted.value == flight.at;
         }
+        self.spoilt.push(flight.chain);
         let queued = self.queued(flight.op);
         if queued > 0 {
             self.dying.push((flight.op, queued));
@@ -568,8 +587,9 @@ impl Turn {
         {
             self.forget(at);
         }
-        // A batched close takes the place of an operation in a chain.
-        self.join();
+        // A batched close takes the place of an operation in a chain. Its error is not told.
+        let chain = self.join();
+        self.spoilt.push(chain);
         self.clean = false;
         self.sending = None;
         check()
@@ -626,6 +646,36 @@ impl Turn {
         Ok(())
     }
 
+    /// Wake the driver, then wait without limit. The fake fails a wait nothing can end.
+    fn wait_for_a_wake(&mut self) -> Result<(), Broken> {
+        self.wake()?;
+        for _ in 0..400 {
+            // Such a poll waits for an operation to end, as [`Io::waker`] says.
+            let deferred = self.io.odd().contains(&("wake poll deferred", true));
+            if !self.dirty || self.waker.is_none() || deferred {
+                return check();
+            }
+            // A tick with completions to take submits nothing, and a chain stays open.
+            if self.embed || self.io.queued().is_empty() {
+                self.chain_ends();
+            }
+            if !self.embed {
+                tolerate(self.io.tick(None).map(drop))?;
+            } else if self.io.flush().is_ok() && self.io.queued().is_empty() {
+                let fd = self.io.as_fd().as_raw_fd();
+                if !kernel(|kernel| kernel.wait_readable(fd, None)) {
+                    return Err(broken("the descriptor sleeps through a wake".into()));
+                }
+                tolerate(self.io.tick(Some(Duration::ZERO)).map(drop))?;
+            }
+            while let Some(done) = self.io.next_completion() {
+                self.complete(done)?;
+            }
+            check()?;
+        }
+        Err(broken("a wake never came".into()))
+    }
+
     /// A call that did not start its operation.
     fn refused(&mut self, kind: Knob, error: IoError) -> Result<(), Broken> {
         note_it(format!("   refused, {error}"));
@@ -646,7 +696,12 @@ impl Turn {
     // Operations.
 
     fn start(&mut self, kind: Knob) -> Result<(), Broken> {
-        let Some((fd, object)) = self.target(kind) else {
+        let early = match kind {
+            Knob::d_recv | Knob::d_recv_multi | Knob::d_recv_into => self.early_fd(false),
+            Knob::d_send | Knob::d_send_shared => self.early_fd(true),
+            _ => None,
+        };
+        let Some((fd, object)) = early.or_else(|| self.target(kind)) else {
             return Ok(());
         };
         let mut flight = Flight {
@@ -672,6 +727,12 @@ impl Turn {
                 flight.op = op;
                 flight.chain = self.join();
                 let sends = matches!(kind, Knob::d_send | Knob::d_send_shared);
+                // The rest of a send cut short by a reset goes on, but the link failed. Known,
+                // so do a repeating receive that finds no buffer and a short write.
+                let known = flight.repeating || matches!(kind, Knob::d_write | Knob::d_append);
+                if sends || (known && !super::known()) {
+                    self.spoilt.push(flight.chain);
+                }
                 self.sending = (self.open != 0 && sends).then_some(fd);
                 note_it(format!("   {kind:?} fd {} len {}", flight.fd, flight.len));
                 self.flights.push(flight);
@@ -1146,8 +1207,30 @@ impl Turn {
             flight.fd = done.fd;
         }
         self.look_at(&flight, &done)?;
+        if done.result.is_err() || flight.stopped || self.may_fail_the_link(flight.kind) {
+            self.spoilt.push(flight.chain);
+        }
         self.keep(done);
         check()
+    }
+
+    /// A transfer short of what its entry asked for fails the link, see
+    /// io_uring_linked_requests(7), though it completes with a count.
+    fn may_fail_the_link(&self, kind: Knob) -> bool {
+        let transfers = matches!(
+            kind,
+            Knob::d_read
+                | Knob::d_read_into
+                | Knob::d_read_stream
+                | Knob::d_read_mem
+                | Knob::d_write
+                | Knob::d_write_mem
+                | Knob::d_append
+                | Knob::d_splice
+                | Knob::d_recv_into
+        );
+        // Known, a timeout that ran out does too.
+        transfers || (kind == Knob::d_timeout && !super::known())
     }
 
     /// Hold a completion's buffer for a while or give it back.
@@ -1413,6 +1496,7 @@ impl Turn {
             self.close_fd(done.fd)?;
         }
         let errno = error.raw_os_error();
+        let early = kernel(|kernel| kernel.mix.get(Knob::early) > 0);
         if flight.kind == Knob::d_recv_into && Ledger::forgot_part(self.ring, errno) {
             self.ledger.dropped_receive(flight.object);
         }
@@ -1445,7 +1529,12 @@ impl Turn {
             _ => &[],
         };
         let known = match errno {
-            libc::ECANCELED => flight.stopped || (flight.chain != 0 && self.ring),
+            libc::ECANCELED => {
+                let linked = self.ring && flight.chain != 0;
+                flight.stopped || (linked && self.spoilt.contains(&flight.chain))
+            }
+            // Its socket was refused.
+            libc::ECONNREFUSED | libc::ENOTCONN | libc::EPIPE if early => true,
             libc::EINTR => flight.stopped,
             libc::ENOMEM => !self.ring,
             // A re-arm, or the rest of a short send, found no queue slot.

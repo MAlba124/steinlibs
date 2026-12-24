@@ -376,6 +376,10 @@ impl Kernel {
         self.settle_connect(index);
         // The answer wakes whoever polls the socket, though this call has it already.
         self.wake(Object::Stream(index));
+        // On loopback the refusal is there before the call returns, but it does not look.
+        if self.streams[index as usize].refused && self.rng.chance(500) {
+            return -libc::EINPROGRESS;
+        }
         -core::mem::take(&mut self.streams[index as usize].error)
     }
 
