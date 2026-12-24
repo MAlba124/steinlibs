@@ -376,3 +376,6 @@ mod tests {
         assert!(matches!(error, IoError::Kernel(Errno::AGAIN)));
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs;

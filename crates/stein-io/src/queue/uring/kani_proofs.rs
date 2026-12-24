@@ -554,3 +554,20 @@ fn uring_reap_cancel_missed_and_start_member_state_machine() {
         "redundant start_member preserves misses"
     );
 }
+
+#[kani::proof]
+fn uring_a_timeout_of_any_length_fits_a_kernel_timespec() {
+    let nanos: u32 = kani::any();
+    kani::assume(nanos < 1_000_000_000);
+    let after = Duration::new(kani::any(), nanos);
+    let mut side = Side::new();
+    assert!(encode(&Op::Timeout { after }, &mut side, Key(0), NO_FLAGS, 0).is_ok());
+    // SAFETY: a `struct __kernel_timespec`, two 64-bit words without padding.
+    let [secs, rest]: [i64; 2] = unsafe { core::mem::transmute_copy(&side.ts) };
+    let expected = after.min(FOREVER);
+    assert!((0..=i64::from(u32::MAX)).contains(&secs));
+    assert!(secs == expected.as_secs().cast_signed());
+    assert!(rest == i64::from(expected.subsec_nanos()));
+    kani::cover!(after > FOREVER, "cut to the longest");
+    kani::cover!(after == Duration::ZERO, "due at once");
+}

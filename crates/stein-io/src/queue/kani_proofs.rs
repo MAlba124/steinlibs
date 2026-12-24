@@ -563,8 +563,10 @@ fn queue_free_slot_retirement_and_reuse() {
     );
 }
 
+/// Every page size an OS can report, each a constant in its branch, so the divisions are too.
 #[kani::proof]
-fn queue_ring_pages_for_bounds() {
+#[kani::unwind(21)]
+fn queue_ring_pages_for_normalized_page_sizes() {
     let raw_page: libc::c_long = kani::any();
     let page_bytes = normalize_page_size(raw_page);
     assert!(page_bytes >= PAGE);
@@ -584,46 +586,62 @@ fn queue_ring_pages_for_bounds() {
     let entries_ok = valid_ring_entries(entries);
     assert!(entries_ok == (entries != 0 && entries.is_power_of_two()));
 
-    // Check `ring_pages_for` on arbitrary page sizes including zero and sub-entry sizes.
     let any_entries: usize = kani::any();
-    let any_page: usize = kani::any();
-    let pages_any = ring_pages_for(any_entries, any_page);
-    if any_page == 0 {
-        assert!(pages_any == 0);
-    } else if any_page < RING_ENTRY
-        && let Some(need_bytes) = any_entries.checked_mul(RING_ENTRY)
-    {
-        if need_bytes == 0 {
-            assert!(pages_any == 0);
-        } else {
-            assert!(pages_any >= 1);
-            let upper = (pages_any as u128) * (any_page as u128);
-            let lower = ((pages_any - 1) as u128) * (any_page as u128);
-            assert!(lower < need_bytes as u128);
-            assert!(need_bytes as u128 <= upper);
+    let mut met = false;
+    let mut shift = PAGE.trailing_zeros();
+    while shift < u32::BITS {
+        let size = 1usize << shift;
+        if page_bytes == size {
+            let per_page = size / RING_ENTRY;
+            assert!(per_page >= 256);
+            let pages = ring_pages_for(any_entries, size) as u128;
+            assert!((pages == 0) == (any_entries == 0));
+            assert!(any_entries as u128 <= pages * per_page as u128);
+            assert!(pages.saturating_sub(1) * (per_page as u128) < any_entries.max(1) as u128);
+            met = true;
+        }
+        shift += 1;
+    }
+    assert!(met);
+
+    kani::cover!(page_bytes > PAGE, "non-4k power of two page size");
+    kani::cover!(page_bytes == 1 << 31, "largest page size");
+    kani::cover!(!entries_ok, "invalid ring entries rejected");
+}
+
+/// Page sizes no OS has only must not panic.
+#[kani::proof]
+fn queue_ring_pages_for_any_page_size_returns() {
+    let (any_entries, any_page): (usize, usize) = (kani::any(), kani::any());
+    let pages = ring_pages_for(any_entries, any_page);
+    kani::cover!(
+        any_page > PAGE && pages > 1,
+        "a page size of no power of two"
+    );
+}
+
+/// Page sizes no OS has, zero and those below one entry. The other solvers take minutes.
+#[kani::proof]
+#[kani::solver(kissat)]
+fn queue_ring_pages_for_page_sizes_below_an_entry() {
+    let any_entries: usize = kani::any();
+    // Four bits wide for the solver too, which makes the products small.
+    let size = usize::from(kani::any::<u8>() % RING_ENTRY as u8);
+    let pages = ring_pages_for(any_entries, size);
+    if size == 0 {
+        assert!(pages == 0);
+    } else if let Some(need_bytes) = any_entries.checked_mul(RING_ENTRY) {
+        assert!((pages == 0) == (need_bytes == 0));
+        if pages > 0 {
+            // What the last page holds is one byte to all of it. An overflow is past any need.
+            let before_last = (pages - 1).checked_mul(size);
+            let in_last = before_last.and_then(|held| need_bytes.checked_sub(held));
+            assert!(in_last.is_some_and(|bytes| bytes >= 1 && bytes <= size));
         }
     }
 
-    let pages_norm = ring_pages_for(any_entries, page_bytes);
-    let per_page = page_bytes / RING_ENTRY;
-    assert!(per_page >= 256);
-    if any_entries == 0 {
-        assert!(pages_norm == 0);
-    } else {
-        assert!(pages_norm >= 1);
-        let lower = ((pages_norm - 1) as u128) * (per_page as u128);
-        let upper = (pages_norm as u128) * (per_page as u128);
-        assert!(lower < any_entries as u128);
-        assert!(any_entries as u128 <= upper);
-    }
-
-    kani::cover!(page_bytes > PAGE, "non-4k power of two page size");
-    kani::cover!(any_page == 0, "zero page size handled");
-    kani::cover!(
-        any_page > 0 && any_page < RING_ENTRY && any_entries > 0,
-        "sub-entry page size rounds up"
-    );
-    kani::cover!(!entries_ok, "invalid ring entries rejected");
+    kani::cover!(size == 0, "zero page size handled");
+    kani::cover!(size > 0 && any_entries > 0, "sub-entry page size rounds up");
 }
 
 #[kani::proof]
@@ -813,12 +831,51 @@ pub(super) fn empty_groups() -> core::mem::ManuallyDrop<Groups> {
     })
 }
 
+/// The first and the last index, with both ops that take from a group. All four are constants
+/// in their proof, so no index into the arrays is symbolic.
 #[kani::proof]
 #[kani::unwind(8)]
-fn queue_groups_ended_and_drop_index() {
+fn queue_groups_ended_and_drop_first_index() {
+    group_ends_and_drops(0, recv_multi(0));
+}
+
+#[kani::proof]
+#[kani::unwind(8)]
+fn queue_groups_ended_and_drop_first_index_by_message() {
+    group_ends_and_drops(0, recv_msg_multi(0));
+}
+
+#[kani::proof]
+#[kani::unwind(8)]
+fn queue_groups_ended_and_drop_last_index() {
+    group_ends_and_drops(GROUPS - 1, recv_multi(GROUPS - 1));
+}
+
+#[kani::proof]
+#[kani::unwind(8)]
+fn queue_groups_ended_and_drop_last_index_by_message() {
+    group_ends_and_drops(GROUPS - 1, recv_msg_multi(GROUPS - 1));
+}
+
+fn recv_multi(group_idx: usize) -> Op {
+    Op::RecvMulti {
+        fd: Fd::Raw(0),
+        group: Group(group_idx as u16),
+    }
+}
+
+fn recv_msg_multi(group_idx: usize) -> Op {
+    Op::RecvMsgMulti {
+        fd: Fd::Raw(0),
+        group: Group(group_idx as u16),
+        name: false,
+        control: 0,
+    }
+}
+
+fn group_ends_and_drops(group_idx: usize, op: Op) {
     let mut groups = empty_groups();
 
-    let group_idx: usize = if kani::any() { 0 } else { GROUPS - 1 };
     // Fixed index 1 is always distinct from both 0 and GROUPS - 1.
     const SIBLING_IDX: usize = 1;
     let initial_ops: u32 = kani::any();
@@ -861,20 +918,6 @@ fn queue_groups_ended_and_drop_index() {
     assert!(groups.ops[group_idx] == initial_ops);
     assert!(groups.entry[group_idx].is_some() == has_entry);
     assert!(groups.holds[group_idx].len() == 1);
-
-    let op = if kani::any() {
-        Op::RecvMulti {
-            fd: Fd::Raw(0),
-            group: Group(group_idx as u16),
-        }
-    } else {
-        Op::RecvMsgMulti {
-            fd: Fd::Raw(0),
-            group: Group(group_idx as u16),
-            name: false,
-            control: 0,
-        }
-    };
 
     // Exercise `handed_back` with both an absent bid and optionally the present bid.
     groups.handed_back(&op, 8);
@@ -944,4 +987,39 @@ fn queue_groups_ended_and_drop_index() {
         "missing entry handled safely"
     );
     kani::cover!(return_bid, "handed_back removes held buffer");
+}
+
+/// Put a readiness queue over `slots` and `sides` in `queue`, with no mapping and no real
+/// poller. Every call that reaches the kernel has to be stubbed by the proof.
+///
+/// Groups, regions and the mapping stay unwritten, so a proof that reads them fails or finds
+/// them arbitrary. Hundreds of fields nobody looks at cost the solver minutes.
+pub(super) fn ready_queue<const SLOTS: usize>(
+    queue: &mut core::mem::ManuallyDrop<Queue>,
+    slots: &mut [Slot; SLOTS],
+    sides: &mut [core::mem::MaybeUninit<Side>; SLOTS],
+    watches: Vec<Watch>,
+) {
+    let sides = core::ptr::NonNull::from(sides).cast::<Side>();
+    let queue: *mut Queue = &raw mut **queue;
+    // SAFETY: fields of a live value, which is never dropped. The arrays outlive the queue in
+    // every proof, which reaches them only through it.
+    unsafe {
+        (&raw mut (*queue).engine).write(Engine::Ready(poller::Poll::unreal()));
+        (&raw mut (*queue).sides).write(Pinned::view(sides, SLOTS));
+        let slots = Grow::lent(slots.as_mut_ptr(), SLOTS);
+        (&raw mut (*queue).slots).write(core::mem::ManuallyDrop::into_inner(slots));
+        (&raw mut (*queue).watches).write(watches);
+        (&raw mut (*queue).timer_heap).write(Vec::new());
+        ((*queue).free, (*queue).live, (*queue).retired) = (NONE, SLOTS as u32, 0);
+        ((*queue).done, (*queue).retry) = (slot::List::EMPTY, slot::List::EMPTY);
+        ((*queue).taken, (*queue).draining, (*queue).link) = (true, false, false);
+        ((*queue).chain, (*queue).behind, (*queue).pushes) = (Chain::Closed, 0, 0);
+    }
+}
+
+/// Room for [`ready_queue`], nothing in it written.
+pub(super) fn queue_room() -> core::mem::ManuallyDrop<Queue> {
+    // SAFETY: written by `ready_queue` as far as a proof looks.
+    unsafe { core::mem::MaybeUninit::uninit().assume_init() }
 }

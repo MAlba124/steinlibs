@@ -85,3 +85,6 @@ impl<T> Drop for Pinned<T> {
         }
     }
 }
+
+#[cfg(all(kani, feature = "driver"))]
+mod kani_proofs;

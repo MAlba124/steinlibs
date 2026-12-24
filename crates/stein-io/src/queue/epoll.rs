@@ -44,6 +44,18 @@ impl Poll {
         Ok(Poll { ep, timer })
     }
 
+    /// Descriptors that name nothing, for proofs that stub every call on them. Never dropped.
+    #[cfg(kani)]
+    pub(super) fn unreal() -> Poll {
+        use std::os::fd::FromRawFd;
+        // SAFETY: never used and never closed, see above.
+        let made = |fd| unsafe { OwnedFd::from_raw_fd(fd) };
+        Poll {
+            ep: made(1000),
+            timer: made(1001),
+        }
+    }
+
     /// Arm for `at`, or disarm. Past deadlines arm 1ns out since zero disarms.
     pub(super) fn arm(&self, at: Option<Instant>) {
         use rustix::time::{Itimerspec, TimerfdTimerFlags, Timespec, timerfd_settime};
@@ -496,3 +508,6 @@ pub(super) mod sys {
         } as isize)
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs;
