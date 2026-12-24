@@ -135,19 +135,24 @@ impl Pool {
         if tasks == 0 {
             return;
         }
-        // Inline when parallelism cannot help, and when the pool is already
-        // mid-run: a task calling back into its own pool, or a second
-        // thread, degrades to a plain loop rather than corrupting the fork.
-        let guard = self.shared.busy.try_lock();
-        if self.lanes == 1 || tasks == 1 || guard.is_err() {
+        // Inline when parallelism cannot help. Without the lock, a panic in here
+        // would poison it and leave every later run inline.
+        if self.lanes == 1 || tasks == 1 {
             return inline(tasks, f);
         }
+        // Inline when the pool is already mid-run too. A task calling back into
+        // its own pool, or a second thread, degrades to a plain loop rather than
+        // corrupting the fork.
+        let Ok(guard) = self.shared.busy.try_lock() else {
+            return inline(tasks, f);
+        };
         let job = Job { f: erase(f), tasks };
         self.fork(job);
         work(0, job, &self.shared);
         self.join();
-        drop(guard);
+        // Counted before the next run may start and add its own.
         let p = self.shared.poisoned.swap(0, Ordering::Relaxed);
+        drop(guard);
         if p != 0 {
             resume_unwind(Box::new(format!("{p} pool task(s) panicked")));
         }

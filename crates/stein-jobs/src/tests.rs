@@ -2,6 +2,7 @@
 
 use super::*;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 #[test]
 fn every_task_runs_exactly_once() {
@@ -98,6 +99,31 @@ fn a_panicking_task_reaches_the_caller_and_the_pool_survives() {
         total.fetch_add(1, Ordering::Relaxed);
     });
     assert_eq!(total.load(Ordering::Relaxed), 10);
+}
+
+/// Two tasks that wait for each other, they only meet on two threads.
+fn two_tasks_meet(pool: &Pool) -> bool {
+    let (started, met) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let until = Instant::now() + Duration::from_secs(5);
+    pool.run(2, &|_, _| {
+        started.fetch_add(1, Ordering::Relaxed);
+        while started.load(Ordering::Relaxed) < 2 {
+            if Instant::now() > until {
+                return;
+            }
+            std::thread::yield_now();
+        }
+        met.fetch_add(1, Ordering::Relaxed);
+    });
+    met.load(Ordering::Relaxed) == 2
+}
+
+#[test]
+fn a_panic_in_a_run_of_one_task_leaves_the_pool_parallel() {
+    let pool = Pool::new(2);
+    let run = AssertUnwindSafe(|| pool.run(1, &|_, _| panic!("the only task")));
+    assert!(catch_unwind(run).is_err());
+    assert!(two_tasks_meet(&pool), "later runs are inline");
 }
 
 #[test]
