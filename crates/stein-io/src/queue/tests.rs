@@ -1565,6 +1565,7 @@ fn a_borrowed_queue_crosses_catch_unwind() {
 }
 
 #[cfg(uring)]
+mod behind_multi;
 mod chain_cancel;
 mod chain_room;
 #[cfg(target_os = "linux")]
