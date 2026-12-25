@@ -1873,7 +1873,8 @@ impl Turn {
                 "the driver counts {has} in flight, {live} are"
             )));
         }
-        if self.dirty && !kernel(|kernel| kernel.slow()) {
+        // A full queue holds the poll back, see `Io::waker`.
+        if self.dirty && self.io.room() > 0 && !kernel(|kernel| kernel.slow()) {
             return Err(broken("a wake was lost".into()));
         }
         self.far_settles()?;
