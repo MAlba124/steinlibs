@@ -1083,11 +1083,14 @@ impl Queue {
         let Op::SendMsg { control: room, .. } = op else {
             return;
         };
+        // Raw, so the address outlives the borrows of the whole side that follow.
         // SAFETY: slot `i` is free, so the kernel holds no pointer into its side.
-        let c = unsafe { &mut (*self.sides.at(i as usize)).control.0 };
-        c[..bytes.len()].copy_from_slice(bytes);
+        let c = unsafe { &raw mut (*self.sides.at(i as usize)).control.0 };
+        // SAFETY: as above, and nothing else borrows it here.
+        let copy = unsafe { &mut *c };
+        copy[..bytes.len()].copy_from_slice(bytes);
         // SAFETY: the slot's own room, untouched while the op is in flight.
-        *room = unsafe { Mem::raw(c.as_mut_ptr(), bytes.len()) };
+        *room = unsafe { Mem::raw(c.cast(), bytes.len()) };
     }
 
     /// Take free slot `i` for `op`. Its chain fields keep what `free_slot` left.

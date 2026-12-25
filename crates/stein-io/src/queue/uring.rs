@@ -613,8 +613,9 @@ pub(super) fn encode(
             on!(fd, f => opcode::Send::new(f, mem.ptr, mem.len).flags(NOSIGNAL as i32).build())
         }
         Op::SendTo { fd, mem, to } => {
-            message(side, mem, Mem::EMPTY);
+            // First, as it borrows the side whole and `message` points into it.
             side.namelen = name(side, to);
+            message(side, mem, Mem::EMPTY);
             side.hdr.msg_name =
                 (&mut side.name as *mut rustix::net::addr::SocketAddrStorage).cast();
             side.hdr.msg_namelen = side.namelen;
@@ -655,9 +656,12 @@ pub(super) fn encode(
             control,
             to,
         } => {
-            message(side, mem, Mem::EMPTY);
+            // First, as in `SendTo`.
             if let Some(to) = to {
                 side.namelen = name(side, to);
+            }
+            message(side, mem, Mem::EMPTY);
+            if to.is_some() {
                 side.hdr.msg_name =
                     (&mut side.name as *mut rustix::net::addr::SocketAddrStorage).cast();
                 side.hdr.msg_namelen = side.namelen;
