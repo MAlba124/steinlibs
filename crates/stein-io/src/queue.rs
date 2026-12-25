@@ -1127,7 +1127,10 @@ impl Queue {
         let linked = self.chain != Chain::Closed;
         // A close in a chain is cancelled with it and never runs, so a nop takes its place
         // and the close runs when the nop lands.
-        let after = linked && matches!(op, Op::Close { .. });
+        let closes = matches!(op, Op::Close { .. });
+        let after = linked && closes;
+        // At the front it stays out, as the kernel cancels it when it refuses a later member.
+        let link = link && (linked || !closes);
         // Apart from an open chain it waits, so what the ring would refuse is refused now.
         let wait = apart && linked;
         #[cfg(uring)]
@@ -1332,8 +1335,10 @@ impl Queue {
 
     /// Link the next push to the one after it. The second fails with `ECANCELED`
     /// if the first fails. A [`Queue::close`] as the second waits for the first and runs
-    /// whatever its outcome. A chain ends at the first push not linked to the next, at a
-    /// refused push, or at the next [`Queue::submit`] or [`Queue::tick`], which end one
+    /// whatever its outcome. One at the front takes no link, it only goes out before the
+    /// next. The kernel cancels all members when it refuses one as it reads the entries, for
+    /// a path that is empty or too long say. A chain ends at the first push not linked to the
+    /// next, at a refused push, or at the next [`Queue::submit`] or [`Queue::tick`], which end one
     /// left open with a nop and drop a pending link. Cancels and [`Queue::push_apart`]
     /// entries never join it, they wait until it ends. A linked [`Op::Send`] waits for all
     /// its bytes, so on a stream the next send cannot start before its rest, and a short

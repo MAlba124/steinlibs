@@ -1569,6 +1569,7 @@ mod behind_multi;
 mod chain_cancel;
 mod chain_room;
 mod connect_error;
+mod front_close;
 #[cfg(target_os = "linux")]
 mod kernel_reach;
 #[cfg(target_os = "linux")]

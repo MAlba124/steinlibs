@@ -471,7 +471,8 @@ impl Io {
 
     /// Link the next submitted op to the one after. Repeat to extend.
     /// On failure (a short splice counts) the rest get `ECANCELED`. A batched
-    /// [`Io::close`] after it runs once the chain ends, failed or not. A send linked to the
+    /// [`Io::close`] after it runs once the chain ends, failed or not, one at the front only
+    /// goes out before the next. A send linked to the
     /// next waits for all its bytes, so a short one on a stream fails the chain too.
     /// On the ring it reaches the kernel in one submit, see [`Queue::link`]. A member it
     /// cannot take is refused and ends it. Epoll runs all in order and fails none, a linked

@@ -1285,12 +1285,10 @@ impl Turn {
         if flight.kind == Knob::d_path {
             flight.fd = dir;
         }
-        // Known, a close at the front of a chain with an open of no name never runs.
         let bad = self
             .rng
             .chance(kernel(|kernel| kernel.mix.get(Knob::bad_path)));
-        let safe = super::known() || !kernel(|kernel| kernel.chain_begins_with_close());
-        let first: &[u8] = match bad && safe && flight.kind == Knob::d_open {
+        let first: &[u8] = match bad && flight.kind == Knob::d_open {
             true => b"",
             false => first,
         };

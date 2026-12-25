@@ -600,7 +600,9 @@ impl Flow {
         len: u32,
         serial: u32,
     ) {
-        let link = core::mem::take(&mut self.linking);
+        let mut link = core::mem::take(&mut self.linking);
+        // A close at the front takes no link.
+        link &= self.open != 0 || kind != Knob::q_close;
         if link && self.open == 0 {
             self.chains += 1;
         }
@@ -999,13 +1001,6 @@ impl Flow {
                 let bad = self
                     .rng
                     .chance(kernel(|kernel| kernel.mix.get(Knob::bad_path)));
-                // Known, a close at the front of such a chain never runs and leaks its number.
-                let front = self
-                    .flights
-                    .iter()
-                    .find(|flight| self.open != 0 && flight.chain == self.open);
-                let closes = front.is_some_and(|flight| flight.kind == Knob::q_close);
-                let bad = bad && (super::known() || !closes);
                 let path = if bad {
                     whole.part(first.len() - 1, 1)
                 } else {
@@ -1151,8 +1146,8 @@ impl Flow {
                 flight.kind
             )));
         }
-        // Known, the members before a refused one are cancelled though none failed.
-        if !super::known() && self.refused.contains(&flight.chain) {
+        // The members before a refused one are cancelled though none failed.
+        if self.refused.contains(&flight.chain) {
             return Ok(());
         }
         let broke = self.failed.contains(&flight.chain);

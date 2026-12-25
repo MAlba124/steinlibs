@@ -453,16 +453,6 @@ impl Kernel {
         self.rings.first().is_some_and(full)
     }
 
-    /// The chain at the end of the submission queue, still open, has a close for its first.
-    pub(super) fn chain_begins_with_close(&self) -> bool {
-        let Some(ring) = self.rings.first() else {
-            return false;
-        };
-        let members = ring.sq.iter().rev();
-        let first = members.take_while(|entry| entry.flags & LINK != 0).last();
-        first.is_some_and(|entry| entry.opcode == code::CLOSE)
-    }
-
     /// Entries the kernel has memory for. A cut in a chain moves before it, unless
     /// `cut_chain` asks for what real memory pressure could do.
     fn admitted(&mut self, ring: u32, queued: usize) -> usize {
