@@ -23,6 +23,7 @@
 //! the crate's one job, and the reason the unsafe lives here rather than
 //! in every caller.
 
+use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::Ordering;
 
@@ -274,9 +275,19 @@ fn work(index: usize, job: Job, shared: &Shared) {
         if i >= job.tasks {
             return;
         }
-        if catch_unwind(AssertUnwindSafe(|| f(index, i))).is_err() {
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| f(index, i))) {
             shared.poisoned.fetch_add(1, Ordering::Relaxed);
+            discard(payload);
         }
+    }
+}
+
+/// Drop what a task panicked with. A drop that panics as well must not unwind out of
+/// [`work`], past the barrier, so what it throws is leaked.
+#[cold]
+fn discard(payload: Box<dyn Any + Send>) {
+    if let Err(second) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+        std::mem::forget(second);
     }
 }
 

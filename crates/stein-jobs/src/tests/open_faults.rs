@@ -30,7 +30,6 @@ fn bomb_on(lane: usize, mine: usize, started: &AtomicUsize) -> bool {
 /// The drop of the payload unwinds out of `work` on the caller, past the join, and the
 /// borrow ends while a worker still uses it. The closure here outlives that on purpose.
 #[test]
-#[ignore = "fails, the run returns while a worker is still in its closure"]
 fn a_payload_that_panics_on_the_caller_does_not_end_the_run_early() {
     let pool = Pool::new(2);
     let (started, returned) = (AtomicUsize::new(0), AtomicBool::new(false));
@@ -56,7 +55,6 @@ fn a_payload_that_panics_on_the_caller_does_not_end_the_run_early() {
 
 /// The worker's thread ends without reporting in, so the caller waits for good.
 #[test]
-#[ignore = "fails, the caller hangs"]
 fn a_payload_that_panics_on_a_worker_does_not_hang_the_caller() {
     let (tell, told) = mpsc::channel();
     // Left behind when it hangs.
