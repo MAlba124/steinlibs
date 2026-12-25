@@ -330,15 +330,12 @@ fn uring_reap_cancel_missed_ignores_invalid_targets() {
         _ => State::Done,
     };
     let member_pick: u8 = kani::any();
-    kani::assume(member_pick < 4);
-    let init_misses: u8 = kani::any();
-    kani::assume(init_misses <= MAX_MISSES);
+    kani::assume(member_pick < 3);
     let target_member = match member_pick {
-        0 => Member::Free,
-        1 => Member::Held,
-        2 => Member::HeldMissed,
+        0 => Member::Held,
+        1 => Member::HeldMissed,
         _ => Member::Started {
-            misses: init_misses,
+            misses: kani::any(),
         },
     };
     let slot_gen: u32 = kani::any();
@@ -359,7 +356,7 @@ fn uring_reap_cancel_missed_ignores_invalid_targets() {
     let is_invalid = key_slot != 0
         || key_gen != slot_gen
         || target_state != State::Flying
-        || target_member == Member::Free;
+        || target_member == Member::HeldMissed;
     kani::assume(is_invalid);
     // Avoid matching the sibling slot when testing an invalid target for slot 0.
     kani::assume(key_slot != 1 || key_gen != sibling_gen);
@@ -394,9 +391,9 @@ fn uring_reap_cancel_missed_ignores_invalid_targets() {
     assert!(reap.slots[1].member == Member::Held);
     assert!(*reap.behind == 0);
 
-    // `start_member` on non-flying, free, or already-started slot must be a no-op.
-    let start_is_noop = target_state != State::Flying
-        || matches!(target_member, Member::Free | Member::Started { .. });
+    // `start_member` on a non-flying or already-started slot must be a no-op.
+    let start_is_noop =
+        target_state != State::Flying || matches!(target_member, Member::Started { .. });
     if start_is_noop {
         reap.start_member(0);
         assert!(reap.slots[0].state == target_state);
@@ -416,8 +413,8 @@ fn uring_reap_cancel_missed_ignores_invalid_targets() {
         key_slot == 0
             && key_gen == slot_gen
             && target_state == State::Flying
-            && target_member == Member::Free,
-        "free chain member"
+            && target_member == Member::HeldMissed,
+        "held member missed before"
     );
     kani::cover!(
         start_is_noop && target_state != State::Flying,
@@ -458,12 +455,18 @@ fn uring_reap_cancel_missed_and_start_member_state_machine() {
         draining: false,
     };
 
-    let mut started = false;
+    // A held member, or one that missed any number of cancels already.
+    let mut started: bool = kani::any();
     let mut missed_while_held = false;
-    let mut started_misses = 0u8;
+    let mut started_misses: u8 = if started { kani::any() } else { 0 };
+    if started {
+        reap.slots[0].member = Member::Started {
+            misses: started_misses,
+        };
+    }
     let mut cancel_queued = false;
     let mut promoted_held_missed = false;
-    let mut hit_miss_cap = false;
+    let mut saturated = false;
     let mut started_without_miss = false;
     let mut repeated_miss_while_queued = false;
     let mut redundant_start_after_started = false;
@@ -478,14 +481,11 @@ fn uring_reap_cancel_missed_and_start_member_state_machine() {
                 reap.cancel_missed(Key::new(0, slot_gen));
                 if !started {
                     missed_while_held = true;
-                } else if started_misses < MAX_MISSES {
-                    if cancel_queued {
-                        repeated_miss_while_queued = true;
-                    }
-                    started_misses += 1;
-                    cancel_queued = true;
                 } else {
-                    hit_miss_cap = true;
+                    repeated_miss_while_queued |= cancel_queued;
+                    saturated |= started_misses == u8::MAX;
+                    started_misses = started_misses.saturating_add(1);
+                    cancel_queued = true;
                 }
             }
             1 => {
@@ -531,9 +531,6 @@ fn uring_reap_cancel_missed_and_start_member_state_machine() {
             }
         };
         assert!(reap.slots[0].member == expected_member);
-        if let Member::Started { misses } = reap.slots[0].member {
-            assert!(misses <= MAX_MISSES);
-        }
         assert!((reap.slots[0].behind == Behind::Cancel) == cancel_queued);
         assert!(*reap.behind == u32::from(cancel_queued));
         step += 1;
@@ -544,7 +541,7 @@ fn uring_reap_cancel_missed_and_start_member_state_machine() {
         "held missed schedules cancel on start"
     );
     kani::cover!(started_without_miss, "held starts cleanly without cancel");
-    kani::cover!(hit_miss_cap, "started misses bounded by max");
+    kani::cover!(saturated, "misses past the counter still ask again");
     kani::cover!(
         repeated_miss_while_queued,
         "repeated miss does not overcount behind"

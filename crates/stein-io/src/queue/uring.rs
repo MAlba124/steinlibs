@@ -24,9 +24,8 @@ use crate::error::IoError;
 const OWN: u64 = u64::MAX;
 /// Set on the target's key in the user word of a cancel entry. No slot index has it.
 const CANCEL: u64 = MAX_SLOTS as u64;
-/// Cancels that may miss a chain member after the one before it ended. The submit that
-/// carries the first runs the task work that starts it, so the second finds it. What still
-/// goes missing is a file read or write at the device, which ends on its own.
+/// Cancels that may miss a read or write in a row with no task work left, see
+/// [`Ring::cancel_again`].
 const MAX_MISSES: u8 = 3;
 /// Result marking a posted value.
 const POSTED: i32 = i32::MIN;
@@ -52,8 +51,8 @@ pub(super) struct Reap<'q> {
 }
 
 impl Reap<'_> {
-    /// A cancel found nothing to stop. If its target only waits in a chain or just left the
-    /// wait, ask again.
+    /// A cancel found nothing to stop. Its target waits in a chain or stands in task work,
+    /// where no cancel finds it, so ask again.
     #[cold]
     fn cancel_missed(&mut self, key: Key) {
         let Some(slot) = self.slots.get_mut(key.slot() as usize) else {
@@ -64,14 +63,16 @@ impl Reap<'_> {
         }
         match slot.member {
             Member::Held => slot.member = Member::HeldMissed,
-            Member::Started { misses } if misses < MAX_MISSES => {
-                slot.member = Member::Started { misses: misses + 1 };
+            Member::HeldMissed => {}
+            Member::Started { misses } => {
+                slot.member = Member::Started {
+                    misses: misses.saturating_add(1),
+                };
                 if slot.behind != Behind::Cancel {
                     slot.behind = Behind::Cancel;
                     *self.behind += 1;
                 }
             }
-            _ => {}
         }
     }
 
@@ -85,15 +86,15 @@ impl Reap<'_> {
             return;
         }
         match slot.member {
-            Member::Held => slot.member = Member::Started { misses: 0 },
+            Member::Held => slot.member = Member::FIRST,
             Member::HeldMissed => {
                 if slot.behind != Behind::Cancel {
                     slot.behind = Behind::Cancel;
                     *self.behind += 1;
                 }
-                slot.member = Member::Started { misses: 0 };
+                slot.member = Member::FIRST;
             }
-            _ => {}
+            Member::Started { .. } => {}
         }
     }
 }
@@ -212,6 +213,21 @@ impl Ring {
             .build()
             .user_data(key.0 | CANCEL);
         self.queue(&e)
+    }
+
+    /// Ask again after a miss. Not for a read or write no cancel finds, which is at the
+    /// device and ends on its own. All else waits in task work, which every enter runs some
+    /// of, so misses count only once none is left.
+    pub(super) fn cancel_again(&mut self, slot: &mut Slot, key: Key) -> Result<(), IoError> {
+        if let Member::Started { misses } = &mut slot.member {
+            if self.ring.submission().taskrun() {
+                *misses = 0;
+            }
+            if *misses > MAX_MISSES && matches!(slot.op, Op::Read { .. } | Op::Write { .. }) {
+                return Ok(());
+            }
+        }
+        self.cancel(key)
     }
 
     /// A nop of the queue's own without `IO_LINK`, which ends an open chain.

@@ -140,3 +140,92 @@ fn a_drain_ends_after_a_held_member_was_cancelled() {
         assert!(queue.quiesce(Duration::from_secs(1)));
     }
 }
+
+/// An error queue keeps `POLLERR` up while a receive finds nothing, so the kernel leaves the
+/// receive to task work, where a cancel does not find it.
+#[test]
+fn a_cancel_finds_a_receive_that_stood_in_task_work() {
+    use std::net::{Ipv4Addr, UdpSocket};
+    for mut queue in rings() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+        socket.set_nonblocking(true).expect("non blocking");
+        let on: libc::c_int = 1;
+        // SAFETY: an int option read from `on`.
+        let set = unsafe {
+            let at = (&raw const on).cast();
+            libc::setsockopt(socket.as_raw_fd(), libc::SOL_IP, libc::IP_RECVERR, at, 4)
+        };
+        assert_eq!(set, 0, "an error queue");
+        let gone = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+        let nobody = gone.local_addr().expect("an address");
+        drop(gone);
+        socket.send_to(b"x", nobody).expect("send");
+        let start = Instant::now();
+        let mut buf = [0u8; 8];
+        while socket
+            .recv(&mut buf)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock)
+        {
+            assert!(start.elapsed() < Duration::from_secs(2), "no refusal came");
+        }
+        let recv = Op::Recv {
+            fd: Fd::Raw(socket.as_raw_fd()),
+            mem: mem(&mut buf),
+        };
+        let key = queue.push(recv, 7).expect("push");
+        assert!(queue.cancel(key));
+        // The kernel may have moved it to a worker, which the cancel interrupts.
+        let ended = drive(&mut queue, true, 7).result();
+        assert!(
+            matches!(ended, Err(Errno::CANCELED | Errno::INTR)),
+            "{ended:?}"
+        );
+    }
+}
+
+/// The kernel runs deferred task work in portions, so a member that started stands behind
+/// all that was ready before it for many ticks.
+#[test]
+fn a_cancel_of_a_member_behind_a_crowd_lands() {
+    const CROWD: usize = 300;
+    let setup = Setup {
+        want: Want::Uring,
+        single_issuer: true,
+        ..Setup::default()
+    };
+    let Ok(mut queue) = Queue::new(Owned::new(512, 0), setup) else {
+        return;
+    };
+    let pairs: Vec<_> = (0..CROWD + 2)
+        .map(|_| UnixStream::pair().expect("pair"))
+        .collect();
+    let mut bytes = vec![[0u8; 8]; CROWD + 2];
+    let recvs: Vec<Op> = bytes
+        .iter_mut()
+        .zip(&pairs)
+        .map(|(buf, (near, _))| Op::Recv {
+            fd: Fd::Raw(near.as_raw_fd()),
+            mem: mem(buf),
+        })
+        .collect();
+    queue.link();
+    queue.push(recvs[0], 0).expect("head");
+    let member = queue.push(recvs[1], 1).expect("member");
+    for (at, recv) in recvs.iter().enumerate().skip(2) {
+        queue.push(*recv, at as u64).expect("crowd");
+    }
+    queue.submit().expect("submit");
+    assert!(queue.cancel(member));
+    queue.submit().expect("submit");
+    assert!(queue.pop().is_none());
+    for (_, far) in pairs
+        .iter()
+        .enumerate()
+        .filter(|(at, _)| *at != 1)
+        .map(|(_, pair)| pair)
+    {
+        (&*far).write_all(b"x").expect("write");
+    }
+    let ended = drive(&mut queue, true, 1);
+    assert_eq!(ended.result(), Err(Errno::CANCELED));
+}

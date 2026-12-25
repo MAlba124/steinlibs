@@ -485,7 +485,7 @@ fn queue_free_slot_retirement_and_reuse() {
         };
     }
     slot.member = match member_pick {
-        0 => Member::Free,
+        0 => Member::FIRST,
         1 => Member::Held,
         2 => Member::HeldMissed,
         _ => Member::Started { misses: 2 },
@@ -504,7 +504,7 @@ fn queue_free_slot_retirement_and_reuse() {
     assert!(cleared.state == State::Free);
     assert!(matches!(cleared.op, Op::Nop));
     assert!(cleared.behind == Behind::None);
-    assert!(cleared.member == Member::Free);
+    assert!(cleared.member == Member::FIRST);
     assert!(!cleared.after_chain);
     assert!(!cleared.void);
     assert!(cleared.heap_pos == NONE);

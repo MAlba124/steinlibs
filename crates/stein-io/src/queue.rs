@@ -1284,7 +1284,7 @@ impl Queue {
                         slot.mode,
                     )
                 }
-                Behind::Cancel => ring.cancel(key),
+                Behind::Cancel => ring.cancel_again(slot, key),
             };
             pushed?;
             slot.behind = Behind::None;
@@ -1379,7 +1379,8 @@ impl Queue {
     /// [`Queue::link`] chain is open the cancel waits for it to end, and an op still
     /// waiting behind it never goes out and ends with `ECANCELED`. A member of a submitted
     /// chain cannot be stopped before it starts, so its cancel is asked again once the
-    /// member before it ended, by the submit or tick after that completion is reaped.
+    /// member before it ended, by the submit or tick after that completion is reaped. So is
+    /// one that found the op between two waits, and one the ring had no room for.
     pub fn cancel(&mut self, key: Key) -> bool {
         let Some(s) = self.slots.get(key.slot() as usize) else {
             return false;
@@ -2154,7 +2155,7 @@ impl Groups {
 fn free_slot(slots: &mut [Slot], free: &mut u32, retired: &mut u32, i: u32) {
     let s = &mut slots[i as usize];
     (s.state, s.op, s.behind) = (State::Free, Op::Nop, Behind::None);
-    s.member = Member::Free;
+    s.member = Member::FIRST;
     (s.after_chain, s.void) = (false, false);
     s.heap_pos = NONE;
     s.generation = s.generation.wrapping_add(1);

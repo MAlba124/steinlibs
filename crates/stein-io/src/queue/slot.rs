@@ -52,14 +52,17 @@ pub(super) enum Behind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(not(uring), allow(dead_code))]
 pub(super) enum Member {
-    /// In no chain, or the first of one.
-    Free,
     /// Waits for the member before it to end.
     Held,
     /// As `Held`, and a cancel has missed it.
     HeldMissed,
-    /// The member before it ended. Counts the cancels that missed it since.
+    /// Waits for no member, the first of a chain and an op in none too. Counts the cancels
+    /// that missed it.
     Started { misses: u8 },
+}
+
+impl Member {
+    pub(super) const FIRST: Member = Member::Started { misses: 0 };
 }
 
 /// Structures the kernel reads by address.
@@ -164,7 +167,7 @@ impl Slot {
             whole: false,
             after_chain: false,
             behind: Behind::None,
-            member: Member::Free,
+            member: Member::FIRST,
             void: false,
             mode: PushMode::Normal,
         }

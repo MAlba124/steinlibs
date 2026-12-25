@@ -73,8 +73,6 @@ pub(super) const BUFFER_SELECT: u8 = 1 << 5;
 const GETEVENTS: u32 = 1;
 /// `IO_LOCAL_TW_DEFAULT_MAX`, pieces of task work an enter runs when it waits for nothing.
 const PORTION: usize = 20;
-/// Times the crate asks for the cancel of a started member again.
-const ASKED_AGAIN: u8 = 3;
 const F_BUFFER: u32 = 1;
 const F_MORE: u32 = 2;
 
@@ -1125,7 +1123,6 @@ impl Kernel {
             return -libc::ENOENT;
         };
         self.cancel_seen(ring, at);
-        let known = self.mix.get(Knob::known) > 0;
         let request = self.request(ring, at);
         let ended = Stage::Finish {
             res: request.halted(),
@@ -1133,14 +1130,6 @@ impl Kernel {
         };
         match &mut request.stage {
             // Not in any of the tables a cancel looks at.
-            // Known, a request task work holds is missed for good unless it is a chain's member,
-            // and that after a few cancels. Without it the last one finds it.
-            Stage::Start { woken: false }
-                if !known && (!request.follows || request.missed > ASKED_AGAIN) =>
-            {
-                request.stage = ended;
-                0
-            }
             Stage::Held | Stage::Start { woken: false } | Stage::Finish { .. } => -libc::ENOENT,
             Stage::Worker {
                 running: true,
@@ -1175,7 +1164,7 @@ impl Kernel {
         if started && missed == 2 {
             self.saw("cancel asked again");
         }
-        if started && missed == ASKED_AGAIN + 1 {
+        if started && missed == 4 {
             self.saw("cancel asked four times");
         }
     }
