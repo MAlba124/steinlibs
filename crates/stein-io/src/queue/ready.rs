@@ -1167,12 +1167,12 @@ fn once(r: i32) -> Try {
     }
 }
 
-/// Result of a maybe-multishot op. Errors always end it.
 /// The bits of `told` a poll for `events` reports, errors asked for or not.
 fn asked(told: u32, events: u32) -> i32 {
     (told & (events | libc::POLLERR as u32)) as i32
 }
 
+/// Result of a maybe-multishot op. Errors always end it.
 fn repeat(r: i32, multi: bool, flags: u32) -> Try {
     match r {
         r if r == -Errno::AGAIN.raw_os_error() => Try::Again,

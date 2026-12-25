@@ -147,10 +147,9 @@ fn read_message(header: usize) -> (Option<SocketAddr>, Vec<u8>, Vec<u8>) {
     }
 }
 
-/// The message of a send says what the op said, after later pushes. Fails under Stacked
-/// Borrows and passes under Tree Borrows as of now. `uring::encode` borrows the whole side
-/// again for the name after the header took its pointer to the iovec, and
-/// [`Queue::push_with`] does after `copy_control` took the one to the control room.
+/// The message of a send says what the op said, after later pushes. `uring::encode` and
+/// `copy_control` borrow the side whole, which under Stacked Borrows ends pointers taken
+/// into it before by a reference.
 #[cfg(uring)]
 #[test]
 fn the_kernel_reads_a_message_from_its_side() {
