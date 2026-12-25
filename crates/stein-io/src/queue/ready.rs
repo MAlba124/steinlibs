@@ -44,6 +44,9 @@ pub(super) struct Event {
     pub(super) fd: RawFd,
     pub(super) read: bool,
     pub(super) write: bool,
+    /// `POLL*` bits for the polls that the wait may have taken from the file, as one that
+    /// tells each priority event once does.
+    pub(super) told: u32,
 }
 
 impl Event {
@@ -51,6 +54,7 @@ impl Event {
         fd: -1,
         read: false,
         write: false,
+        told: 0,
     };
 }
 
@@ -593,19 +597,20 @@ impl Queue {
         };
         for e in &ready[..n] {
             if e.read {
-                self.run(e.fd, Wait::Read);
+                self.run(e.fd, Wait::Read, 0);
             }
             if e.write {
-                self.run(e.fd, Wait::Write);
+                self.run(e.fd, Wait::Write, 0);
             }
-            self.run(e.fd, Wait::Poll);
+            self.run(e.fd, Wait::Poll, e.told);
         }
         self.fire_timers(timer);
         Ok(())
     }
 
-    /// Try one side's waiters oldest first until one would block. Every poll is tried.
-    fn run(&mut self, fd: RawFd, on: Wait) {
+    /// Try one side's waiters oldest first until one would block. Every poll is tried, and
+    /// gets what the wait `told`.
+    fn run(&mut self, fd: RawFd, on: Wait, told: u32) {
         if fd < 0 || fd as usize >= self.watches.len() {
             return;
         }
@@ -617,12 +622,16 @@ impl Queue {
                 // Last delivery not yet taken.
                 seen!("edge, a delivery is not taken");
                 if on == Wait::Poll {
-                    self.widen(i);
+                    self.widen(i, told);
                 }
                 (prev, i) = (i, next);
                 continue;
             }
-            match self.attempt(i) {
+            let mut tried = self.attempt(i);
+            if told != 0 {
+                tried = self.with_told(i, tried, told);
+            }
+            match tried {
                 Try::Again if on != Wait::Poll => {
                     seen!("edge, would block");
                     seen!("edge, would block before others" if next != NONE);
@@ -650,12 +659,27 @@ impl Queue {
 
     /// Add what `i`'s descriptor is ready for now to the poll result still waiting to be
     /// taken, as this edge comes only once.
-    fn widen(&mut self, i: u32) {
+    fn widen(&mut self, i: u32, told: u32) {
         let slot = &mut self.slots[i as usize];
         if let Op::Poll { fd, events, .. } = slot.op {
-            let fired = sys::poll(raw(fd), events).max(0);
+            let fired = sys::poll(raw(fd), events).max(0) | asked(told, events);
             seen!("edge, widens a poll" if fired & !slot.res != 0);
             slot.res |= fired;
+        }
+    }
+
+    /// Add to a poll's try what the wait told of its events.
+    #[cold]
+    fn with_told(&self, i: u32, tried: Try, told: u32) -> Try {
+        let Op::Poll { events, multi, .. } = self.slots[i as usize].op else {
+            return tried;
+        };
+        match (tried, asked(told, events)) {
+            (tried, 0) => tried,
+            (Try::Again, more) => repeat(more, multi, 0),
+            (Try::Done(r, flags), more) if r >= 0 => Try::Done(r | more, flags),
+            (Try::More(r, flags), more) => Try::More(r | more, flags),
+            (failed, _) => failed,
         }
     }
 
@@ -1122,6 +1146,11 @@ fn once(r: i32) -> Try {
 }
 
 /// Result of a maybe-multishot op. Errors always end it.
+/// The bits of `told` a poll for `events` reports, errors asked for or not.
+fn asked(told: u32, events: u32) -> i32 {
+    (told & (events | libc::POLLERR as u32)) as i32
+}
+
 fn repeat(r: i32, multi: bool, flags: u32) -> Try {
     match r {
         r if r == -Errno::AGAIN.raw_os_error() => Try::Again,
@@ -1577,6 +1606,26 @@ mod tests {
 
     fn ready_queue(ops: usize) -> Queue {
         Queue::new(Owned::new(ops, 0), Setup::new(Want::READINESS)).expect("readiness queue")
+    }
+
+    /// A pressure trigger or a mount table tells an event to the wait and then no more.
+    #[test]
+    fn a_poll_gets_an_event_the_wait_took_from_its_file() {
+        for multi in [false, true] {
+            let mut queue = ready_queue(4);
+            queue.reserve_fds(64);
+            let file = rustix::event::eventfd(0, rustix::event::EventfdFlags::CLOEXEC);
+            let file = file.expect("eventfd");
+            let events = libc::POLLPRI as u32;
+            let fd = super::Fd::Raw(file.as_raw_fd());
+            let poll = Op::Poll { fd, events, multi };
+            queue.push(poll, 1).expect("poll");
+            let told = events | libc::POLLERR as u32 | libc::POLLOUT as u32;
+            queue.run(file.as_raw_fd(), super::Wait::Poll, told);
+            let done = queue.pop().expect("told");
+            assert_eq!(done.result(), Ok(events | libc::POLLERR as u32));
+            assert_eq!(done.more(), multi);
+        }
     }
 
     fn push_timer_at(queue: &mut Queue, deadline: Instant, user: u64) -> Key {

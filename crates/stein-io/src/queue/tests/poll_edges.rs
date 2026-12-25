@@ -39,3 +39,32 @@ fn a_poll_reports_an_edge_behind_a_queued_delivery() {
         check_a_poll_reports_an_edge_behind_a_queued_delivery(*want);
     }
 }
+
+/// Urgent data on a socket that is not writable, which would wake the poll by chance. Only
+/// for `epoll`, as the ring's own wait leaves urgent data out, see `io_poll_wake`.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_poll_for_urgent_data_ends() {
+    let mut q = queue(Want::Epoll);
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let to = listener.local_addr().expect("address");
+    let near = std::net::TcpStream::connect(to).expect("connect");
+    let (far, _) = listener.accept().expect("accept");
+    near.set_nonblocking(true).expect("non blocking");
+    let junk = vec![0u8; 1 << 20];
+    let mut full = Instant::now();
+    while full.elapsed() < Duration::from_millis(20) {
+        if (&near).write(&junk).is_ok() {
+            full = Instant::now();
+        }
+    }
+    let fd = Fd::Raw(near.as_raw_fd());
+    let events = libc::POLLPRI as u32;
+    let multi = false;
+    q.push(Op::Poll { fd, events, multi }, 1).expect("poll");
+    q.tick(Some(Duration::from_millis(5))).expect("tick");
+    assert!(q.pop().is_none(), "nothing urgent yet");
+    rustix::net::send(&far, b"!", rustix::net::SendFlags::OOB).expect("send");
+    let done = wait(&mut q, 1, &mut Vec::new());
+    assert_eq!(done.result(), Ok(events));
+}

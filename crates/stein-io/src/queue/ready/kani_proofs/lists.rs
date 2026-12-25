@@ -802,7 +802,7 @@ fn forget_first(layout: Layout) -> (Before, After, u64) {
 fn edge_on(layout: Layout) -> (Before, After, u64) {
     let side = layout.places[0].kind.side;
     queue_in_any_state!(queue, before, layout, SLOT_ORDER);
-    queue.run(0, side);
+    queue.run(0, side, 0);
 
     let after = check(&queue, 1, &before, None);
     in_order(after.retry, before.retry_rank);

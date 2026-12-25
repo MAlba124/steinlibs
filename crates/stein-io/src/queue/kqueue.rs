@@ -177,7 +177,13 @@ impl Poll {
                 }
                 _ => continue,
             };
-            out[n] = Event { fd, read, write };
+            let told = 0;
+            out[n] = Event {
+                fd,
+                read,
+                write,
+                told,
+            };
             n += 1;
         }
         Ok((n, timer))

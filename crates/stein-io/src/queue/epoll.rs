@@ -99,11 +99,12 @@ impl Poll {
         self.ep.as_fd()
     }
 
-    /// Watch `fd` edge triggered for both directions.
+    /// Watch `fd` edge triggered for both directions and for what a poll may ask besides.
     pub(super) fn add(&self, fd: RawFd) -> Result<(), Errno> {
         let flags = epoll::EventFlags::IN
             | epoll::EventFlags::OUT
             | epoll::EventFlags::RDHUP
+            | epoll::EventFlags::PRI
             | epoll::EventFlags::ET;
         let flags = flags.bits();
         match self.ctl(libc::EPOLL_CTL_ADD, fd, flags) {
@@ -188,10 +189,15 @@ impl Poll {
             let flags = e.flags;
             let broken = flags.intersects(epoll::EventFlags::ERR | epoll::EventFlags::HUP);
             let read = epoll::EventFlags::IN | epoll::EventFlags::RDHUP;
+            let once = epoll::EventFlags::PRI | epoll::EventFlags::ERR;
             out[n] = Event {
                 fd: tag as RawFd,
                 read: broken || flags.intersects(read),
                 write: broken || flags.contains(epoll::EventFlags::OUT),
+                told: match flags.contains(epoll::EventFlags::PRI) {
+                    true => (flags & once).bits(),
+                    false => 0,
+                },
             };
             n += 1;
         }
