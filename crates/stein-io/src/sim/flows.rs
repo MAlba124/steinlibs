@@ -1172,7 +1172,8 @@ impl Flow {
                 | Op::Write { .. }
                 | Op::Splice { .. }
         );
-        if res < 0 || (exact && res as u32 != flight.len) {
+        let paused = flight.kind == Knob::q_timeout && res == -libc::ETIME;
+        if (res < 0 && !paused) || (exact && res as u32 != flight.len) {
             self.failed.push(flight.chain);
         }
         Ok(())

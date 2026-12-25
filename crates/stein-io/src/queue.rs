@@ -532,7 +532,8 @@ pub enum Op {
         /// The option's value, as the kernel reads it.
         value: Mem,
     },
-    /// Completes with `ETIME`.
+    /// Completes with `ETIME`. A [`Queue::link`] after it holds, so the next waits that long.
+    /// Before kernel 5.17 the ring cancels the next instead.
     Timeout {
         /// How long to wait. Anything past about 136 years waits that long.
         after: Duration,

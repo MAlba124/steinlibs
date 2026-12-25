@@ -107,6 +107,9 @@ pub(super) struct Ring {
     fixed_used: u64,
     /// See [`Setup::punt_reads`].
     punt_reads: bool,
+    /// A timeout that ran out can keep its chain whole, see [`encode_linked`]. Kernel 5.16,
+    /// told by a feature of 5.17.
+    pauses: bool,
     /// Entries of the open chain still in the SQ, its tail. A full SQ submits only what
     /// lies before them, so a chain reaches the kernel in one submit.
     chained: u32,
@@ -124,8 +127,10 @@ impl Ring {
         if !ring.params().is_feature_ext_arg() || !ring.params().is_feature_rw_cur_pos() {
             return Err(IoError::Kernel(Errno::NOSYS));
         }
+        let pauses = ring.params().is_feature_skip_cqe_on_success();
         let mut r = Ring {
             ring,
+            pauses,
             flags,
             fixed: 0,
             fixed_used: 0,
@@ -197,7 +202,7 @@ impl Ring {
         } else {
             0
         };
-        let entry = encode_linked(op, side, key, flags, rw_flags)?;
+        let entry = encode_linked(op, side, key, flags, rw_flags, self.pauses)?;
         self.queue(&entry)?;
         self.chained += 1;
         Ok(())
@@ -688,19 +693,26 @@ pub(super) fn encode(
 
 /// [`encode`] of an entry that carries `IO_LINK`. A send waits for all its bytes, so a
 /// short one on a stream fails the link and the next send cannot start before the rest.
-/// A datagram or `SEQPACKET` send is whole or fails, so the flag changes nothing there.
+/// A datagram or `SEQPACKET` send is whole or fails, so the flag changes nothing there. A
+/// timeout that ran out fails the link too, unless the kernel `pauses`.
 fn encode_linked(
     op: &Op,
     side: &mut Side,
     key: Key,
     flags: squeue::Flags,
     rw_flags: i32,
+    pauses: bool,
 ) -> Result<squeue::Entry, IoError> {
-    let Op::Send { fd, mem } = *op else {
-        return encode(op, side, key, flags, rw_flags);
+    let e = match *op {
+        Op::Send { fd, mem } => {
+            let send = NOSIGNAL as i32 | libc::MSG_WAITALL;
+            on!(fd, f => opcode::Send::new(f, mem.ptr, mem.len).flags(send).build())
+        }
+        Op::Timeout { after } if pauses => timeout(side, after)
+            .flags(types::TimeoutFlags::ETIME_SUCCESS)
+            .build(),
+        _ => return encode(op, side, key, flags, rw_flags),
     };
-    let send = NOSIGNAL as i32 | libc::MSG_WAITALL;
-    let e = on!(fd, f => opcode::Send::new(f, mem.ptr, mem.len).flags(send).build());
     Ok(e.user_data(key.0).flags(flags))
 }
 
@@ -757,12 +769,7 @@ fn encode_file(
         } => on!(fd, f => {
             opcode::Fadvise::new(f, len as libc::off_t, advice).offset(at).build()
         }),
-        Op::Timeout { after } => {
-            // Clamped as on `epoll`, past it the kernel reads a negative second.
-            side.ts = Timespec::from(after.min(FOREVER));
-            let ts: *const Timespec = &side.ts;
-            opcode::Timeout::new(ts).build()
-        }
+        Op::Timeout { after } => timeout(side, after).build(),
         Op::FutexWait { word, value } => opcode::FutexWait::new(
             word.ptr.cast::<u32>(),
             value as u64,
@@ -776,6 +783,13 @@ fn encode_file(
         _ => return encode_path(op, side, key, flags),
     };
     Ok(e.user_data(key.0).flags(flags))
+}
+
+fn timeout(side: &mut Side, after: core::time::Duration) -> opcode::Timeout {
+    // Clamped as on `epoll`, past it the kernel reads a negative second.
+    side.ts = Timespec::from(after.min(FOREVER));
+    let ts: *const Timespec = &side.ts;
+    opcode::Timeout::new(ts)
 }
 
 /// Ops naming paths, read by the kernel as C strings.

@@ -1,6 +1,7 @@
 //! `stat_opened`, batched close, and `pending`.
 
 use super::*;
+use std::os::unix::net::UnixStream;
 use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -549,5 +550,28 @@ fn a_wait_after_nothing_pending_returns_for_what_came_since() {
         io.release(c.buf.expect("buffer"));
         io.read_stream(r).expect("read");
         turn(&mut io);
+    }
+}
+
+/// A pause in a chain. The ring counts a timeout that ran out as failed unless asked not to,
+/// see io_uring_prep_timeout(3).
+#[test]
+fn a_timeout_that_ran_out_lets_its_chain_go_on() {
+    for back in backends() {
+        driver!(io, back, ops = 4, bufs = 4, size = 64);
+        let (near, _far) = UnixStream::pair().expect("pair");
+        near.set_nonblocking(true).expect("non blocking");
+        let fd = io.own(near.into());
+        io.chain();
+        let pause = io.timeout(Duration::from_millis(2)).expect("timeout");
+        let buf = io.alloc().expect("alloc");
+        let send = io.send(fd, buf, 5).expect("send");
+        let mut ended = [pump(&mut io), pump(&mut io)].map(|done| {
+            let done = done.expect("a completion");
+            (done.op, done.result)
+        });
+        // Epoll chains nothing, the send may be first.
+        ended.sort_by_key(|end| end.0 != pause);
+        assert_eq!(ended, [(pause, Ok(0)), (send, Ok(5))], "{back:?}");
     }
 }

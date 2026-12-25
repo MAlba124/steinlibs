@@ -89,7 +89,7 @@ impl Builder {
     }
 }
 
-/// The two features the crate asks for.
+/// The features the crate asks for.
 pub(crate) enum Params<'ring> {
     Real(&'ring io_uring::Parameters),
     Fake,
@@ -99,6 +99,13 @@ impl Params<'_> {
     pub(crate) fn is_feature_ext_arg(&self) -> bool {
         match self {
             Params::Real(params) => params.is_feature_ext_arg(),
+            Params::Fake => true,
+        }
+    }
+
+    pub(crate) fn is_feature_skip_cqe_on_success(&self) -> bool {
+        match self {
+            Params::Real(params) => params.is_feature_skip_cqe_on_success(),
             Params::Fake => true,
         }
     }

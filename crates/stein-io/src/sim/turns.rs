@@ -1409,7 +1409,7 @@ impl Turn {
     /// A transfer short of what its entry asked for fails the link, see
     /// io_uring_linked_requests(7), though it completes with a count.
     fn may_fail_the_link(&self, kind: Knob) -> bool {
-        let transfers = matches!(
+        matches!(
             kind,
             Knob::d_read
                 | Knob::d_read_into
@@ -1420,9 +1420,7 @@ impl Turn {
                 | Knob::d_append
                 | Knob::d_splice
                 | Knob::d_recv_into
-        );
-        // Known, a timeout that ran out does too.
-        transfers || (kind == Knob::d_timeout && !super::known())
+        )
     }
 
     /// A completion names the descriptor its operation worked on, none for a path, a timeout

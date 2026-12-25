@@ -281,6 +281,11 @@ impl Request {
                 code::WRITE_FIXED,
                 code::SPLICE,
             ]);
+        // `IORING_TIMEOUT_ETIME_SUCCESS`.
+        let pause = self.is(&[code::TIMEOUT]) && self.entry.op_flags & 1 << 5 != 0;
+        if pause && res == -libc::ETIME {
+            return false;
+        }
         res < 0 || (exact && res as u32 != self.entry.len)
     }
 
