@@ -226,3 +226,104 @@ fn a_close_without_room_still_ends_the_connection() {
     far.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
     assert_eq!(far.read(&mut [0; 8]).unwrap(), 0, "the peer sees the end");
 }
+
+#[cfg(feature = "driver")]
+mod closes {
+    use super::*;
+    use std::io::Read;
+    use std::os::fd::{BorrowedFd, RawFd};
+    use std::os::unix::net::UnixStream;
+    use stein_io::{Io, Kind, Storage};
+
+    fn driver() -> Option<Io> {
+        Io::single_issuer(Storage::new(1, 4), 64)
+            .ok()
+            .filter(|io| io.backend() == stein_io::Backend::Uring)
+    }
+
+    /// Takes all but `left` of the 18 queue slots with ops cancelled and not reaped.
+    fn take_slots(io: &mut Io, left: usize) {
+        for _ in left..18 {
+            let op = io.timeout(Duration::from_secs(30)).unwrap();
+            assert!(io.cancel(op));
+        }
+    }
+
+    /// What `fd` names, if anything.
+    fn file_at(fd: RawFd) -> Result<(u64, u64), Errno> {
+        // SAFETY: only asked about.
+        let stat = rustix::fs::fstat(unsafe { BorrowedFd::borrow_raw(fd) })?;
+        Ok((stat.st_dev, stat.st_ino))
+    }
+
+    fn tick(io: &mut Io) {
+        io.tick(Some(Duration::from_millis(1))).unwrap();
+        while io.next_completion().is_some() {}
+    }
+
+    /// With no slot for the close the send still reaches its own connection and not the one
+    /// that takes the number.
+    #[test]
+    fn a_close_without_a_slot_lets_the_entries_before_it_go() {
+        for refusals in [0, 1] {
+            let Some(mut io) = driver() else { return };
+            let (first, mut first_far) = UnixStream::pair().unwrap();
+            let (second, mut second_far) = UnixStream::pair().unwrap();
+            for stream in [&first, &first_far, &second, &second_far] {
+                stream.set_nonblocking(true).unwrap();
+            }
+            let fd = io.own(first.into());
+            let file = file_at(fd);
+            take_slots(&mut io, 1);
+            let buf = io.alloc().unwrap();
+            io.buf_mut(&buf)[..6].copy_from_slice(b"secret");
+            io.send(fd, buf, 6).unwrap();
+            refuse(Errno::AGAIN, refusals);
+            assert!(io.close(fd));
+            assert_eq!(REFUSE.get().1, 0, "the refusal was not met");
+            if refusals > 0 {
+                assert_eq!(file_at(fd), file, "closed under a send not submitted");
+            }
+            // Takes the number if it is free.
+            let reused = second.try_clone().unwrap();
+            for _ in 0..5 {
+                tick(&mut io);
+            }
+            let mut got = [0; 8];
+            assert!(
+                second_far.read(&mut got).is_err(),
+                "the send met the wrong file"
+            );
+            assert_eq!(first_far.read(&mut got).unwrap(), 6);
+            assert_eq!(first_far.read(&mut got).unwrap(), 0, "never closed");
+            drop(reused);
+        }
+    }
+
+    /// A post in the submission queue names its peer, and so does one the kernel had no
+    /// memory to take.
+    #[test]
+    fn a_ring_peer_stays_until_its_posts_are_submitted() {
+        let (Some(mut io), Some(mut target)) = (driver(), driver()) else {
+            return;
+        };
+        let peer = io.peer(target.mailbox().unwrap());
+        let file = file_at(peer.fd());
+        io.post(peer, 7).unwrap();
+        refuse(Errno::AGAIN, 1);
+        assert!(io.close(peer.fd()));
+        assert_eq!(REFUSE.get().1, 0, "the refusal was not met");
+        assert_eq!(
+            file_at(peer.fd()),
+            file,
+            "closed under a post not submitted"
+        );
+        io.flush().unwrap();
+        assert_ne!(file_at(peer.fd()), file, "never closed");
+        target.tick(Some(Duration::from_secs(1))).unwrap();
+        let got = target
+            .next_completion()
+            .map(|done| (done.kind, done.op.to_user_data()));
+        assert_eq!(got, Some((Kind::Msg, 7)));
+    }
+}

@@ -112,8 +112,9 @@ pub struct Io {
     drain: Duration,
     /// Harvest scratch, kept so a harvest writes no fresh array.
     scratch: Box<[Cqe]>,
-    /// Closes waiting until no op may look their descriptor up, and whether it is
-    /// a ring [`Peer`], which the ring refuses to close, so it drops here when let go.
+    /// Closes waiting until no op may look their descriptor up and no entry the kernel has
+    /// not taken names it, and whether it is a ring [`Peer`], which the ring refuses to
+    /// close, so it drops here when let go.
     parked: Vec<(RawFd, OwnedFd, bool)>,
 }
 
@@ -444,30 +445,48 @@ impl Io {
         if let Some(i) = peer {
             self.peers.swap_remove(i);
         }
-        if ring_peer {
-            // Entries naming it reach the kernel first.
-            if self.q.unsubmitted() {
-                let _ = self.q.submit();
-            }
-        }
-        if self.is_fd_chained(fd) {
-            self.parked.push((fd, file, ring_peer));
-            return true;
-        }
-        if ring_peer {
-            drop(file);
-            return true;
-        }
-        self.close_now(fd, file);
+        self.close_or_park(fd, file, ring_peer);
         true
     }
 
-    /// Close where no pushed entry can find the number reused.
-    fn close_now(&mut self, fd: RawFd, file: OwnedFd) {
-        if self.ring_close || self.q.unsubmitted() {
-            return self.close_in_batch(fd, file);
+    /// Close where no pushed entry can find the number reused, behind them in the batch or
+    /// once they are submitted. Parked while the kernel takes none, or an op may still look
+    /// the number up.
+    fn close_or_park(&mut self, fd: RawFd, mut file: OwnedFd, ring_peer: bool) {
+        if self.is_fd_chained(fd) {
+            return self.parked.push((fd, file, ring_peer));
+        }
+        let mut entries = self.q.unsubmitted();
+        if !ring_peer && (self.ring_close || entries) {
+            match self.close_in_batch(fd, file) {
+                Ok(()) => return,
+                Err(refused) => file = refused,
+            }
+            entries = self.q.unsubmitted();
+        }
+        if entries && self.q.submit().is_err() {
+            return self.parked.push((fd, file, ring_peer));
         }
         drop(file);
+    }
+
+    /// Run the parked closes that wait no more. True when one waits for a submit.
+    #[cold]
+    fn close_parked(&mut self) -> bool {
+        let mut stuck = false;
+        let mut cursor = self.parked.len();
+        while cursor > 0 {
+            cursor -= 1;
+            if self.is_fd_chained(self.parked[cursor].0) {
+                continue;
+            }
+            let (fd, file, ring_peer) = self.parked.swap_remove(cursor);
+            let before = self.parked.len();
+            // Parks again at the end, which the walk has passed.
+            self.close_or_park(fd, file, ring_peer);
+            stuck |= self.parked.len() > before;
+        }
+        stuck
     }
 
     fn is_fd_chained(&self, fd: RawFd) -> bool {
@@ -503,20 +522,8 @@ impl Io {
                 }
             }
         }
-        if !cleared || self.parked.is_empty() {
-            return;
-        }
-        let mut cursor = 0;
-        while cursor < self.parked.len() {
-            let fd = self.parked[cursor].0;
-            if self.is_fd_chained(fd) {
-                cursor += 1;
-                continue;
-            }
-            match self.parked.swap_remove(cursor) {
-                (_, ring, true) => drop(ring),
-                (fd, file, false) => self.close_now(fd, file),
-            }
+        if cleared && !self.parked.is_empty() {
+            self.close_parked();
         }
     }
 
@@ -599,7 +606,13 @@ impl Io {
     /// or, on a readiness backend, on completions the queue already holds.
     pub fn flush(&mut self) -> Result<(), IoError> {
         self.retry_own_rearms();
-        self.q.submit()
+        let stuck = !self.parked.is_empty() && self.close_parked();
+        self.q.submit()?;
+        if stuck {
+            self.close_parked();
+            return self.q.submit();
+        }
+        Ok(())
     }
 
     /// The oldest completion not taken yet. A final one frees its [`OpId`] here, so the
@@ -620,8 +633,10 @@ impl Io {
             return Ok(self.done.len());
         }
         self.retry_rearms();
-        // A re-armed receive may have finished inline or failed, so it waits for nothing.
-        let timeout = match self.done.is_empty() {
+        let stuck = !self.parked.is_empty() && self.close_parked();
+        // A re-armed receive may have finished inline or failed, so it waits for nothing, nor
+        // does a close for longer than the submit it needs.
+        let timeout = match self.done.is_empty() && !stuck {
             true => timeout,
             false => Some(Duration::ZERO),
         };
@@ -671,13 +686,6 @@ impl Io {
         false
     }
 
-    /// Numbers whose close waits for an op, for the simulation.
-    #[cfg(all(test, sim))]
-    pub(crate) fn parked_numbers(&self) -> Vec<RawFd> {
-        let files = self.parked.iter().map(|(_, file, _)| file);
-        files.map(AsRawFd::as_raw_fd).collect()
-    }
-
     /// Start with a small count table, as if the numbers were past a full sized one.
     #[cfg(all(test, sim))]
     pub(crate) fn shrink_fd_counts(&mut self, len: usize) {
@@ -718,9 +726,6 @@ impl Io {
                     live[fd], chained[fd]
                 ));
             }
-        }
-        if let Some((fd, ..)) = self.parked.iter().find(|(fd, ..)| !self.is_fd_chained(*fd)) {
-            return Some(format!("the close of fd {fd} is parked for nothing"));
         }
         let ring_bufs = 0..self.bufs.reserved();
         let in_ring = ring_bufs.filter(|bid| !self.bufs.loaned_at(*bid)).count();

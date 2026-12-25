@@ -343,7 +343,8 @@ fn closing_with_operations_in_flight_cancels_them_first() {
     }
 }
 
-/// Closes past the queue's room fall back to a plain close.
+/// Closes past the queue's room fall back to a plain close, once the batch before them is
+/// submitted.
 #[test]
 fn closes_past_what_is_remembered_are_made_at_once() {
     if !starts().contains(&Start::Core) {
@@ -355,8 +356,11 @@ fn closes_past_what_is_remembered_are_made_at_once() {
     for t in &tells {
         assert!(io.close(t.w));
     }
-    let now = tells.iter().filter(|t| t.closed()).count();
-    assert_eq!(now, 3, "what did not fit was not closed by the call");
+    let past = &tells[room..];
+    assert!(
+        past.iter().all(Tell::closed),
+        "what did not fit was not closed by the call"
+    );
     turn(&mut io);
     assert!(tells.iter().all(Tell::closed));
     assert!(io.next_completion().is_none());

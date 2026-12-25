@@ -676,11 +676,11 @@ impl Turn {
         let flight = self.flights[at].clone();
         // Its socket is the program's to close, by the number it asked for.
         let connect = flight.kind == Knob::d_connect;
-        if (connect && self.ended(&flight)) || !self.may_close(flight.fd) {
+        if connect && self.ended(&flight) {
             return Ok(());
         }
         // An open or accept that ended gave a descriptor, which the program has to see.
-        if !self.sparing(|io| io.cancel(flight.op)) {
+        if !self.io.cancel(flight.op) {
             // One that could not go on is gone before its final is taken.
             return match self.ended(&flight) {
                 true => Ok(()),
@@ -704,36 +704,17 @@ impl Turn {
         }
     }
 
-    /// False when a known fault would strike now.
-    fn may_close(&mut self, fd: i32) -> bool {
-        // Known, a submit that fails before a ring peer's close leaves posts naming it, and
-        // a close the queue has no slot for runs before the entries that wait. With the
-        // submission queue full and no memory to submit it that close does too, and a
-        // cancel is lost.
-        let peer = self.is_peer(fd);
-        let entries = 2 * self.ops + 2;
-        let full = self.io.room() == 0 || kernel(|kernel| kernel.sq_room() < entries);
-        if self.ring && !super::known() && (peer || full) {
-            self.chain_ends();
-            return self.io.flush().is_ok();
-        }
-        true
-    }
-
     fn stop(&mut self) -> Result<(), Broken> {
         let Some(at) = self.pick_flight() else {
             return Ok(());
         };
-        if !self.may_close(-1) {
-            return Ok(());
-        }
         let (op, kind) = (self.flights[at].op, self.flights[at].kind);
         let last = self
             .io
             .queued()
             .iter()
             .any(|done| done.op == op && done.is_final());
-        let stopped = self.sparing(|io| io.stop(op));
+        let stopped = self.io.stop(op);
         note_it(format!("   stop {kind:?} says {stopped}"));
         // One that waits on an open has no entry of its own.
         if !stopped && !last && kind != Knob::d_stat_opened && !self.flights[at].stopped {
@@ -750,22 +731,8 @@ impl Turn {
         }
         let at = self.rng.below(count) as usize;
         let fd = self.fds[at];
-        if !self.may_close(fd) {
-            return Ok(());
-        }
         self.fds.swap_remove(at);
         self.close_fd(fd)
-    }
-
-    /// Known, a cancel, stop or close whose entry finds a full submission queue that cannot
-    /// be submitted is lost, or closes at once. So the kernel has memory meanwhile.
-    fn sparing<T>(&mut self, call: impl FnOnce(&mut Io) -> T) -> T {
-        let calm = kernel(|kernel| kernel.calm);
-        let spared = self.ring && !super::known();
-        kernel(|kernel| kernel.calm |= spared);
-        let result = call(&mut self.io);
-        kernel(|kernel| kernel.calm = calm);
-        result
     }
 
     fn close_fd(&mut self, fd: i32) -> Result<(), Broken> {
@@ -777,7 +744,7 @@ impl Turn {
             far.peers.retain(|peer| peer.fd() != fd);
         }
         note_it(format!("   io.close({fd})"));
-        if !self.sparing(|io| io.close(fd)) {
+        if !self.io.close(fd) {
             return Err(broken(format!("the driver does not own fd {fd}")));
         }
         // It cancels what names the number.
@@ -850,7 +817,13 @@ impl Turn {
         if self.waker.is_none() {
             match self.io.waker() {
                 Ok(waker) => self.waker = Some(waker),
-                Err(error) => return self.refused(Knob::d_wake, error),
+                Err(error) => {
+                    // The driver's own poll joins no chain, so its refusal ends none.
+                    let chain = (self.linking, self.open, self.sending);
+                    let refused = self.refused(Knob::d_wake, error);
+                    (self.linking, self.open, self.sending) = chain;
+                    return refused;
+                }
             }
         }
         if let Some(waker) = &self.waker {
@@ -1988,11 +1961,9 @@ impl Turn {
             waker,
             ..
         } = self;
-        let parked = io.parked_numbers();
         kernel(|kernel| {
             note!(kernel, "drop");
             kernel.dropping = true;
-            kernel.parked = parked;
             // What the program held is the driver's to free.
             kernel.held.clear();
             for number in &mut kernel.numbers {

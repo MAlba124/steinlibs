@@ -50,11 +50,11 @@ impl Io {
     }
 
     /// The queue owns the fd from here and never closes it again, nor cancels the close,
-    /// see [`Queue::close`]. An unqueued close falls back to a plain close here. Ring fds
-    /// never come here, see [`Io::close`].
-    pub(super) fn close_in_batch(&mut self, fd: RawFd, file: OwnedFd) {
-        // A refused push hands the fd back and dropping it closes it.
-        let _ = self.q.close(file, CLOSING | u64::from(fd as u32));
+    /// see [`Queue::close`]. A refused push hands it back. Ring fds never come here, see
+    /// [`Io::close`].
+    pub(super) fn close_in_batch(&mut self, fd: RawFd, file: OwnedFd) -> Result<(), OwnedFd> {
+        let closed = self.q.close(file, CLOSING | u64::from(fd as u32));
+        closed.map(drop).map_err(|refused| refused.fd)
     }
 
     /// Whether a non-waiting [`Io::tick`] could find work, checked without a syscall.

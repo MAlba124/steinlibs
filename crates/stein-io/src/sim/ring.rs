@@ -1259,12 +1259,9 @@ impl Kernel {
                     return Some(format!("a queued {}", name_of(entry.opcode)));
                 }
             }
-            // Known, a drop that did not drain closes numbers of a ring a mailbox keeps alive.
-            let known = self.mix.get(Knob::known) > 0;
-            let late = |request: &&Request| {
-                let excused = self.dropping && !self.parked.contains(&fd);
-                request.numbers().contains(&fd) && (known || !excused)
-            };
+            // After a drop that did not drain the queue program closes its own numbers.
+            let excused = self.dropping && !self.driver;
+            let late = |request: &&Request| !excused && request.numbers().contains(&fd);
             if let Some(request) = ring.requests.iter().find(late) {
                 let name = name_of(request.entry.opcode);
                 return Some(format!("{name} user {:#x}", request.entry.user));

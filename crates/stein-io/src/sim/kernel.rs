@@ -90,8 +90,6 @@ pub(super) struct Kernel {
     pub(super) driver: bool,
     /// The program drops its queue or driver.
     pub(super) dropping: bool,
-    /// Numbers whose close waited for an operation when the drop began.
-    pub(super) parked: Vec<i32>,
     /// Calls so far.
     pub(super) calls: u64,
     /// It ran past the most of them.
@@ -147,7 +145,6 @@ impl Kernel {
             calm: false,
             driver: false,
             dropping: false,
-            parked: Vec::new(),
             calls: 0,
             endless: false,
             short: 0,
