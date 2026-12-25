@@ -1179,6 +1179,24 @@ impl Flow {
         Ok(())
     }
 
+    /// Tell the ledger what a send or a splice says it moved.
+    fn count_sent(&mut self, flight: &Flight, res: i32) {
+        let sent = match flight.kind {
+            // Its bytes are not the program's, so what follows them is not checked.
+            Knob::q_splice_pipe => Sent::Perhaps,
+            // A linked one that got no watch does not tell.
+            Knob::q_send | Knob::q_send_msg | Knob::q_write_stream if res == -libc::ENOMEM => {
+                Sent::Perhaps
+            }
+            Knob::q_send | Knob::q_send_msg | Knob::q_write_stream => {
+                Sent::Exactly(res.max(0) as u32)
+            }
+            _ => return,
+        };
+        let (object, serial, len) = (flight.object, flight.serial, flight.len);
+        kernel(|kernel| self.ledger.sent(kernel, object, serial, len, sent));
+    }
+
     /// Check a completion's result and bytes against what the operation asked.
     fn look_at(&mut self, flight: &Flight, cqe: &Cqe) -> Result<(), Broken> {
         let wrong = || Err(broken(format!("{:?} gave {}", flight.kind, cqe.res)));
@@ -1194,25 +1212,7 @@ impl Flow {
             self.buffer_back(flight, cqe, bid as usize)?;
             return Ok(());
         }
-        // Bytes of a splice are not the program's, so what follows them is not checked.
-        if flight.kind == Knob::q_splice_pipe {
-            kernel(|kernel| {
-                let (serial, len) = (flight.serial, flight.len);
-                self.ledger.sent(kernel, object, serial, len, Sent::Perhaps);
-            });
-        }
-        if matches!(
-            flight.kind,
-            Knob::q_send | Knob::q_send_msg | Knob::q_write_stream
-        ) {
-            // A linked one that got no watch does not tell what it sent.
-            let sent = match cqe.res == -libc::ENOMEM {
-                true => Sent::Perhaps,
-                false => Sent::Exactly(cqe.res.max(0) as u32),
-            };
-            let (serial, len) = (flight.serial, flight.len);
-            kernel(|kernel| self.ledger.sent(kernel, object, serial, len, sent));
-        }
+        self.count_sent(flight, cqe.res);
         if cqe.res < 0 {
             if flight.kind == Knob::q_recv_all && cqe.res == -libc::ENOMEM {
                 self.ledger.dropped_receive(object);
