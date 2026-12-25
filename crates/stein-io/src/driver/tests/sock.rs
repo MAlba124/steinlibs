@@ -969,3 +969,35 @@ both! {
     a_pipe_carries_bytes => check_a_pipe_carries_bytes,
     a_length_past_the_buffer_is_refused => check_a_length_past_the_buffer_is_refused,
 }
+
+/// A receive or a linked send takes the pending error of a socket, see socket(7), so the
+/// connect it belongs to finds none.
+#[test]
+fn a_refused_connect_says_so_when_another_op_took_the_error() {
+    for back in backends() {
+        for linked in [false, true] {
+            driver!(io, back, ops = 4, bufs = 4, size = 64);
+            let gone = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let to = gone.local_addr().expect("address");
+            drop(gone);
+            if linked {
+                io.chain();
+            }
+            let connect = io.connect(to).expect("connect");
+            let fd = io.op_fd(connect).expect("live");
+            if linked {
+                let buf = io.alloc().expect("alloc");
+                io.send(fd, buf, 5).expect("send");
+            } else {
+                io.recv(fd, false).expect("recv");
+            }
+            let result = loop {
+                let done = pump(&mut io).expect("a completion");
+                if done.op == connect {
+                    break done.result;
+                }
+            };
+            assert!(result.is_err(), "{back:?} linked {linked} connected");
+        }
+    }
+}

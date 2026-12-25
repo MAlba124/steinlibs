@@ -852,6 +852,15 @@ pub(crate) mod os {
         }
     }
 
+    /// The crate only asks whether there is a peer.
+    pub(crate) unsafe fn getpeername(fd: c_int, to: *mut sockaddr, len: *mut socklen_t) -> c_int {
+        match with(|kernel| kernel.peer_of(fd)) {
+            Some(peer) => answer(peer.map_or_else(|errno| -errno, |_| 0)) as c_int,
+            // SAFETY: the caller's promise.
+            None => unsafe { ::libc::getpeername(fd, to, len) },
+        }
+    }
+
     pub(crate) unsafe fn getsockopt(
         fd: c_int,
         level: c_int,
@@ -913,6 +922,23 @@ impl Kernel {
         match self.object(desc) {
             Object::Stream(index) => core::mem::take(&mut self.streams[index as usize].error),
             _ => 0,
+        }
+    }
+
+    /// `getpeername(2)`. A connection that failed, was reset or still runs has no peer, see
+    /// `inet_getname`.
+    pub(super) fn peer_of(&mut self, fd: RawFd) -> Result<std::net::SocketAddr, i32> {
+        self.races();
+        match self.object_of(fd) {
+            Some(Object::Stream(index)) => match &self.streams[index as usize] {
+                stream if stream.dead || stream.phase != super::sock::Phase::Open => {
+                    Err(libc::ENOTCONN)
+                }
+                stream => Ok(stream.peer),
+            },
+            Some(Object::Listener(_) | Object::Dgram(_)) => Err(libc::ENOTCONN),
+            Some(_) => Err(libc::ENOTSOCK),
+            None => Err(libc::EBADF),
         }
     }
 
@@ -1266,17 +1292,9 @@ pub(crate) mod rx {
 
         pub(crate) fn getpeername(fd: impl AsFd) -> Result<Option<SocketAddrAny>, Errno> {
             let number = fd.as_fd().as_raw_fd();
-            let run = |kernel: &mut Kernel| match kernel.object_of(number) {
-                // A connect that failed or still runs has no peer, see `inet_getname`.
-                Some(Object::Stream(index)) => match &kernel.streams[index as usize] {
-                    stream if stream.refused || stream.phase != Phase::Open => Err(Errno::NOTCONN),
-                    stream => Ok(stream.peer),
-                },
-                Some(_) => Err(Errno::NOTCONN),
-                None => Err(Errno::BADF),
-            };
-            match with(run) {
-                Some(peer) => peer.map(|peer| Some(peer.into())),
+            match with(|kernel| kernel.peer_of(number)) {
+                Some(Ok(peer)) => Ok(Some(peer.into())),
+                Some(Err(errno)) => Err(Errno::from_raw_os_error(errno)),
                 None => ::rustix::net::getpeername(fd),
             }
         }

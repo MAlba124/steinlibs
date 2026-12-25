@@ -1456,8 +1456,30 @@ pub(super) mod sys {
         retry(|| unsafe { pwrite_wide(fd, m.ptr().cast(), m.len(), at.cast_signed()) })
     }
 
-    /// `SO_ERROR` of a pending connect.
+    /// How a pending connect went, `EAGAIN` while it goes on, as an event of the file that
+    /// had the number before may wake it. `ENOTCONN` when another call took the error.
     pub(super) fn connected(fd: RawFd) -> i32 {
+        if has_peer(fd) == 0 {
+            return 0;
+        }
+        if poll(fd, libc::POLLOUT as u32) == 0 {
+            return -libc::EAGAIN;
+        }
+        match pending_error(fd) {
+            0 => has_peer(fd),
+            error => error,
+        }
+    }
+
+    fn has_peer(fd: RawFd) -> i32 {
+        // SAFETY: an address is plain bytes, all zeros is one.
+        let mut name: libc::sockaddr_storage = unsafe { core::mem::zeroed() };
+        let mut len = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+        ret(unsafe { libc::getpeername(fd, (&raw mut name).cast(), &mut len) } as isize)
+    }
+
+    /// `SO_ERROR`, which reading clears.
+    fn pending_error(fd: RawFd) -> i32 {
         let mut err: libc::c_int = 0;
         let mut len = size_of::<libc::c_int>() as libc::socklen_t;
         let p = (&mut err as *mut libc::c_int).cast();

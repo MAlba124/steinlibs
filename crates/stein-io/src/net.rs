@@ -167,13 +167,15 @@ fn abstract_name(_name: &[u8]) -> Result<SocketAddrUnix, Errno> {
     Err(Errno::OPNOTSUPP)
 }
 
-/// Outcome of a pending connect. Writability alone does not mean success.
-pub fn connect_result(fd: impl std::os::fd::AsFd) -> Result<(), Errno> {
-    match net::sockopt::socket_error(fd) {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(e)) => Err(e),
-        Err(e) => Err(e),
+/// Outcome of a pending connect once the socket polls writable, which alone does not mean
+/// success. A connected socket has a peer. One without says why by its pending error, or
+/// gives `ENOTCONN` when another call took that.
+pub fn connect_result(fd: impl AsFd) -> Result<(), Errno> {
+    let peer = net::getpeername(&fd).map(drop);
+    if peer.is_err() {
+        net::sockopt::socket_error(&fd)??;
     }
+    peer
 }
 
 /// Whether a receive of zero bytes on `fd` was an empty datagram and more may follow. A

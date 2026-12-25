@@ -68,8 +68,7 @@ knobs! {
     // The program waits on the driver's descriptor in a loop of its own, not in a tick.
     embed = 300,
     // A receive or send on a socket that still connects, by the number `Io::op_fd` gives.
-    // Off, as a refused connect is then known to complete with `Ok(0)`.
-    early = 0,
+    early = 100,
     // The program takes a part of what is there.
     lazy = 300,
     // Memory pressure in the middle of a chain, which cuts it. Off, see SIM.md.

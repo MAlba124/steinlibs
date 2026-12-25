@@ -1272,9 +1272,7 @@ impl Flow {
                     }
                     _ => false,
                 });
-                // Known, a receive that waits too takes the error, and an event of the file
-                // that had the number before ends it early.
-                if count != 0 || (!done && super::known()) {
+                if count != 0 || !done {
                     return Err(broken("a connect that did not succeed says it did".into()));
                 }
             }
@@ -1322,7 +1320,9 @@ impl Flow {
             return refused || flight.kind == Knob::q_splice;
         }
         match flight.kind {
-            Knob::q_connect => [libc::ECONNRESET, libc::ECONNABORTED].contains(&errno),
+            Knob::q_connect => {
+                [libc::ECONNRESET, libc::ECONNABORTED, libc::ENOTCONN].contains(&errno)
+            }
             Knob::q_write_stream => [libc::ECONNRESET, libc::EPIPE].contains(&errno),
             // A file has no other side that ends, and an epoll set takes none.
             Knob::q_poll | Knob::q_poll_multi => {

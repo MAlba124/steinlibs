@@ -1741,9 +1741,12 @@ impl Turn {
             // Its own mailbox pipe is gone.
             Knob::d_post | Knob::d_far if !self.ring => &[libc::EPIPE],
             Knob::d_accept | Knob::d_accept_multi => &[libc::ECONNABORTED, libc::EMFILE],
-            Knob::d_connect | Knob::d_early => {
-                &[libc::ECONNREFUSED, libc::ECONNRESET, libc::ECONNABORTED]
-            }
+            Knob::d_connect | Knob::d_early => &[
+                libc::ECONNREFUSED,
+                libc::ECONNRESET,
+                libc::ECONNABORTED,
+                libc::ENOTCONN,
+            ],
             Knob::d_open | Knob::d_path | Knob::d_stat | Knob::d_stat_opened => {
                 return check();
             }

@@ -221,27 +221,29 @@ impl Kernel {
         Outcome::Done(fd)
     }
 
+    /// Woken, it calls connect again as `io_connect` does, so a refusal whose reason another
+    /// call took is `ECONNABORTED`.
     fn perform_connect(&mut self, ring: u32, at: usize, desc: u32) -> Outcome {
         let request = self.request(ring, at);
         // Begun by an earlier try, which `number` tells.
-        if core::mem::replace(&mut request.number, 1) == 0 {
-            let to = request.to;
-            return match to.map(|to| self.connect(desc, to)) {
-                Some(errno) if errno == -libc::EINPROGRESS && self.readiness(desc) & OUT == 0 => {
-                    Outcome::Wait(OUT)
-                }
-                // It ended before the poll, which finds that as it is armed.
-                Some(errno) if errno == -libc::EINPROGRESS => {
-                    Outcome::Done(-self.stream_error(desc))
-                }
-                Some(res) => Outcome::Done(res),
-                None => Outcome::Done(-libc::EAFNOSUPPORT),
-            };
+        let begun = core::mem::replace(&mut request.number, 1) != 0;
+        let Some(to) = request.to else {
+            return Outcome::Done(-libc::EAFNOSUPPORT);
+        };
+        if !begun {
+            let res = self.connect(desc, to);
+            if res != -libc::EINPROGRESS {
+                return Outcome::Done(res);
+            }
         }
-        match self.readiness(desc) & OUT {
-            0 => Outcome::Wait(OUT),
-            _ => Outcome::Done(-self.stream_error(desc)),
+        if self.readiness(desc) & OUT == 0 {
+            return Outcome::Wait(OUT);
         }
+        // Without a wait it ended before the poll, which finds that as it is armed.
+        Outcome::Done(match self.connect(desc, to) {
+            errno if errno == -libc::EISCONN => -self.stream_error(desc),
+            errno => errno,
+        })
     }
 
     fn perform_receive(&mut self, ring: u32, at: usize, entry: Entry, desc: u32) -> Outcome {

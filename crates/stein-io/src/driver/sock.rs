@@ -461,7 +461,7 @@ impl Io {
         if res < 0 {
             return self.retire(id, Err(errno_of_res(res)), None);
         }
-        // Refused connects are writable too, so check `SO_ERROR`.
+        // Refused connects are writable too.
         let r = match borrow(&self.owned, op.fd) {
             Some(sock) => net::connect_result(sock),
             None => Err(Errno::BADF),

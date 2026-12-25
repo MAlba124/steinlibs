@@ -1568,6 +1568,7 @@ fn a_borrowed_queue_crosses_catch_unwind() {
 mod behind_multi;
 mod chain_cancel;
 mod chain_room;
+mod connect_error;
 #[cfg(target_os = "linux")]
 mod kernel_reach;
 #[cfg(target_os = "linux")]
