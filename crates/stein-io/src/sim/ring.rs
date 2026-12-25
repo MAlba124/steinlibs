@@ -391,15 +391,16 @@ impl Kernel {
         self.ring(ring).mode != Backing::Plain && self.next_work(ring, true).is_some()
     }
 
-    /// A ring in use has completions that only wait for a call to run them.
+    /// The program's ring has completions that only wait for a call to run them. The far
+    /// driver's waits for one of its own.
     pub(super) fn task_work_left(&mut self) -> bool {
         // One that runs task work in portions tells of the rest by its descriptor.
         let portions = self.mix.get(Knob::portion) > 0;
-        (0..self.rings.len() as u32).any(|ring| {
-            let held = self.ring(ring);
-            let told = portions && held.mode == Backing::Deferred;
-            !held.gone && !told && self.ring_taskrun(ring)
-        })
+        let Some(held) = self.rings.first() else {
+            return false;
+        };
+        let told = portions && held.mode == Backing::Deferred;
+        !held.gone && !told && self.ring_taskrun(0)
     }
 
     /// `io_uring_enter(2)`. `until` is the wait's deadline.

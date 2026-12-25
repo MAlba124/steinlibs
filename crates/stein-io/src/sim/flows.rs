@@ -1478,7 +1478,8 @@ impl Flow {
             }
             let flight = self.flights[at].clone();
             // A send tells of its bytes as they go out, unless a chain needs it whole.
-            if flight.kind == Knob::q_send && flight.chain == 0 {
+            let whole = |other: &Flight| other.object == flight.object && other.chain != 0;
+            if flight.kind == Knob::q_send && !self.flights.iter().any(whole) {
                 let untold = kernel(|kernel| self.ledger.untold(kernel, flight.object));
                 if untold > 0 {
                     return Err(broken(format!("a send keeps {untold} bytes to itself")));

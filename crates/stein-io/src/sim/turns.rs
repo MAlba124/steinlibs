@@ -1882,7 +1882,8 @@ impl Turn {
             tolerate(self.io.tick(Some(Duration::ZERO)).map(drop))?;
         }
         for flight in self.flights.clone() {
-            if !self.may_wait(&flight) {
+            let no_slot = self.io.unarmed(flight.op) && self.io.room() == 0;
+            if !no_slot && !self.may_wait(&flight) {
                 let kind = flight.kind;
                 return Err(broken(format!("{kind:?} waits, the descriptor is quiet")));
             }
