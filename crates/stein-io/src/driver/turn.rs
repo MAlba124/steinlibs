@@ -29,8 +29,10 @@ impl Io {
         let OpenForStat::Landed(fd) = open_state else {
             return Ok(stat_id);
         };
-        // Open already landed, its result is queued.
-        let failed = self.done.iter().find(|comp| comp.op == open);
+        // Open already landed, its result is queued. A posted value may have the same bits.
+        let landed =
+            |comp: &&Completion| comp.op == open && matches!(comp.kind, Kind::Open | Kind::Open2);
+        let failed = self.done.iter().find(landed);
         match failed.and_then(|comp| comp.result.err()) {
             Some(err) => self.retire(stat_id, Err(err), None),
             None => self.stat_fd_now(stat_id, fd, bid),

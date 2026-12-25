@@ -143,3 +143,29 @@ fn a_stat_after_an_open_needs_room_for_the_meta() {
         check_a_stat_after_an_open_needs_room_for_the_meta(b);
     }
 }
+
+/// Any thread may post the bits of an open's id, known before the open ends. The value comes
+/// first here, and is not the open's completion.
+#[test]
+fn a_posted_value_is_not_taken_for_a_failed_open() {
+    for back in backends() {
+        driver!(io, back, ops = 8, bufs = 8, size = 512);
+        let mailbox = io.mailbox().expect("mailbox");
+        let peer = io.peer(mailbox);
+        let open = io.open(b"/no/such/file").expect("open");
+        io.post(peer, open.to_bits()).expect("post");
+        // One tick for all, as the next returns at once while completions wait.
+        io.flush().expect("flush");
+        std::thread::sleep(Duration::from_millis(5));
+        io.tick(Some(Duration::from_millis(5))).expect("tick");
+        let stat = io.stat_opened(open).expect("landed");
+        let mut ends = Vec::new();
+        while ends.len() < 2 {
+            let done = pump(&mut io).expect("a completion");
+            if done.op == stat || done.kind == Kind::Open {
+                ends.push(done.result);
+            }
+        }
+        assert_eq!(ends, [Err(Errno::NOENT); 2], "{back:?}");
+    }
+}
