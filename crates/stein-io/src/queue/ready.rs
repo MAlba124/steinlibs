@@ -608,7 +608,13 @@ impl Queue {
             if e.write {
                 self.run(e.fd, Wait::Write, 0);
             }
-            self.run(e.fd, Wait::Poll, e.told.into());
+            // Only `/proc` and `/sys` tell an event once, files that count as regular. Any
+            // other tells the poll itself, and this may be of the number's last file.
+            let told = match e.told != 0 && sys::regular(e.fd) {
+                true => u32::from(e.told),
+                false => 0,
+            };
+            self.run(e.fd, Wait::Poll, told);
         }
         self.fire_timers(timer);
         Ok(())

@@ -68,3 +68,40 @@ fn a_poll_for_urgent_data_ends() {
     let done = wait(&mut q, 1, &mut Vec::new());
     assert_eq!(done.result(), Ok(events));
 }
+
+/// A clone keeps the file that had the number before open and in the epoll set. Its urgent
+/// data is no news of the file that has the number now.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_poll_is_not_told_of_the_last_file_of_its_number() {
+    for want in WANTS {
+        let mut q = queue(*want);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let to = listener.local_addr().expect("address");
+        let near = std::net::TcpStream::connect(to).expect("connect");
+        let (far, _) = listener.accept().expect("accept");
+        let fd = Fd::Raw(near.as_raw_fd());
+        let events = libc::POLLPRI as u32;
+        let multi = false;
+        let first = q.push(Op::Poll { fd, events, multi }, 1).expect("poll");
+        q.tick(Some(Duration::ZERO)).expect("tick");
+        assert!(q.cancel(first));
+        wait(&mut q, 1, &mut Vec::new());
+        let _clone = near.try_clone().expect("clone");
+        let quiet = rustix::event::eventfd(0, rustix::event::EventfdFlags::CLOEXEC);
+        let quiet = quiet.expect("eventfd");
+        // Takes the number over, as an open right after a close does.
+        // SAFETY: both are open, and `near` names the eventfd from here.
+        assert!(unsafe { libc::dup2(quiet.as_raw_fd(), near.as_raw_fd()) } >= 0);
+        q.forget(near.as_raw_fd());
+        q.push(Op::Poll { fd, events, multi }, 2).expect("poll");
+        q.tick(Some(Duration::ZERO)).expect("tick");
+        rustix::net::send(&far, b"!", rustix::net::SendFlags::OOB).expect("send");
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(50) {
+            q.tick(Some(Duration::from_millis(5))).expect("tick");
+            let told = q.pop().map(|cqe| cqe.result());
+            assert!(told.is_none(), "{want:?} nothing urgent there and {told:?}");
+        }
+    }
+}
