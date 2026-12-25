@@ -1282,6 +1282,11 @@ impl Drop for Io {
         for (_, file, _) in self.parked.drain(..) {
             core::mem::forget(file);
         }
+        for (slot, counts) in self.owned.iter_mut().zip(&self.fd_counts) {
+            if counts.chained > 0 {
+                core::mem::forget(slot.take());
+            }
+        }
     }
 }
 

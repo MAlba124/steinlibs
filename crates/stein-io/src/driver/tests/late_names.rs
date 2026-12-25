@@ -76,3 +76,27 @@ fn a_close_waits_for_an_op_that_looks_its_number_up_late() {
         let _ = std::fs::remove_dir_all(&root);
     }
 }
+
+/// A mailbox keeps the ring alive past a drop that did not drain, so a chain in it may go on
+/// and look its numbers up.
+#[test]
+fn a_drop_that_did_not_drain_leaves_the_files_of_a_chain_open() {
+    for mut io in rings() {
+        let _ring = io.mailbox().expect("mailbox");
+        let (gate, _gate_far) = io.pipe().expect("pipe");
+        let (named, _named_far) = io.pipe().expect("pipe");
+        let stat = |fd: RawFd| {
+            // SAFETY: only asked what it names, if anything.
+            let number = unsafe { BorrowedFd::borrow_raw(fd) };
+            rustix::fs::fstat(number).map(|file| (file.st_dev, file.st_ino))
+        };
+        let file = stat(named);
+        io.chain();
+        io.ready(gate, false).expect("head");
+        io.read_stream(named).expect("member");
+        io.flush().expect("flush");
+        io.drain = Duration::ZERO;
+        drop(io);
+        assert_eq!(stat(named), file, "closed under a member of a chain");
+    }
+}
