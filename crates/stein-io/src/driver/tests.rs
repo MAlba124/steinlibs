@@ -1506,6 +1506,7 @@ mod review6;
 mod review7;
 mod short_send;
 mod sock;
+mod starved;
 mod stat_id;
 mod stop_race;
 mod turn;

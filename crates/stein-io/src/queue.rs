@@ -943,7 +943,8 @@ impl Queue {
 
     /// [`Queue::push`] of an entry on the caller's own behalf, a re-arm say, that never
     /// joins a [`Queue::link`] chain and leaves a pending link to the next push. While a
-    /// chain is open it waits in its slot and goes out once the chain ends.
+    /// chain is open it waits in its slot and goes out once the chain ends, and so does one
+    /// the ring has no room for until a later submit.
     pub fn push_apart(&mut self, op: Op, user: u64) -> Result<Key, IoError> {
         self.push_with(op, user, None, true, PushMode::Normal)
     }
@@ -1019,8 +1020,7 @@ impl Queue {
             }
         };
         if let Err(e) = pushed {
-            self.release(i);
-            return Err(e);
+            self.keep_apart(i, apart, e)?;
         }
         if !apart {
             self.pushes = self.pushes.wrapping_add(1);
@@ -1176,8 +1176,7 @@ impl Queue {
             }
         };
         if let Err(e) = pushed {
-            self.release(i);
-            return Err(e);
+            self.keep_apart(i, apart, e)?;
         }
         if !apart {
             self.pushes = self.pushes.wrapping_add(1);
@@ -1186,6 +1185,19 @@ impl Queue {
             let _ = self.flush_behind();
         }
         Ok(key)
+    }
+
+    /// The ring took no entry for slot `i`. An entry apart keeps its slot and goes out with
+    /// a later submit, any other gives it back.
+    #[cold]
+    fn keep_apart(&mut self, i: u32, apart: bool, error: IoError) -> Result<(), IoError> {
+        if apart && matches!(error, IoError::OpsFull | IoError::Kernel(_)) {
+            self.slots[i as usize].behind = Behind::Op;
+            self.behind += 1;
+            return Ok(());
+        }
+        self.release(i);
+        Err(error)
     }
 
     /// The member a pending [`Queue::link`] or an open chain waits for never comes, a

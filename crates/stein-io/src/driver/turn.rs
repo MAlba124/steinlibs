@@ -68,7 +68,7 @@ impl Io {
         }
         // Bufferless receives rearm on tick once a buffer of their kind frees.
         let mut waiting = self.ops.first_rearm();
-        if self.bufs.is_empty() && self.ring_free == 0 {
+        if (self.bufs.is_empty() && self.ring_free == 0) || self.q.room() == 0 {
             waiting = None;
         }
         while let Some(id) = waiting {

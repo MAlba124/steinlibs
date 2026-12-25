@@ -1816,7 +1816,8 @@ impl Turn {
                 |other: &Flight| other.chain == flight.chain && other.serial < flight.serial;
             let linked = self.ring && flight.chain != 0 && self.flights.iter().any(earlier);
             let slow = kernel(|kernel| kernel.slow());
-            if !linked && !slow && !self.may_wait(&flight) {
+            let no_slot = self.io.unarmed(flight.op) && self.io.room() == 0;
+            if !linked && !slow && !no_slot && !self.may_wait(&flight) {
                 let kind = flight.kind;
                 return Err(broken(format!(
                     "{kind:?} on fd {} waits for nothing",

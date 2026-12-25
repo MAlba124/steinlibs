@@ -674,17 +674,10 @@ impl Io {
         waiting
     }
 
-    /// A receive waits that the next tick has a buffer for, for the simulation.
+    /// Whether a receive waits for a buffer or a queue slot, for the simulation.
     #[cfg(all(test, sim))]
-    pub(crate) fn rearms(&self) -> bool {
-        let mut waiting = self.ops.first_rearm();
-        while let Some(id) = waiting {
-            if self.can_rearm(id) {
-                return true;
-            }
-            waiting = self.ops.next_rearm(id);
-        }
-        false
+    pub(crate) fn unarmed(&self, id: OpId) -> bool {
+        matches!(self.ops.get(id), Some(SlotState::WaitingRearm { .. }))
     }
 
     /// Start with a small count table, as if the numbers were past a full sized one.
@@ -1246,7 +1239,8 @@ impl Io {
         let last = self.ops.last_rearm();
         let mut waiting = self.ops.first_rearm();
         while let Some(id) = waiting {
-            if self.bufs.is_empty() && self.ring_free == 0 {
+            // Cancelled ops hold their slots a while longer, so it waits for one too.
+            if (self.bufs.is_empty() && self.ring_free == 0) || self.q.room() == 0 {
                 return;
             }
             waiting = match last == Some(id) {

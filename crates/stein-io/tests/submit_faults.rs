@@ -326,4 +326,37 @@ mod closes {
             .map(|done| (done.kind, done.op.to_user_data()));
         assert_eq!(got, Some((Kind::Msg, 7)));
     }
+
+    /// A receive got its buffer while the submission queue is full and the submit that would
+    /// make room is refused. It goes out later and does not end.
+    #[test]
+    fn a_waiting_receive_outlives_a_refused_submit() {
+        use std::io::Write;
+        let Ok(mut io) = Io::single_issuer(Storage::new(2, 1), 64) else {
+            return;
+        };
+        let (near, mut far) = UnixStream::pair().unwrap();
+        near.set_nonblocking(true).unwrap();
+        let fd = io.own(near.into());
+        let only = io.alloc().unwrap();
+        let recv = io.recv(fd, false).unwrap();
+        // All 32 submission entries and 16 of the 20 slots.
+        for _ in 0..16 {
+            let timer = io.timeout(Duration::from_secs(30)).unwrap();
+            assert!(io.cancel(timer));
+        }
+        far.write_all(b"hello").unwrap();
+        assert!(io.release(only));
+        refuse(Errno::AGAIN, 1);
+        let start = Instant::now();
+        let done = loop {
+            assert!(start.elapsed() < Duration::from_secs(2), "it never ended");
+            io.tick(Some(Duration::from_millis(5))).unwrap();
+            if let Some(done) = io.next_completion() {
+                break done;
+            }
+        };
+        assert_eq!(REFUSE.get().1, 0, "the refusal was not met");
+        assert_eq!((done.op, done.result), (recv, Ok(5)));
+    }
 }
