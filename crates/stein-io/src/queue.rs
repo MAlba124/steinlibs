@@ -1389,37 +1389,25 @@ impl Queue {
         if s.generation != key.generation() || !armed || s.cancel || close {
             return false;
         }
-        let asked = match &mut self.engine {
+        // Before `cancel_ready`, so a queued delivery ends when taken. See `rearm`.
+        let s = &mut self.slots[key.slot() as usize];
+        s.cancel = true;
+        match &mut self.engine {
             #[cfg(uring)]
             Engine::Uring(r) => {
-                let s = &mut self.slots[key.slot() as usize];
-                match s.behind {
+                if s.behind == Behind::Op {
                     // Never went out, a nop goes in its place.
-                    Behind::Op => {
-                        s.void = true;
-                        true
-                    }
-                    // In the chain it would wait behind it, or fail with it.
-                    _ if self.chain != Chain::Closed => {
-                        s.behind = Behind::Cancel;
-                        self.behind += 1;
-                        true
-                    }
-                    _ => r.cancel(key).is_ok(),
+                    s.void = true;
+                } else if self.chain != Chain::Closed || r.cancel(key).is_err() {
+                    // In the chain it would wait behind it, or fail with it. One the ring
+                    // has no room for waits as well.
+                    s.behind = Behind::Cancel;
+                    self.behind += 1;
                 }
             }
-            Engine::Ready(_) => {
-                // Before, so a queued delivery ends when taken. See `rearm`.
-                self.slots[key.slot() as usize].cancel = true;
-                self.cancel_ready(key.slot());
-                true
-            }
-        };
-        // Only once asked, so a failed push leaves the key cancellable.
-        if asked {
-            self.slots[key.slot() as usize].cancel = true;
+            Engine::Ready(_) => self.cancel_ready(key.slot()),
         }
-        asked
+        true
     }
 
     /// Submit without waiting, ending a [`Queue::link`] chain left open. The readiness
@@ -1804,7 +1792,7 @@ impl Queue {
         if self.backend() == Backend::Uring {
             while self.reap(&mut sink) > 0 && start.elapsed() < limit {}
         }
-        let mut uncancelled = self.live > 0 && self.cancel_all();
+        self.cancel_all();
         while self.live > 0 && start.elapsed() < limit {
             match self.tick(Some(Duration::from_millis(5))) {
                 Ok(()) => {}
@@ -1815,9 +1803,6 @@ impl Queue {
                 Err(_) => break,
             }
             while self.reap(&mut sink) > 0 {}
-            if uncancelled && self.live > 0 {
-                uncancelled = self.cancel_all();
-            }
         }
         self.draining = false;
         self.live == 0
@@ -1862,22 +1847,14 @@ impl Queue {
         self.abandon();
     }
 
-    fn cancel_all(&mut self) -> bool {
-        let mut remaining = false;
-        for slot_idx in 0..self.slots.len() as u32 {
-            let slot = &self.slots[slot_idx as usize];
-            let cancellable = matches!(slot.state, State::Flying | State::Queued)
-                && !slot.cancel
-                && !matches!(slot.op, Op::Close { .. });
-            if cancellable {
-                let key = Key::new(slot_idx, slot.generation);
-                if !self.cancel(key) {
-                    remaining = true;
-                }
-            }
+    fn cancel_all(&mut self) {
+        for slot_index in 0..self.slots.len() as u32 {
+            self.cancel(Key::new(
+                slot_index,
+                self.slots[slot_index as usize].generation,
+            ));
         }
         let _ = self.submit();
-        remaining
     }
 
     /// Free a slot and bump its generation.

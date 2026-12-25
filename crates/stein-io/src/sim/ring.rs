@@ -495,11 +495,6 @@ impl Kernel {
         } else {
             return queued;
         }
-        // Known, the driver forgets a cancel that finds the queue full and no memory.
-        let full = queued == self.ring(ring).entries;
-        if full && self.driver && self.mix.get(Knob::known) == 0 {
-            return queued;
-        }
         let mut cut = self.rng.below(queued as u32) as usize;
         if !self.strikes(Knob::cut_chain) {
             let sq = &self.ring(ring).sq;

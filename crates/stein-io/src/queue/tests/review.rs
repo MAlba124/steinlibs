@@ -207,10 +207,10 @@ fn a_ring_fd_the_ring_refuses_to_close_is_left_open() {
     drop(left);
 }
 
-/// Finding 7, a cancel whose push failed must not block the next one.
+/// Finding 7, a cancel whose push failed goes out with the next submit.
 #[cfg(uring)]
 #[test]
-fn a_failed_cancel_leaves_the_key_cancellable() {
+fn a_failed_cancel_goes_out_later() {
     struct Moved(Queue);
     // SAFETY: the test hands the queue to one thread at a time.
     unsafe impl Send for Moved {}
@@ -246,9 +246,12 @@ fn a_failed_cancel_leaves_the_key_cancellable() {
     .join()
     .expect("thread");
     let mut q = moved.0;
-    assert!(!asked, "the cancel reached a ring it cannot submit to");
-    q.submit().expect("submit");
-    assert!(q.cancel(key), "a failed cancel blocked the next");
+    assert!(asked);
+    assert!(!q.cancel(key), "asked twice");
+    assert!(
+        q.pop().is_none(),
+        "the cancel reached a ring it cannot submit to"
+    );
     let c = wait(&mut q, 9, &mut Vec::new());
     assert_eq!(c.result(), Err(Errno::CANCELED));
 }

@@ -167,3 +167,62 @@ fn a_drain_that_is_always_refused_ends_at_its_limit() {
     assert!(enters < 400, "{enters} enters in {limit:?}");
     assert!(queue.quiesce(Duration::from_secs(2)));
 }
+
+/// The submission queue is full and the submit that would make room is refused, so the
+/// cancel has no entry yet. It goes out with a later submit.
+#[test]
+fn a_cancel_without_room_is_kept_for_the_next_submit() {
+    for errno in PRESSURE {
+        let Some(mut queue) = ring() else { return };
+        let after = Duration::from_secs(30);
+        let sleeper = queue.push(Op::Timeout { after }, 1).unwrap();
+        queue.submit().unwrap();
+        let nops: Vec<_> = (2..9)
+            .map(|user| queue.push(Op::Nop, user).unwrap())
+            .collect();
+        assert!(queue.cancel(nops[0]));
+        refuse(errno, 1);
+        assert!(queue.cancel(sleeper), "{errno:?}");
+        assert_eq!(REFUSE.get().1, 0, "{errno:?} was not met");
+        assert!(!queue.cancel(sleeper), "asked twice");
+        let (mut ended, start) = (None, Instant::now());
+        while ended.is_none() && start.elapsed() < Duration::from_secs(2) {
+            queue.tick(Some(Duration::from_millis(5))).unwrap();
+            while let Some(done) = queue.pop() {
+                ended = ended.or((done.user == 1).then_some(done.res));
+            }
+        }
+        assert_eq!(ended, Some(-libc::ECANCELED), "{errno:?}");
+    }
+}
+
+/// A close cancels the receive on its connection. With that cancel lost the receive keeps
+/// the file, and the peer never sees the end.
+#[cfg(feature = "driver")]
+#[test]
+fn a_close_without_room_still_ends_the_connection() {
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+    use stein_io::{Io, Storage};
+    let Ok(mut io) = Io::single_issuer(Storage::new(2, 4), 64) else {
+        return;
+    };
+    let (near, mut far) = UnixStream::pair().unwrap();
+    near.set_nonblocking(true).unwrap();
+    let fd = io.own(near.into());
+    io.recv(fd, false).unwrap();
+    io.flush().unwrap();
+    // 20 queue slots, so 32 submission entries, all taken by timeouts and their cancels.
+    for _ in 0..16 {
+        let timer = io.timeout(Duration::from_secs(30)).unwrap();
+        assert!(io.cancel(timer));
+    }
+    refuse(Errno::AGAIN, 1);
+    assert!(io.close(fd));
+    assert_eq!(REFUSE.get().1, 0, "the refusal was not met");
+    for _ in 0..20 {
+        io.tick(Some(Duration::from_millis(5))).unwrap();
+    }
+    far.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    assert_eq!(far.read(&mut [0; 8]).unwrap(), 0, "the peer sees the end");
+}
