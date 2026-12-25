@@ -137,8 +137,10 @@ impl Pool {
     }
 
     /// Run `f(worker, task)` for every task index, in parallel, returning
-    /// when all of them have. `worker` is unique among concurrently running
-    /// calls and below [`Pool::lanes`]; the caller runs as worker 0.
+    /// when all of them have. `worker` is unique among the concurrent calls of one
+    /// run and below [`Pool::lanes`]; the caller runs as worker 0. A run that finds
+    /// the pool busy, from a second thread or a task, goes inline as worker 0 beside
+    /// the first, so scratch sized by lanes is not to be shared between runs.
     ///
     /// A panicking task does not tear the pool down: the run completes and
     /// the panic resumes on the caller.

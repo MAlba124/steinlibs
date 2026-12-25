@@ -90,8 +90,8 @@ fn a_panic_leaves_the_other_tasks_done_on_any_pool() {
     }
 }
 
-/// [`Pool::run`] says `worker` is unique among calls that run at once, and callers size
-/// scratch by it. A second caller gets worker 0 beside the first one's.
+/// Callers size scratch by [`Pool::lanes`]. A second caller gets worker 0 beside the first
+/// one's.
 #[test]
 #[ignore = "fails, two callers at once are both worker 0"]
 fn two_callers_never_share_a_worker_index() {
