@@ -1588,6 +1588,8 @@ mod review4;
 mod review5;
 mod review6;
 mod ring_alignment;
+#[cfg(target_os = "linux")]
+mod splice_race;
 mod stat_id;
 mod stream_offset;
 mod timer_arm;

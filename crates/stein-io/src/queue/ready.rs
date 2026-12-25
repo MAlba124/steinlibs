@@ -38,6 +38,9 @@ macro_rules! seen {
 /// Events per wait. The rest come on the next.
 pub(super) const EVENTS: usize = 64;
 
+/// Tries of one splice whose ends both look ready after an `EAGAIN`.
+const SPLICE_TRIES: u32 = 4;
+
 /// One descriptor's readiness from a wait. A broken descriptor is both.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Event {
@@ -777,8 +780,7 @@ impl Queue {
             Op::Splice { from, at, to, len } => {
                 // A source at an offset is a file, which never waits.
                 let src = if at == POSITION { raw(from) } else { -1 };
-                let r = sys::unblocked([src, raw(to)], || os::splice(raw(from), at, raw(to), len));
-                self.spliced(r, raw(to))
+                self.splice(raw(from), at, raw(to), len, src)
             }
             Op::RecvMsgMulti {
                 fd,
@@ -811,12 +813,23 @@ impl Queue {
         }
     }
 
-    /// A splice's try. `EAGAIN` with room at `to` means the source is empty.
-    fn spliced(&self, r: i32, to: RawFd) -> Try {
-        if r == -Errno::AGAIN.raw_os_error() && sys::poll(to, libc::POLLOUT as u32) != 0 {
-            return Try::Done(r, 0);
+    /// A splice's try. `EAGAIN` with room at `to` means the source is empty, unless `to`
+    /// drained after the call, so it is made again while both are ready.
+    fn splice(&self, from: RawFd, at: u64, to: RawFd, len: u32, src: RawFd) -> Try {
+        let mut tries = 0;
+        loop {
+            let r = sys::unblocked([src, to], || os::splice(from, at, to, len));
+            if r != -Errno::AGAIN.raw_os_error() {
+                return Try::Done(r, 0);
+            }
+            if sys::poll(to, libc::POLLOUT as u32) == 0 {
+                return Try::Again;
+            }
+            tries += 1;
+            if tries == SPLICE_TRIES || sys::poll(from, libc::POLLIN as u32) == 0 {
+                return Try::Done(r, 0);
+            }
         }
-        once(r)
     }
 
     /// A read or write at the position that never blocks the loop. A regular file, which
