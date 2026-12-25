@@ -1172,8 +1172,13 @@ impl Turn {
     }
 
     fn far_settles(&mut self) -> Result<(), Broken> {
-        for _ in 0..8 {
+        // A small completion queue hands over a few a look, so go on while any come.
+        let left = |turns: &Self| turns.far.iter().map(|far| far.posted.len()).sum::<usize>();
+        let mut idle = 0;
+        while idle < 8 {
+            let before = left(self);
             self.far_looks(Duration::ZERO)?;
+            idle = if left(self) < before { 0 } else { idle + 1 };
         }
         let lost = |posted: &&Posted| !posted.dropped;
         let posting = self.flights.iter().any(|flight| flight.kind == Knob::d_far);
