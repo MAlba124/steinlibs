@@ -249,10 +249,26 @@ fn await_job(shared: &Shared, seen: u64) -> Option<(Job, u64)> {
     }
 }
 
-/// A plain loop, for the cases parallelism cannot serve.
+/// A plain loop, for the cases parallelism cannot serve. A panic lets the other tasks run
+/// first here too. The first one resumes.
 fn inline(tasks: usize, f: &(dyn Fn(usize, usize) + Sync)) {
-    for i in 0..tasks {
-        f(0, i);
+    let (mut next, mut first) = (0, None);
+    while next < tasks {
+        // One catch for all up to a panic, so a loop without one costs no more.
+        let ran = catch_unwind(AssertUnwindSafe(|| {
+            while next < tasks {
+                next += 1;
+                f(0, next - 1);
+            }
+        }));
+        match ran {
+            Ok(()) => {}
+            Err(payload) if first.is_none() => first = Some(payload),
+            Err(payload) => discard(payload),
+        }
+    }
+    if let Some(payload) = first {
+        resume_unwind(payload);
     }
 }
 

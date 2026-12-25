@@ -1,5 +1,5 @@
-//! Faults found and not fixed yet, each test fails until its fault is.
-//! `cargo test -p stein-jobs open_faults -- --ignored`.
+//! Faults the pool had. The ignored one is still there, see [`Pool::run`].
+//! `cargo test -p stein-jobs faults -- --ignored`.
 
 use super::*;
 use std::sync::atomic::AtomicBool;
@@ -75,7 +75,6 @@ fn a_payload_that_panics_on_a_worker_does_not_hang_the_caller() {
 /// [`Pool::run`] says a run with a panicking task completes. One that runs inline, on a
 /// single lane, for a nested call or beside another caller, stops at the panic.
 #[test]
-#[ignore = "fails, an inline run stops at its first panic"]
 fn a_panic_leaves_the_other_tasks_done_on_any_pool() {
     for lanes in [2, 1] {
         let pool = Pool::new(lanes);

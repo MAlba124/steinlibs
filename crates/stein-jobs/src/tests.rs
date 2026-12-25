@@ -4,7 +4,7 @@ use super::*;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-mod open_faults;
+mod faults;
 
 #[test]
 fn every_task_runs_exactly_once() {
