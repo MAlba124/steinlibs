@@ -65,7 +65,7 @@ impl Io {
         let (id, bid) = self.insert_path(Op::new(Kind::Open, dir), bid)?;
         let path = self.buffer(bid, 0, path.len() as u32 + 1);
         let flags = flags | O_CLOEXEC;
-        self.submit(
+        self.submit_late(
             id,
             queue::Op::Open {
                 dir,
@@ -103,7 +103,7 @@ impl Io {
         let (id, bid) = self.insert_path(Op::new(Kind::Open2, dir), bid)?;
         let path = self.buffer(bid, 0, path.len() as u32 + 1);
         let flags = flags | O_CLOEXEC;
-        self.submit(
+        self.submit_late(
             id,
             queue::Op::Open2 {
                 dir,
@@ -259,7 +259,7 @@ impl Io {
         let bid = self.bufs.take().map_err(|_| IoError::BuffersFull)?;
         let (id, bid) = self.insert_path(Op::new(Kind::Stat, fd), bid)?;
         let out = self.buffer(bid, 0, STATX_ROOM);
-        self.submit(
+        self.submit_late(
             id,
             queue::Op::Statx {
                 dir: fd,
@@ -524,7 +524,7 @@ impl Io {
         let (id, bid) = self.insert_path(op, bid)?;
         let a = self.buffer(bid, 0, second as u32);
         let b = self.buffer(bid, second as u32, to.len() as u32 + 1);
-        self.submit(
+        self.submit_late(
             id,
             queue::Op::Rename {
                 from_dir,
@@ -545,7 +545,7 @@ impl Io {
         let bid = self.path_buf(path, 0)?;
         let (id, bid) = self.insert_path(Op::new(Kind::Unlink, dir), bid)?;
         let path = self.buffer(bid, 0, path.len() as u32 + 1);
-        self.submit(
+        self.submit_late(
             id,
             queue::Op::Unlink {
                 dir,
@@ -566,7 +566,7 @@ impl Io {
         let bid = self.path_buf(path, 0)?;
         let (id, bid) = self.insert_path(Op::new(Kind::Mkdir, dir), bid)?;
         let path = self.buffer(bid, 0, path.len() as u32 + 1);
-        self.submit(id, queue::Op::Mkdir { dir, path, mode })?;
+        self.submit_late(id, queue::Op::Mkdir { dir, path, mode })?;
         Ok(id)
     }
 

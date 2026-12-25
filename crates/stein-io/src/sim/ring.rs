@@ -299,19 +299,6 @@ impl Request {
             code::CLOSE,
         ])
     }
-
-    /// Its descriptor is the directory of a path.
-    fn on_path(&self) -> bool {
-        self.is(&[
-            code::OPENAT,
-            code::OPENAT2,
-            code::STATX,
-            code::RENAMEAT,
-            code::UNLINKAT,
-            code::MKDIRAT,
-        ])
-    }
-
     /// Descriptor numbers it has still to look up, a path's directory too.
     fn numbers(&self) -> [i32; 2] {
         let none = -1;
@@ -586,7 +573,7 @@ impl Kernel {
             self.saw("punted");
             return self.punt(ring, at);
         }
-        let mut outcome = match self.look_up(ring, at) {
+        let mut outcome = match self.look_up(ring, at, worker) {
             Ok(()) => self.perform(ring, at, worker),
             Err(errno) => Outcome::Done(errno),
         };
@@ -731,9 +718,13 @@ impl Kernel {
         };
     }
 
-    /// Look the number up, which happens when a request is issued and not before.
-    fn look_up(&mut self, ring: u32, at: usize) -> Result<(), i32> {
+    /// Look the number up, which happens when a request is issued and not before. For a splice
+    /// that is in the worker, both ends (seen on 7.3).
+    fn look_up(&mut self, ring: u32, at: usize, worker: bool) -> Result<(), i32> {
         let request = self.request(ring, at);
+        if request.is(&[code::SPLICE]) && !worker {
+            return Ok(());
+        }
         if request.desc != NONE || !request.needs_file() {
             return Ok(());
         }
@@ -1268,12 +1259,11 @@ impl Kernel {
                     return Some(format!("a queued {}", name_of(entry.opcode)));
                 }
             }
-            // Known, an entry on a path looks its directory up in a worker, and a drop that
-            // did not drain closes numbers of a ring a mailbox keeps alive.
+            // Known, a drop that did not drain closes numbers of a ring a mailbox keeps alive.
             let known = self.mix.get(Knob::known) > 0;
             let late = |request: &&Request| {
                 let excused = self.dropping && !self.parked.contains(&fd);
-                request.numbers().contains(&fd) && (known || !(request.on_path() || excused))
+                request.numbers().contains(&fd) && (known || !excused)
             };
             if let Some(request) = ring.requests.iter().find(late) {
                 let name = name_of(request.entry.opcode);

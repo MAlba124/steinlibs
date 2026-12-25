@@ -803,7 +803,7 @@ impl Io {
         op.aux = from as u32;
         op.len = len;
         let id = self.insert(op)?;
-        self.submit(
+        self.submit_late(
             id,
             queue::Op::Splice {
                 from: raw(from),

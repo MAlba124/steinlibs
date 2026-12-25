@@ -53,10 +53,12 @@ impl Storage {
     }
 }
 
-/// Live and chained op counts for a single descriptor number.
+/// Op counts for a single descriptor number.
 #[derive(Clone, Copy, Default)]
 struct FdCounts {
     live: u32,
+    /// Ops that look the number up some time after the submit, members of a chain and what
+    /// [`Io::submit_late`] takes. Cancelled ones too.
     chained: u32,
 }
 
@@ -110,7 +112,7 @@ pub struct Io {
     drain: Duration,
     /// Harvest scratch, kept so a harvest writes no fresh array.
     scratch: Box<[Cqe]>,
-    /// Closes waiting until no chained op names their descriptor, and whether it is
+    /// Closes waiting until no op may look their descriptor up, and whether it is
     /// a ring [`Peer`], which the ring refuses to close, so it drops here when let go.
     parked: Vec<(RawFd, OwnedFd, bool)>,
 }
@@ -416,9 +418,9 @@ impl Io {
     /// On a ring the close goes in the next batch, silently, and is never cancelled, always
     /// on a [`Io::single_issuer`] one and else while pushed entries wait to be submitted, so
     /// those find the file and not the number reused. One behind an [`Io::chain`] runs once
-    /// the chain ends, failed or not. While an op that joined a chain names `fd`, cancelled
-    /// or not, the close waits for its last completion, as it may look the number up only
-    /// when it starts. A ring [`Peer`] closes here, at once or once such an op ended, as the
+    /// the chain ends, failed or not. While an op that joined a chain names `fd`, or one on a
+    /// path or a splice, cancelled or not, the close waits for its last completion, as it may
+    /// look the number up only when it starts. A ring [`Peer`] closes here, at once or once such an op ended, as the
     /// ring refuses to close an `io_uring` descriptor. So would one handed to [`Io::own`], which then leaks, so close
     /// those yourself.
     pub fn close(&mut self, fd: RawFd) -> bool {
@@ -811,6 +813,13 @@ impl Io {
         self.push_op(id, op, false)
     }
 
+    /// [`Io::submit`] of an op whose descriptors a ring worker looks up, a path's directory
+    /// and both ends of a splice. A close of them waits for its last completion.
+    fn submit_late(&mut self, id: OpId, op: queue::Op) -> Result<(), IoError> {
+        let late = self.q.backend() == Backend::Uring;
+        self.push_as(id, op, false, late)
+    }
+
     /// [`Io::submit`] on the driver's own behalf, a re-arm or the rest of a short write,
     /// which never joins a caller's [`Io::chain`], see [`Queue::push_apart`].
     fn resubmit(&mut self, id: OpId, op: queue::Op) -> Result<(), IoError> {
@@ -818,7 +827,12 @@ impl Io {
     }
 
     fn push_op(&mut self, id: OpId, op: queue::Op, own: bool) -> Result<(), IoError> {
-        let chained = !own && self.q.in_chain();
+        let late = !own && self.q.in_chain();
+        self.push_as(id, op, own, late)
+    }
+
+    /// `late` for an op that may look its descriptors up some time after the submit.
+    fn push_as(&mut self, id: OpId, op: queue::Op, own: bool, late: bool) -> Result<(), IoError> {
         let user = id.to_user_data();
         let pushed = if own {
             self.q.push_apart(op, user)
@@ -827,7 +841,7 @@ impl Io {
         };
         match pushed {
             Ok(key) => {
-                self.submitted(id, key, chained);
+                self.submitted(id, key, late);
                 Ok(())
             }
             Err(err) => {
