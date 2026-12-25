@@ -1725,7 +1725,7 @@ impl Turn {
         {
             return Err(broken(format!("a stat gave {error} for an open's {cause}")));
         }
-        if flight.kind == Knob::d_recv_into && Ledger::forgot_part(self.ring, errno) {
+        if flight.kind == Knob::d_recv_into && errno == libc::ENOMEM {
             self.ledger.dropped_receive(flight.object);
         }
         let of_kind: &[i32] = match flight.kind {

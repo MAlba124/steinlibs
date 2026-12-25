@@ -331,7 +331,9 @@ pub enum Op {
         /// Where the datagram lands, cut to its length.
         mem: Mem,
     },
-    /// Fill all of `mem` from a stream, or up to its end. One completion.
+    /// Fill all of `mem` from a stream, or up to its end. One completion. A cancel tells
+    /// how much landed. `epoll` that cannot watch the socket, for want of memory say, does
+    /// not. It fails with that error, and the stream has lost its place.
     RecvAll {
         /// The socket.
         fd: Fd,

@@ -349,7 +349,7 @@ impl Queue {
                 seen!("forget, a delivery is not taken" if self.slots[i as usize].state == State::Queued);
                 seen!("forget, a part had moved" if self.slots[i as usize].progress > 0);
                 seen!("forget, a retry was due" if self.slots[i as usize].on_retry);
-                self.end(i, -Errno::CANCELED.raw_os_error());
+                self.end(i);
             }
         }
         if let Some(p) = self.poller() {
@@ -364,10 +364,20 @@ impl Queue {
         self.watches.get(fd as usize).is_some_and(|w| w.added)
     }
 
+    /// End a waiter no list holds. Bytes a half done receive or send moved are gone from
+    /// the stream, so it ends with their count, as on the ring.
+    fn ends_short(&mut self, i: u32) {
+        let res = match self.slots[i as usize].progress {
+            0 => -Errno::CANCELED.raw_os_error(),
+            moved => moved as i32,
+        };
+        self.finish(i, res, 0, true);
+    }
+
     /// End an op that may still have a delivery queued.
-    fn end(&mut self, i: u32, res: i32) {
+    fn end(&mut self, i: u32) {
         match self.slots[i as usize].state {
-            State::Flying => self.finish(i, res, 0, true),
+            State::Flying => self.ends_short(i),
             // Ends when the queued delivery is taken.
             State::Queued => self.slots[i as usize].cancel = true,
             _ => {}
@@ -413,13 +423,7 @@ impl Queue {
                 seen!("cancel, others wait behind" if self.slots[slot_idx as usize].wait_next != NONE);
                 // `finish` takes it off the retry list too.
                 self.unlink(slot_idx);
-                // Bytes a half done receive or send moved are gone from the stream, so it
-                // ends with their count, as on the ring.
-                let res = match self.slots[slot_idx as usize].progress {
-                    0 => -Errno::CANCELED.raw_os_error(),
-                    moved => moved as i32,
-                };
-                self.finish(slot_idx, res, 0, true);
+                self.ends_short(slot_idx);
             }
             // A delivery is queued. `rearm` ends it.
             _ => {

@@ -42,8 +42,6 @@ struct Flight {
     chain: u32,
     /// Every event a repeating poll has told of.
     told: u32,
-    /// Its number was closed under it, which `forget` tells the queue.
-    forgotten: bool,
 }
 
 /// The program and its model.
@@ -537,7 +535,7 @@ impl Flow {
         // SAFETY: the program's own number, not used after.
         drop(unsafe { OwnedFd::from_raw_fd(fd) });
         for flight in self.flights.iter_mut().filter(|flight| flight.fd == fd) {
-            (flight.cancelled, flight.forgotten) = (true, true);
+            flight.cancelled = true;
             super::tally("a number is closed under a waiting operation");
         }
         self.queue.forget(fd);
@@ -631,7 +629,6 @@ impl Flow {
             multi: multi(kind),
             chain,
             told: 0,
-            forgotten: false,
         });
     }
 
@@ -1196,8 +1193,6 @@ impl Flow {
             self.buffer_back(flight, cqe, bid as usize)?;
             return Ok(());
         }
-        // Known, a close under an operation loses what it moved.
-        let forgot = flight.forgotten && !super::known();
         // Bytes of a splice are not the program's, so what follows them is not checked.
         if flight.kind == Knob::q_splice_pipe {
             kernel(|kernel| {
@@ -1209,7 +1204,8 @@ impl Flow {
             flight.kind,
             Knob::q_send | Knob::q_send_msg | Knob::q_write_stream
         ) {
-            let sent = match forgot || Ledger::forgot_part(self.ring, -cqe.res) {
+            // A linked one that got no watch does not tell what it sent.
+            let sent = match cqe.res == -libc::ENOMEM {
                 true => Sent::Perhaps,
                 false => Sent::Exactly(cqe.res.max(0) as u32),
             };
@@ -1217,8 +1213,7 @@ impl Flow {
             kernel(|kernel| self.ledger.sent(kernel, object, serial, len, sent));
         }
         if cqe.res < 0 {
-            let forgot = forgot || Ledger::forgot_part(self.ring, -cqe.res);
-            if flight.kind == Knob::q_recv_all && forgot {
+            if flight.kind == Knob::q_recv_all && cqe.res == -libc::ENOMEM {
                 self.ledger.dropped_receive(object);
             }
             return match self.may_fail(flight, -cqe.res) {

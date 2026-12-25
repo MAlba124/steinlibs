@@ -1578,6 +1578,7 @@ mod lazy;
 mod long_wait;
 mod nowait;
 mod open2;
+mod part_moved;
 mod poll_edges;
 mod quiesce_unread;
 mod review;

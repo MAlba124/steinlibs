@@ -146,12 +146,6 @@ impl Ledger {
         }
     }
 
-    /// Known, a readiness operation that moved a part of its bytes and then gets no watch
-    /// fails without telling of them. True when that may be what this error is.
-    pub(super) fn forgot_part(ring: bool, errno: i32) -> bool {
-        !ring && errno == libc::ENOMEM && !super::known()
-    }
-
     /// A receive on it was dropped, with whatever it had taken.
     pub(super) fn dropped_receive(&mut self, object: Object) {
         match object {
