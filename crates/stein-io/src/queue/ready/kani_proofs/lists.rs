@@ -240,7 +240,7 @@ fn any_slot(place: Place, on_retry: bool) -> Slot {
         Stand::Gone if kani::any() => (State::Free, false),
         Stand::Gone => (State::Done, kani::any()),
     };
-    assert!(!on_retry || place.kind.retries());
+    assert!(!on_retry || place.kind.side != Wait::Poll);
     kani::assume(!on_retry || place.stand == Stand::Waits || queued);
     slot.on_retry = on_retry;
     slot
@@ -510,7 +510,7 @@ fn check(queue: &Queue, named: usize, before: &Before, forgot: Option<usize>) ->
             && (was_forgotten || forgot == Some(kind.fd));
         assert!((wait[slot_idx] != NONE) == (slot.live() && !forgotten));
         assert!((retry[slot_idx] != NONE) == slot.on_retry);
-        assert!(!slot.on_retry || (slot.live() && kind.retries()));
+        assert!(!slot.on_retry || (slot.live() && kind.side != Wait::Poll));
         assert!((done[slot_idx] != NONE) == slot.finished());
         assert!(slot.state != State::Flying || !slot.cancel);
         assert!(slot.state != State::Queued || kind.multi);
@@ -950,17 +950,58 @@ fn ready_a_retry_leaves_the_other_waiters() {
     );
 }
 
+#[kani::proof]
+#[kani::unwind(5)]
+#[kani::stub(Queue::attempt, attempt_any)]
+fn ready_a_retry_that_ends_the_first_owes_the_next_a_try() {
+    let (before, after, tries) = retry_all(at([READS, READ, READ]).retry(SLOT_ORDER, 1));
+    kani::cover!(
+        tries == 1 && after.retry[1] == 0 && after.retry[2] == NONE,
+        "the receive behind it is next"
+    );
+    kani::cover!(
+        before.slots[0].state == State::Flying && after.retry[1] == NONE,
+        "it goes on, so nobody is owed one"
+    );
+}
+
+/// The first of a wait list is tried after the last of those before it ended, or stands on
+/// the retry list for that. Nothing else stands there.
+fn owed_a_try(before: &Before, after: &After, first: usize) {
+    let now = &after.slots[first];
+    if after.wait[first] != 0 || before.kinds[first].side == Wait::Poll {
+        assert!(!now.on_retry);
+        return;
+    }
+    let (mut slot_idx, mut last_end) = (0, 0);
+    while slot_idx < SLOTS {
+        let ahead = before.waits[slot_idx]
+            && before.kinds[slot_idx].fd == before.kinds[first].fd
+            && before.kinds[slot_idx].side == before.kinds[first].side
+            && before.wait_rank[slot_idx] < before.wait_rank[first];
+        if ahead {
+            // It is gone, as this one is first.
+            assert!(after.slots[slot_idx].state == State::Done);
+            last_end = last_end.max(tried_at(after.slots[slot_idx].user));
+        }
+        slot_idx += 1;
+    }
+    let tried = tried_at(now.user);
+    let owed = last_end > tried;
+    // With a delivery not taken it may have dropped off, taking that puts it back.
+    assert!(now.on_retry == owed || (owed && now.state == State::Queued));
+}
+
 fn retry_all(layout: Layout) -> (Before, After, u64) {
     queue_in_any_state!(queue, before, layout, SLOT_ORDER);
     queue.run_retries();
 
-    assert!(queue.retry.is_empty());
     let after = check(&queue, FDS, &before, None);
     let (mut slot_idx, mut tries) = (0, 0);
     while slot_idx < SLOTS {
         let (now, was) = (&after.slots[slot_idx], &before.slots[slot_idx]);
         assert!((now.user != 0) == (was.on_retry && was.state == State::Flying));
-        assert!(!now.on_retry);
+        owed_a_try(&before, &after, slot_idx);
         if now.user == 0 {
             assert!(now.state == was.state && now.res == was.res && now.cancel == was.cancel);
         } else {
