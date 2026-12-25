@@ -644,8 +644,12 @@ impl Kernel {
         );
         if looks && self.descs[desc as usize].nonblock {
             self.saw("worker eagain");
-            // Known, see SIM.md. Without it such a member waits as any other.
-            match self.mix.get(Knob::known) > 0 {
+            // Known for a stream write, and for a stream read at an offset it ignores.
+            // Without the knob it waits as any other.
+            let entry = self.request(ring, at).entry;
+            let known = entry.opcode == code::WRITE
+                || (entry.opcode == code::READ && !matches!(entry.off, 0 | u64::MAX));
+            match !known || self.mix.get(Knob::known) > 0 {
                 true => self.end(ring, at, -libc::EAGAIN, 0, true),
                 false => self.request(ring, at).stage = Stage::Armed(events),
             }

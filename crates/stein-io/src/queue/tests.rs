@@ -1592,5 +1592,6 @@ mod stat_id;
 mod stream_offset;
 mod timer_arm;
 mod watch_table;
+mod worker_member;
 #[cfg(uring)]
 mod zero_tick;

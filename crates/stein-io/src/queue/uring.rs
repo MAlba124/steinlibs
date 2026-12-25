@@ -573,6 +573,21 @@ fn punted(op: &Op) -> bool {
     matches!(*op, Op::Read { at, .. } if at != super::POSITION)
 }
 
+/// Whether a worker that takes `op` over from the member before it calls it as a blocking
+/// one, which a non blocking descriptor answers with `EAGAIN`. With `IOSQE_ASYNC` of its own
+/// it polls first, see `io_wq_submit_work`. A stream reads at zero as at its position.
+#[inline]
+pub(super) fn polls_if_punted(op: &Op) -> bool {
+    matches!(
+        *op,
+        Op::Accept { .. }
+            | Op::Read {
+                at: 0 | super::POSITION,
+                ..
+            }
+    )
+}
+
 /// The entry for `op` tagged `key`, with `flags` and read `rw_flags`. Headers the kernel reads
 /// go into the slot's side. Inlined so the entry is built in place once and written to the ring.
 #[inline]

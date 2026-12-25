@@ -1159,6 +1159,11 @@ impl Queue {
             #[cfg(uring)]
             Engine::Uring(r) => {
                 let sent = if after { &Op::Nop } else { &op };
+                let mode = if linked && mode == PushMode::Normal && uring::polls_if_punted(sent) {
+                    PushMode::Punted
+                } else {
+                    mode
+                };
                 // SAFETY: as above, slot `i` was free.
                 let pushed = r.push(sent, unsafe { &mut *side }, key, link, mode);
                 if pushed.is_ok() && !apart {
@@ -1344,7 +1349,9 @@ impl Queue {
     /// left open with a nop and drop a pending link. Cancels and [`Queue::push_apart`]
     /// entries never join it, they wait until it ends. A linked [`Op::Send`] waits for all
     /// its bytes, so on a stream the next send cannot start before its rest, and a short
-    /// one fails the link. `epoll` runs in push order and chains nothing, there a linked
+    /// one fails the link. An accept, or a read at zero or [`POSITION`], behind a member goes
+    /// to a worker as with [`Queue::push_punted`], where it waits for a non blocking stream.
+    /// A write to one that is full may fail with `EAGAIN` there. `epoll` runs in push order and chains nothing, there a linked
     /// send only goes whole.
     ///
     /// On the ring a chain reaches the kernel in one submit, as the kernel ends a chain at
