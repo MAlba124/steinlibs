@@ -292,6 +292,8 @@ impl Queue {
         Ok(())
     }
 
+    /// Take `i` off its wait list. The next in line gets a try, as `i` may leave data
+    /// behind and their edge is spent.
     fn unlink(&mut self, i: u32) {
         let (fd, on) = side_of(&self.slots[i as usize].op);
         let Fd::Raw(fd) = fd else { return };
@@ -305,7 +307,11 @@ impl Queue {
             at = self.slots[at as usize].wait_next;
         }
         if at == i {
+            let next = self.slots[i as usize].wait_next;
             self.unlink_after(fd, on, prev, i);
+            if next != NONE && prev == NONE && on != Wait::Poll {
+                self.retry_later(next);
+            }
         }
     }
 
@@ -485,8 +491,16 @@ impl Queue {
             self.finish(i, -Errno::CANCELED.raw_os_error(), 0, true);
             return;
         }
-        // Multishot poll reports edges, as on the ring. A slot is on the list at most once.
-        if matches!(s.op, Op::Poll { .. }) || s.on_retry {
+        // Multishot poll reports edges, as on the ring.
+        if !matches!(s.op, Op::Poll { .. }) {
+            self.retry_later(i);
+        }
+    }
+
+    /// Put `i` on the retry list, where a slot is at most once.
+    fn retry_later(&mut self, i: u32) {
+        let s = &mut self.slots[i as usize];
+        if s.on_retry {
             return;
         }
         (s.on_retry, s.retry_next) = (true, NONE);
