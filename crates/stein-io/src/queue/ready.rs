@@ -49,8 +49,11 @@ pub(super) struct Event {
     pub(super) write: bool,
     /// `POLL*` bits for the polls that the wait may have taken from the file, as one that
     /// tells each priority event once does.
-    pub(super) told: u32,
+    pub(super) told: u16,
 }
+
+// Every wait blanks an array of them, so they stay a word each.
+const _: () = assert!(size_of::<Event>() == 8);
 
 impl Event {
     pub(super) const EMPTY: Event = Event {
@@ -605,7 +608,7 @@ impl Queue {
             if e.write {
                 self.run(e.fd, Wait::Write, 0);
             }
-            self.run(e.fd, Wait::Poll, e.told);
+            self.run(e.fd, Wait::Poll, e.told.into());
         }
         self.fire_timers(timer);
         Ok(())

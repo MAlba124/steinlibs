@@ -195,7 +195,7 @@ impl Poll {
                 read: broken || flags.intersects(read),
                 write: broken || flags.contains(epoll::EventFlags::OUT),
                 told: match flags.contains(epoll::EventFlags::PRI) {
-                    true => (flags & once).bits(),
+                    true => (flags & once).bits() as u16,
                     false => 0,
                 },
             };

@@ -509,6 +509,8 @@ impl Io {
     }
 
     /// Decrement chained-fd counters for an ended op and run any parked closes it held up.
+    /// Out of line, as most ops have none and end through [`Io::let_go`] (measured).
+    #[inline(never)]
     fn release_chained(&mut self, fds: [RawFd; 2]) {
         let mut cleared = false;
         for fd in fds {
