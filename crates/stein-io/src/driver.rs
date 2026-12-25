@@ -603,9 +603,10 @@ impl Io {
 
     /// Submit queued work without waiting.
     /// Required before waiting on [`Io::as_fd`] yourself, or the wait hangs on unsubmitted work
-    /// or, on a readiness backend, on completions the queue already holds.
+    /// or, on a readiness backend, on completions the queue already holds. Arms receives
+    /// that waited for a buffer, as [`Io::tick`] does.
     pub fn flush(&mut self) -> Result<(), IoError> {
-        self.retry_own_rearms();
+        self.retry_rearms();
         let stuck = !self.parked.is_empty() && self.close_parked();
         self.q.submit()?;
         if stuck {

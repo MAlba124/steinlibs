@@ -94,3 +94,47 @@ fn a_signalled_flush_keeps_the_timer_and_goes_quiet_again() {
         assert_eq!(embedded(&mut io, "a timer").op, timer, "{back:?}");
     }
 }
+
+/// A receive that found no buffer goes on once one is back, with no tick in between.
+#[test]
+fn a_receive_that_waited_for_a_buffer_reaches_the_descriptor() {
+    use std::io::Write as _;
+    for back in backends() {
+        for repeating in [false, true] {
+            driver!(io, back, ops = 4, bufs = 4, size = 64);
+            let (near, mut far) = UnixStream::pair().expect("pair");
+            near.set_nonblocking(true).expect("nonblocking");
+            let fd = io.own(near.into());
+            let mut held = Vec::new();
+            if repeating {
+                io.recv(fd, true).expect("recv");
+                // One message a buffer until all are held.
+                let most = match io.provided_buffers() {
+                    0 => 4,
+                    provided => provided,
+                };
+                for _ in 0..most {
+                    far.write_all(b"x").expect("write");
+                    held.push(embedded(&mut io, "bytes").buf.expect("buffer"));
+                }
+            }
+            let taken: Vec<BufId> = core::iter::from_fn(|| io.alloc().ok()).collect();
+            if !repeating {
+                io.recv(fd, false).expect("recv");
+            }
+            far.write_all(b"hello").expect("write");
+            for _ in 0..3 {
+                io.tick(Some(Duration::from_millis(1))).expect("tick");
+                assert!(io.next_completion().is_none(), "{back:?} had no buffer");
+            }
+            for buf in held {
+                io.release(buf);
+            }
+            for buf in taken {
+                io.release(buf);
+            }
+            let done = embedded(&mut io, "a waiting receive");
+            assert_eq!((done.kind, done.result), (Kind::Recv, Ok(5)), "{back:?}");
+        }
+    }
+}

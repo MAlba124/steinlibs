@@ -530,10 +530,6 @@ impl Turn {
     }
 
     fn sleep_on_fd(&mut self) -> Result<(), Broken> {
-        // Known, a flush does not arm a receive that waited for a buffer.
-        if !super::known() && self.io.rearms() {
-            return Ok(());
-        }
         if !self.ring {
             let running = |flight: &&Flight| {
                 flight.kind == Knob::d_timeout && !flight.stopped && !self.ended(flight)
@@ -588,15 +584,6 @@ impl Turn {
     /// tick only once the descriptor is readable, as [`Io::as_fd`] says.
     fn embedded_turn(&mut self, limit: Duration) -> Result<(), Broken> {
         self.feel_pressure();
-        // Known, a flush arms no receive that waited for a buffer.
-        if !super::known()
-            && self
-                .io
-                .odd()
-                .contains(&("a waiting receive could be armed", true))
-        {
-            return tolerate(self.io.tick(Some(Duration::ZERO)).map(drop));
-        }
         self.chain_ends();
         tolerate(self.io.flush())?;
         if !self.io.queued().is_empty() {
