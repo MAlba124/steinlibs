@@ -836,10 +836,13 @@ impl Turn {
             }
             if !self.embed {
                 tolerate(self.io.tick(None).map(drop))?;
-            } else if self.io.flush().is_ok() && self.io.queued().is_empty() {
-                let fd = self.io.as_fd().as_raw_fd();
-                if !kernel(|kernel| kernel.wait_readable(fd, None)) {
-                    return Err(broken("the descriptor sleeps through a wake".into()));
+            } else {
+                // A flush that fails may say that completions are to be taken first.
+                if self.io.flush().is_ok() && self.io.queued().is_empty() {
+                    let fd = self.io.as_fd().as_raw_fd();
+                    if !kernel(|kernel| kernel.wait_readable(fd, None)) {
+                        return Err(broken("the descriptor sleeps through a wake".into()));
+                    }
                 }
                 tolerate(self.io.tick(Some(Duration::ZERO)).map(drop))?;
             }
@@ -929,7 +932,9 @@ impl Turn {
     fn pick_connecting(&mut self) -> Option<(i32, Object)> {
         let connects = |flight: &&Flight| flight.kind == Knob::d_connect && !flight.stopped;
         let fd = self.flights.iter().find(connects)?.fd;
-        let taken = |flight: &Flight| flight.fd == fd && flight.kind == Knob::d_early;
+        let taken = |flight: &Flight| {
+            flight.fd == fd && flight.kind != Knob::d_connect && !writes(flight.kind)
+        };
         let open = kernel(|kernel| kernel.object_of(fd))?;
         (!self.flights.iter().any(taken)).then_some((fd, open))
     }

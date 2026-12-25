@@ -604,7 +604,8 @@ impl Io {
     /// Submit queued work without waiting.
     /// Required before waiting on [`Io::as_fd`] yourself, or the wait hangs on unsubmitted work
     /// or, on a readiness backend, on completions the queue already holds. Arms receives
-    /// that waited for a buffer, as [`Io::tick`] does.
+    /// that waited for a buffer, as [`Io::tick`] does. `EBUSY` means the kernel holds back
+    /// completions until some are taken, so go on with a tick that does not wait.
     pub fn flush(&mut self) -> Result<(), IoError> {
         self.retry_rearms();
         let stuck = !self.parked.is_empty() && self.close_parked();
