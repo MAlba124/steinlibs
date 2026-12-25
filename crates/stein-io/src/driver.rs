@@ -421,9 +421,9 @@ impl Io {
     /// those find the file and not the number reused. One behind an [`Io::chain`] runs once
     /// the chain ends, failed or not. While an op that joined a chain names `fd`, or one on a
     /// path or a splice, cancelled or not, the close waits for its last completion, as it may
-    /// look the number up only when it starts. A ring [`Peer`] closes here, at once or once such an op ended, as the
-    /// ring refuses to close an `io_uring` descriptor. So would one handed to [`Io::own`], which then leaks, so close
-    /// those yourself.
+    /// look the number up only when it starts. A ring [`Peer`] closes here, at once or once
+    /// such an op ended, as the ring refuses to close an `io_uring` descriptor. So would one
+    /// handed to [`Io::own`], which then leaks, so close those yourself.
     pub fn close(&mut self, fd: RawFd) -> bool {
         let mut closed = false;
         let _ = self.call(|io| {

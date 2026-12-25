@@ -284,7 +284,7 @@ pub enum Op {
     },
     /// Write `mem` at `at`, or the position for [`POSITION`]. Completes with the bytes
     /// written, which may be fewer. A descriptor that cannot seek takes `at` as
-    /// [`Op::Read`] does.
+    /// [`Op::Read`] does. A blocking terminal with little room holds up the loop.
     Write {
         /// The file.
         fd: Fd,
@@ -370,7 +370,8 @@ pub enum Op {
         to: Option<SocketAddr>,
     },
     /// Non-blocking, close-on-exec. Result is the caller's new descriptor. One-shot
-    /// fills [`Cqe::addr`].
+    /// fills [`Cqe::addr`]. On `epoll` a listener others accept on too must not block, or a
+    /// connection they took first holds up the loop until the next.
     Accept {
         /// The listening socket.
         fd: Fd,
@@ -969,7 +970,8 @@ impl Queue {
     /// So a close is never cancelled, see [`Queue::cancel`]. One that never ran leaks its
     /// descriptor. That is one still in flight when a drain times out, and on the ring an
     /// `io_uring` fd, which the ring refuses to close. Close those yourself. A close behind
-    /// a [`Queue::link`] chain runs once the chain ends, whatever its outcome.
+    /// a [`Queue::link`] chain runs once the chain ends, whatever its outcome. `epoll` chains
+    /// nothing and closes at once, which cuts off a send that still waits for room.
     pub fn close(&mut self, fd: OwnedFd, user: u64) -> Result<Key, CloseRefused> {
         let raw = fd.into_raw_fd();
         self.push_with(

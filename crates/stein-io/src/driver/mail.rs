@@ -244,7 +244,8 @@ impl Io {
     }
 
     /// Deliver `value` as a [`Kind::Msg`] on the peer, waking it. Completes here with `Ok(0)`.
-    /// Ordered per sender. A ring target never reports full, kernel buffers unboundedly
+    /// Ordered per sender, but one in an [`Io::chain`] waits for its turn while later ones
+    /// outside go past. A ring target never reports full, kernel buffers unboundedly
     /// (kernel 7.1). A pipe target holds 8192 values, then `EAGAIN`.
     /// Bound the real queue yourself, the post is only the wake.
     /// Epoll driver to ring target fails with `EOPNOTSUPP`. Self-post is allowed.
