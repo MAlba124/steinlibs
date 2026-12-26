@@ -1,6 +1,6 @@
 [package]
 name = "stein-json"
-description = "Strict no_std JSON parser into a flat node table over the caller's bytes, scanned with SIMD lanes, plus a string writer"
+description = "JSON parser and writer"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

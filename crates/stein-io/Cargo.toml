@@ -1,6 +1,6 @@
 [package]
 name = "stein-io"
-description = "Completion-based I/O over io_uring with epoll and kqueue fallbacks, a slot queue over caller memory and a driver that owns its buffers"
+description = "Async I/O with io_uring, epoll and kqueue"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

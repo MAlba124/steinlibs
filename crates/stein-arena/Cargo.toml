@@ -1,6 +1,6 @@
 [package]
 name = "stein-arena"
-description = "Arena, bump and in-place growing list allocators, each over one reserved mapping that never moves"
+description = "Arena allocators"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
