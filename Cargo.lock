@@ -1160,25 +1160,25 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
 name = "stein-arena"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rustix",
 ]
 
 [[package]]
 name = "stein-bencode"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "stein-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "criterion",
 ]
 
 [[package]]
 name = "stein-dbus"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rustix",
  "stein-io",
@@ -1186,7 +1186,7 @@ dependencies = [
 
 [[package]]
 name = "stein-dht"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "stein-bencode",
  "stein-hash",
@@ -1194,11 +1194,11 @@ dependencies = [
 
 [[package]]
 name = "stein-dns"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "stein-dock"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "stein-layout",
  "stein-theme",
@@ -1207,7 +1207,7 @@ dependencies = [
 
 [[package]]
 name = "stein-fetch"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rustls",
  "stein-dns",
@@ -1220,7 +1220,7 @@ dependencies = [
 
 [[package]]
 name = "stein-flate"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "stein-arena",
 ]
@@ -1246,7 +1246,7 @@ dependencies = [
 
 [[package]]
 name = "stein-gpu"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ash",
  "libloading",
@@ -1256,7 +1256,7 @@ dependencies = [
 
 [[package]]
 name = "stein-hash"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "criterion",
  "fearless_simd",
@@ -1265,7 +1265,7 @@ dependencies = [
 
 [[package]]
 name = "stein-http"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "httparse",
@@ -1277,11 +1277,11 @@ dependencies = [
 
 [[package]]
 name = "stein-ini"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "stein-io"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "io-uring",
  "libc",
@@ -1292,14 +1292,14 @@ dependencies = [
 
 [[package]]
 name = "stein-jobs"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "loom",
 ]
 
 [[package]]
 name = "stein-json"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "criterion",
  "fearless_simd",
@@ -1308,14 +1308,14 @@ dependencies = [
 
 [[package]]
 name = "stein-layout"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "criterion",
 ]
 
 [[package]]
 name = "stein-menu"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "stein-layout",
  "stein-theme",
@@ -1324,7 +1324,7 @@ dependencies = [
 
 [[package]]
 name = "stein-shell"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "criterion",
  "fearless_simd",
@@ -1341,7 +1341,7 @@ dependencies = [
 
 [[package]]
 name = "stein-text"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "criterion",
  "harfrust",
@@ -1350,18 +1350,18 @@ dependencies = [
 
 [[package]]
 name = "stein-theme"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "stein-ini",
 ]
 
 [[package]]
 name = "stein-time"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "stein-tls"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rcgen",
  "ring",
@@ -1373,7 +1373,7 @@ dependencies = [
 
 [[package]]
 name = "stein-torrent"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "stein-arena",
  "stein-bencode",
@@ -1384,7 +1384,7 @@ dependencies = [
 
 [[package]]
 name = "stein-tracker"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "stein-bencode",
  "stein-url",
@@ -1392,14 +1392,14 @@ dependencies = [
 
 [[package]]
 name = "stein-tvg"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "stein-arena",
 ]
 
 [[package]]
 name = "stein-ui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "criterion",
  "stein-core",
@@ -1408,11 +1408,11 @@ dependencies = [
 
 [[package]]
 name = "stein-url"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "stein-widgets"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "stein-layout",
  "stein-theme",
@@ -1421,7 +1421,7 @@ dependencies = [
 
 [[package]]
 name = "stein-xml"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "subtle"
@@ -1594,7 +1594,7 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
 name = "ui-gallery"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "stein-arena",
  "stein-layout",
