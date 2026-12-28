@@ -138,3 +138,38 @@ fn a_receive_that_waited_for_a_buffer_reaches_the_descriptor() {
         }
     }
 }
+
+/// The order [`Io::as_fd`] asks for. The burst is past all ring buffers, so a flush runs out
+/// of them and only a release lets the receive go on.
+#[test]
+fn a_flush_after_each_release_never_sleeps_through_a_burst() {
+    use std::io::Write as _;
+    const BYTES: usize = 40 * 64;
+    for back in backends() {
+        driver!(io, back, ops = 4, bufs = 32, size = 64);
+        let (near, mut far) = UnixStream::pair().expect("pair");
+        near.set_nonblocking(true).expect("nonblocking");
+        let fd = io.own(near.into());
+        io.recv(fd, true).expect("recv");
+        io.flush().expect("flush");
+        far.write_all(&[7; BYTES]).expect("write");
+        let mut got = 0;
+        while got < BYTES {
+            io.flush().expect("flush");
+            let mut released = false;
+            while let Some(done) = io.next_completion() {
+                got += done.result.expect("no error") as usize;
+                released |= io.release(done.buf.expect("buffer"));
+            }
+            if released {
+                continue;
+            }
+            assert!(
+                readable(&io, Duration::from_secs(2)),
+                "{back:?} slept with {got} bytes"
+            );
+            io.tick(Some(Duration::ZERO)).expect("tick");
+        }
+        assert_eq!(got, BYTES, "{back:?}");
+    }
+}

@@ -255,7 +255,8 @@ impl Io {
     }
 
     /// Readable when [`Io::tick`] has work, for embedding in another event loop. Before each
-    /// wait on it call [`Io::flush`], then take what [`Io::next_completion`] still has.
+    /// wait on it call [`Io::flush`], then take what [`Io::next_completion`] still has. If a
+    /// buffer was released since that flush, do both again, as a receive may wait for one.
     /// On a ring it is the ring fd, so do not hand a dup of it to untrusted code, see
     /// [`Io::mailbox`].
     pub fn as_fd(&self) -> BorrowedFd<'_> {
