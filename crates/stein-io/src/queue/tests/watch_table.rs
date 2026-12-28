@@ -2,6 +2,8 @@
 //! the next power of two above that number, and growth that cannot get its memory fails the
 //! op instead of aborting the process.
 
+use rustix::event::{PollFd, PollFlags, poll};
+
 use super::*;
 
 fn small_table() -> Queue {
@@ -36,4 +38,29 @@ fn a_watch_table_that_cannot_grow_stays_as_it_was() {
     assert_eq!(q.watches.len(), 64);
     assert!(q.cover(200));
     assert_eq!(q.watches.len(), 256);
+}
+
+/// A dup keeps the file open, so the poller would go on telling of a number forgotten here.
+#[test]
+fn a_forgotten_descriptor_no_longer_wakes_the_poller() {
+    let mut q = small_table();
+    let (rx, tx) = crate::queue::fds::pipe(true).expect("pipe");
+    let _dup = rx.try_clone().expect("dup");
+    let mut got = [0u8; 4];
+    let read = Op::Read {
+        fd: Fd::Raw(rx.as_raw_fd()),
+        mem: mem(&mut got),
+        at: POSITION,
+    };
+    q.push(read, 1).expect("push");
+    assert!(q.watches[rx.as_raw_fd() as usize].added);
+    q.forget(rx.as_raw_fd());
+    let ended = wait(&mut q, 1, &mut Vec::new());
+    assert_eq!(ended.result(), Err(Errno::CANCELED));
+    q.tick(Some(Duration::ZERO)).expect("tick");
+    rustix::io::write(&tx, b"x").expect("write");
+    let fd = q.as_fd();
+    let mut fds = [PollFd::new(&fd, PollFlags::IN)];
+    let woken = poll(&mut fds, Some(&rustix::time::Timespec::default()));
+    assert_eq!(woken, Ok(0), "still watched");
 }

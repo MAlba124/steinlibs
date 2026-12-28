@@ -362,7 +362,9 @@ impl Queue {
                 self.end(i);
             }
         }
-        if let Some(p) = self.poller() {
+        if self.watches[fd as usize].added
+            && let Some(p) = self.poller()
+        {
             p.remove(fd);
         }
         self.watches[fd as usize] = Watch::EMPTY;
@@ -733,6 +735,10 @@ impl Queue {
     }
 
     fn fire_due(&mut self) {
+        // Reads no clock without timers.
+        if self.timer_heap.is_empty() {
+            return;
+        }
         self.fire_due_at(Instant::now());
     }
 
