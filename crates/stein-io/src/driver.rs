@@ -592,10 +592,12 @@ impl Io {
 
     /// [`Io::insert_with`] of an op on a caller's buffer, lent here. Freed if no slot, as
     /// the caller handed it over. Returns the op and the buffer's index.
+    #[inline(always)]
     fn insert_on(&mut self, op: Op, buf: BufId) -> Result<(OpId, u16), IoError> {
         self.insert_on_extra(op, buf, 0)
     }
 
+    #[inline(always)]
     fn insert_on_extra(&mut self, op: Op, buf: BufId, extra: u64) -> Result<(OpId, u16), IoError> {
         let bid = self.lend(buf)?;
         let id = self
@@ -1188,6 +1190,7 @@ impl Io {
         unsafe { Mem::raw(base.wrapping_add(at), len) }
     }
 
+    #[inline(always)]
     fn insert(&mut self, op: Op) -> Result<OpId, IoError> {
         self.insert_with(op, Payload::None)
     }
@@ -1203,6 +1206,7 @@ impl Io {
     }
 
     /// [`Io::count_on`] for every descriptor `op` names.
+    #[inline(always)]
     fn count_fds(&mut self, slot: u32, op: &Op, more: bool) {
         for fd in fds_of(op) {
             self.count_on(slot, fd, more);
@@ -1213,6 +1217,7 @@ impl Io {
     /// goes through here or [`Io::set_fd`], so [`Io::close`] sees each op on the fd it
     /// closes. An fd past `fd_counts` is not counted, so a bogus number allocates nothing,
     /// and is counted once [`Io::grow_fd_counts`] covers it.
+    #[inline(always)]
     fn count_on(&mut self, slot: u32, fd: RawFd, more: bool) {
         let Some(counts) = usize::try_from(fd)
             .ok()

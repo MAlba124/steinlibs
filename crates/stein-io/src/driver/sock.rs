@@ -189,7 +189,11 @@ impl Io {
         };
         self.ops.set_arena_buf(id, bid);
         let mem = self.buffer(bid, 0, u32::MAX);
-        self.push_op(id, queue::Op::Recv { fd: raw(fd), mem }, own)
+        let op = queue::Op::Recv { fd: raw(fd), mem };
+        if own {
+            return self.resubmit(id, op);
+        }
+        self.submit_hot(id, op)
     }
 
     pub(super) fn done_recv(&mut self, id: OpId, op: Op, stopping: bool, cqe: &Cqe) {

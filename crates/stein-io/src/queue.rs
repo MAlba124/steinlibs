@@ -923,7 +923,48 @@ impl Queue {
 
     /// Queue an operation tagged `user`. On the ring nothing is submitted until
     /// [`Queue::submit`] or [`Queue::tick`]. On the readiness backends file ops run here.
+    #[inline]
     pub fn push(&mut self, op: Op, user: u64) -> Result<Key, IoError> {
+        // The hot kinds go field by field. A whole op goes through memory, and a wide copy
+        // right behind its narrow stores stalls.
+        match op {
+            Op::Nop => self.push_nop(user),
+            Op::Read { fd, mem, at } => self.push_read(fd, mem, at, user),
+            Op::Write { fd, mem, at } => self.push_write(fd, mem, at, user),
+            Op::Recv { fd, mem } => self.push_recv(fd, mem, user),
+            Op::Send { fd, mem } => self.push_send(fd, mem, user),
+            _ => self.push_any(op, user),
+        }
+    }
+
+    #[inline(never)]
+    fn push_nop(&mut self, user: u64) -> Result<Key, IoError> {
+        self.push_hot(Op::Nop, user)
+    }
+
+    #[inline(never)]
+    fn push_read(&mut self, fd: Fd, mem: Mem, at: u64, user: u64) -> Result<Key, IoError> {
+        self.push_hot(Op::Read { fd, mem, at }, user)
+    }
+
+    #[inline(never)]
+    fn push_write(&mut self, fd: Fd, mem: Mem, at: u64, user: u64) -> Result<Key, IoError> {
+        self.push_hot(Op::Write { fd, mem, at }, user)
+    }
+
+    #[inline(never)]
+    fn push_recv(&mut self, fd: Fd, mem: Mem, user: u64) -> Result<Key, IoError> {
+        self.push_hot(Op::Recv { fd, mem }, user)
+    }
+
+    #[inline(never)]
+    fn push_send(&mut self, fd: Fd, mem: Mem, user: u64) -> Result<Key, IoError> {
+        self.push_hot(Op::Send { fd, mem }, user)
+    }
+
+    /// [`Queue::push`] of any kind, the whole op through memory.
+    #[inline(never)]
+    fn push_any(&mut self, op: Op, user: u64) -> Result<Key, IoError> {
         self.push_with(op, user, None, false, PushMode::Normal)
     }
 
@@ -990,11 +1031,10 @@ impl Queue {
 
     /// [`Queue::push`] inlined to a caller that names the op's kind, so the checks of the
     /// other kinds fold away and the op is stored once, straight into its slot.
-    #[cfg(feature = "driver")]
     #[inline(always)]
     pub(crate) fn push_hot(&mut self, op: Op, user: u64) -> Result<Key, IoError> {
         if self.chain != Chain::Closed || self.link {
-            return self.push(op, user);
+            return self.push_any(op, user);
         }
         self.check_here(&op)?;
         let slot_index = match self.free {
