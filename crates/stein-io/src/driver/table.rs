@@ -395,6 +395,7 @@ impl Table {
         )
     }
 
+    #[cfg(test)]
     pub(super) fn is_retired(&self, handle: OpId) -> bool {
         matches!(self.get(handle), Some(SlotState::Retired { .. }))
     }
@@ -797,12 +798,26 @@ impl Table {
 
     /// Free a `Retired` slot. False for any other.
     pub(super) fn free_retired(&mut self, handle: OpId) -> bool {
-        if !self.is_retired(handle) {
+        let generation = handle.generation();
+        let Some(slot) = self.slots.get_mut(handle.slot() as usize) else {
+            return false;
+        };
+        // An odd generation is active, so a match on it alone is a live handle.
+        if generation & 1 == 0
+            || slot.generation != generation
+            || !matches!(slot.state, SlotState::Retired { .. })
+        {
             return false;
         }
-        self.slots[handle.slot() as usize].state = SlotState::Free;
+        slot.state = SlotState::Free;
+        // Wrapping to 0 retires the slot for good, so no stale handle names it.
+        slot.generation = generation.wrapping_add(1);
+        let reusable = slot.generation != 0;
         self.retired_done -= 1;
-        self.end_active(handle.slot());
+        self.active -= 1;
+        if reusable {
+            self.push_free(handle.slot());
+        }
         true
     }
 
@@ -816,17 +831,6 @@ impl Table {
     fn push_free(&mut self, slot_index: u32) {
         self.free[self.free_len as usize] = slot_index;
         self.free_len += 1;
-    }
-
-    /// Return a slot that was active to `free`, unless its generation wrapped to 0.
-    fn end_active(&mut self, slot_index: u32) {
-        self.active -= 1;
-        let slot = &mut self.slots[slot_index as usize];
-        // Even is free. Wrapping to 0 retires the slot permanently to prevent ABA.
-        slot.generation = slot.generation.wrapping_add(1);
-        if slot.generation != 0 {
-            self.push_free(slot_index);
-        }
     }
 
     /// Atomically cancel an active `InFlight` or `InFlightShared` slot, moving it to

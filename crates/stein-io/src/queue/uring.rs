@@ -99,6 +99,22 @@ impl Reap<'_> {
     }
 }
 
+/// Build an entry for a raw or fixed fd, bound to `$f`.
+macro_rules! on {
+    ($fd:expr, $f:ident => $build:expr) => {
+        match $fd {
+            Fd::Raw(raw) => {
+                let $f = types::Fd(raw);
+                $build
+            }
+            Fd::Fixed(i) => {
+                let $f = Fixed(i);
+                $build
+            }
+        }
+    };
+}
+
 pub(super) struct Ring {
     ring: IoUring,
     pub(super) flags: RingFlags,
@@ -113,6 +129,9 @@ pub(super) struct Ring {
     /// Entries of the open chain still in the SQ, its tail. A full SQ submits only what
     /// lies before them, so a chain reaches the kernel in one submit.
     chained: u32,
+    /// The entry queued last.
+    #[cfg(test)]
+    last: [u64; 8],
 }
 
 impl Ring {
@@ -136,6 +155,8 @@ impl Ring {
             fixed_used: 0,
             punt_reads: setup.punt_reads,
             chained: 0,
+            #[cfg(test)]
+            last: [0; 8],
         };
         let want = setup.fixed_buffers.min(64);
         if want > 0
@@ -157,7 +178,7 @@ impl Ring {
     /// `side` belongs to a free slot, so nothing else touches it until the completion.
     /// The entry is built once, flags and user data included, and written to the ring.
     /// `mode` picks normal, punted (`IOSQE_ASYNC`), or non-blocking (`RWF_NOWAIT`).
-    #[inline]
+    #[inline(always)]
     pub(super) fn push(
         &mut self,
         op: &Op,
@@ -180,6 +201,33 @@ impl Ring {
         } else {
             0
         };
+        // Each hot kind builds its entry in registers and stores it once. One that several
+        // kinds share goes through memory, and the ring copy stalls on its narrow stores.
+        let tag = |entry: squeue::Entry| entry.user_data(key.0).flags(flags);
+        match *op {
+            Op::Nop => self.queue(&tag(opcode::Nop::new().build())),
+            Op::Read { fd, mem, at } => self.queue(&tag(read(fd, mem, at, rw_flags))),
+            Op::Write { fd, mem, at } => self.queue(&tag(write(fd, mem, at))),
+            Op::Recv { fd, mem } => self.queue(&tag(
+                on!(fd, f => opcode::Recv::new(f, mem.ptr, mem.len).build()),
+            )),
+            Op::Send { fd, mem } => self.queue(&tag(on!(fd, f => {
+                opcode::Send::new(f, mem.ptr, mem.len).flags(NOSIGNAL as i32).build()
+            }))),
+            _ => self.push_rest(op, side, key, flags, rw_flags),
+        }
+    }
+
+    /// [`Ring::push`] of the other kinds.
+    #[inline(never)]
+    fn push_rest(
+        &mut self,
+        op: &Op,
+        side: &mut Side,
+        key: Key,
+        flags: squeue::Flags,
+        rw_flags: i32,
+    ) -> Result<(), IoError> {
         let entry = encode(op, side, key, flags, rw_flags)?;
         self.queue(&entry)
     }
@@ -245,6 +293,10 @@ impl Ring {
 
     #[inline]
     fn queue(&mut self, e: &squeue::Entry) -> Result<(), IoError> {
+        #[cfg(test)]
+        {
+            self.last = tests::words(e);
+        }
         // SAFETY: entries point at pinned slot headers or `Mem`-vouched memory,
         // both outliving the completion.
         if unsafe { self.ring.submission().push(e) }.is_ok() {
@@ -554,22 +606,6 @@ fn build(setup: &Setup, entries: u32) -> std::io::Result<(IoUring, RingFlags)> {
     let mut b = IoUring::builder();
     b.setup_cqsize(cq);
     b.build(entries).map(|r| (r, RingFlags::Plain))
-}
-
-/// Build an entry for a raw or fixed fd, bound to `$f`.
-macro_rules! on {
-    ($fd:expr, $f:ident => $build:expr) => {
-        match $fd {
-            Fd::Raw(raw) => {
-                let $f = types::Fd(raw);
-                $build
-            }
-            Fd::Fixed(i) => {
-                let $f = Fixed(i);
-                $build
-            }
-        }
-    };
 }
 
 /// Whether a read gets `IOSQE_ASYNC` under [`Setup::punt_reads`], a positioned one.
@@ -1009,6 +1045,62 @@ fn finish_wait<Context>(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    /// `struct io_uring_sqe` as integers.
+    pub(super) fn words(entry: &squeue::Entry) -> [u64; 8] {
+        const _: () = assert!(size_of::<squeue::Entry>() == 64);
+        // SAFETY: 64 bytes of integers.
+        unsafe { (&raw const *entry).cast::<[u64; 8]>().read_unaligned() }
+    }
+
+    /// `Ring::push` builds the hot kinds itself, `encode` builds them for a chain.
+    #[test]
+    fn a_hot_push_queues_what_encode_builds() {
+        let at_byte = |addr: usize, fixed: u16| Mem {
+            ptr: core::ptr::without_provenance_mut(addr),
+            len: 77,
+            fixed,
+            tag: 0,
+        };
+        let mut ops = vec![Op::Nop];
+        for fd in [Fd::Raw(5), Fd::Fixed(3)] {
+            for mem in [at_byte(0x1000, u16::MAX), at_byte(0x2000, 2)] {
+                for at in [0, 9, crate::queue::POSITION] {
+                    ops.push(Op::Read { fd, mem, at });
+                    ops.push(Op::Write { fd, mem, at });
+                }
+                ops.push(Op::Recv { fd, mem });
+                ops.push(Op::Send { fd, mem });
+            }
+        }
+        let key = Key(0x1234_5678_9abc);
+        for punt_reads in [false, true] {
+            let setup = Setup {
+                punt_reads,
+                ..Setup::new(crate::queue::Want::Uring)
+            };
+            // Never submitted, the addresses are made up.
+            let mut ring = Ring::new(&setup, 256).expect("a ring");
+            for op in &ops {
+                let positioned = matches!(op, Op::Read { at: 0 | 9, .. });
+                for (mode, punt, rw_flags) in [
+                    (PushMode::Normal, punt_reads && positioned, 0),
+                    (PushMode::Punted, true, 0),
+                    (PushMode::Nowait, false, libc::RWF_NOWAIT),
+                ] {
+                    let flags = if punt {
+                        squeue::Flags::ASYNC
+                    } else {
+                        squeue::Flags::empty()
+                    };
+                    let mut side = Side::new();
+                    ring.push(op, &mut side, key, false, mode).expect("push");
+                    let want = encode(op, &mut side, key, flags, rw_flags).expect("encode");
+                    assert_eq!(ring.last, words(&want), "{op:?} {mode:?} {punt_reads}");
+                }
+            }
+        }
+    }
 
     struct FakeSubmit {
         queued: usize,

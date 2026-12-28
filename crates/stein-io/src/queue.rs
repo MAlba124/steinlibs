@@ -988,6 +988,42 @@ impl Queue {
         })
     }
 
+    /// [`Queue::push`] inlined to a caller that names the op's kind, so the checks of the
+    /// other kinds fold away and the op is stored once, straight into its slot.
+    #[cfg(feature = "driver")]
+    #[inline(always)]
+    pub(crate) fn push_hot(&mut self, op: Op, user: u64) -> Result<Key, IoError> {
+        if self.chain != Chain::Closed || self.link {
+            return self.push(op, user);
+        }
+        self.check_here(&op)?;
+        let slot_index = match self.free {
+            NONE => self.fresh_slot()?,
+            free => free,
+        };
+        let key = self.arm(slot_index, op, user, PushMode::Normal);
+        let pushed = match &mut self.engine {
+            // SAFETY: the slot was free, so the kernel holds no pointer into its side.
+            #[cfg(uring)]
+            Engine::Uring(ring) => ring.push(
+                &op,
+                unsafe { &mut *self.sides.at(slot_index as usize) },
+                key,
+                false,
+                PushMode::Normal,
+            ),
+            Engine::Ready(_) => {
+                self.start_ready(slot_index);
+                Ok(())
+            }
+        };
+        if let Err(error) = pushed {
+            self.keep_apart(slot_index, false, error)?;
+        }
+        self.pushes = self.pushes.wrapping_add(1);
+        Ok(key)
+    }
+
     /// Inlined into each public push, so its constant arguments fold away.
     #[inline(always)]
     fn push_with(
@@ -1096,7 +1132,7 @@ impl Queue {
     }
 
     /// Take free slot `i` for `op`. Its chain fields keep what `free_slot` left.
-    #[inline]
+    #[inline(always)]
     fn arm(&mut self, i: u32, op: Op, user: u64, mode: PushMode) -> Key {
         let s = &mut self.slots[i as usize];
         self.free = s.next;
@@ -1901,6 +1937,7 @@ impl Queue {
     }
 
     /// A `Mem` of a region must name one this queue still has, by its stamp.
+    #[inline(always)]
     fn vouched(&self, m: &Mem) -> Result<(), IoError> {
         if m.tag == 0 {
             return Ok(());
@@ -1914,6 +1951,11 @@ impl Queue {
 
     /// Backend-independent validation before an op takes a slot.
     fn check(&self, op: &Op) -> Result<(), IoError> {
+        self.check_here(op)
+    }
+
+    #[inline(always)]
+    fn check_here(&self, op: &Op) -> Result<(), IoError> {
         for m in mems(op) {
             self.vouched(&m)?;
         }
@@ -2002,6 +2044,7 @@ fn start(setup: &Setup, _slots: u32) -> Result<Engine, IoError> {
 }
 
 /// The memory an op names, [`Mem::EMPTY`] for none.
+#[inline(always)]
 fn mems(op: &Op) -> [Mem; 2] {
     let e = Mem::EMPTY;
     match *op {
@@ -2038,6 +2081,7 @@ fn written(op: &Op) -> Mem {
 }
 
 /// The paths an op names, [`Mem::EMPTY`] for none.
+#[inline(always)]
 fn paths(op: &Op) -> [Mem; 2] {
     let e = Mem::EMPTY;
     match *op {
@@ -2072,6 +2116,7 @@ fn ring_entry(ring: *mut BufRingEntry, at: u16) -> (Mem, u16) {
 
 /// Paths end in NUL, stat and futex memory is large and aligned enough, and no read or
 /// write is longer than [`MAX_RW_COUNT`].
+#[inline(always)]
 fn check_shape(op: &Op) -> Result<(), IoError> {
     let path = |m: &Mem| -> Result<(), IoError> {
         if m.len == 0 {
@@ -2138,6 +2183,7 @@ fn recv_msg_head(name: bool, control: u32) -> Option<usize> {
 }
 
 /// Group index an op takes provided buffers from.
+#[inline(always)]
 fn group_of(op: &Op) -> Option<usize> {
     match op {
         Op::RecvMulti { group, .. } | Op::RecvMsgMulti { group, .. } => Some(group.0 as usize),

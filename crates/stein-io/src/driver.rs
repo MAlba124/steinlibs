@@ -815,6 +815,22 @@ impl Io {
         self.push_op(id, op, false)
     }
 
+    /// [`Io::submit`] inlined to a caller that names the op's kind, see [`Queue::push_hot`].
+    #[inline(always)]
+    fn submit_hot(&mut self, id: OpId, op: queue::Op) -> Result<(), IoError> {
+        let late = self.q.in_chain();
+        match self.q.push_hot(op, id.to_user_data()) {
+            Ok(key) => {
+                self.submitted(id, key, late);
+                Ok(())
+            }
+            Err(error) => {
+                self.abort_push(id);
+                Err(error)
+            }
+        }
+    }
+
     /// [`Io::submit`] of an op whose descriptors a ring worker looks up, a path's directory
     /// and both ends of a splice. A close of them waits for its last completion.
     fn submit_late(&mut self, id: OpId, op: queue::Op) -> Result<(), IoError> {
@@ -1039,15 +1055,26 @@ impl Io {
         buf: Option<Buf>,
         addr: Option<SocketAddr>,
     ) {
+        // Taken apart, or the descriptors are stored one by one and read back as a pair.
+        let Ended {
+            kind,
+            fds: [fd, aux],
+            chained,
+            payload,
+        } = ended;
         // A buffer handed to the caller is no longer the op's.
         if buf.is_none() {
-            self.release_payload(id.slot(), ended.payload);
+            self.release_payload(id.slot(), payload);
         }
-        self.let_go(ended.fds, ended.chained);
+        self.count_on(fd, false);
+        self.count_on(aux, false);
+        if chained {
+            self.release_chained([fd, aux]);
+        }
         self.done.push_back(Completion {
             op: id,
-            kind: ended.kind,
-            fd: ended.fds[0],
+            kind,
+            fd,
             result,
             buf,
             addr,

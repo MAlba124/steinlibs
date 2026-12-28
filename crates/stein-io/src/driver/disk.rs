@@ -126,7 +126,7 @@ impl Io {
         let bid = self.bufs.take_lent().map_err(|_| IoError::BuffersFull)?;
         let id = self.insert_lent(Op::new(Kind::Read, fd), bid)?;
         let mem = self.buffer(bid, 0, u32::MAX);
-        self.submit(
+        self.submit_hot(
             id,
             queue::Op::Read {
                 fd: raw(fd),
@@ -166,7 +166,7 @@ impl Io {
         op.len = len;
         let (id, bid) = self.insert_on(op, buf)?;
         let mem = self.buffer(bid, at, len);
-        self.submit(
+        self.submit_hot(
             id,
             queue::Op::Read {
                 fd: raw(fd),
@@ -186,7 +186,7 @@ impl Io {
         let bid = self.bufs.take_lent().map_err(|_| IoError::BuffersFull)?;
         let id = self.insert_lent(Op::new(Kind::Read, fd), bid)?;
         let mem = self.buffer(bid, 0, u32::MAX);
-        self.submit(
+        self.submit_hot(
             id,
             queue::Op::Read {
                 fd: raw(fd),
@@ -210,7 +210,7 @@ impl Io {
         op.len = len;
         let (id, bid) = self.insert_on_extra(op, buf, offset)?;
         let mem = self.buffer(bid, 0, op.len);
-        self.submit(
+        self.submit_hot(
             id,
             queue::Op::Write {
                 fd: raw(fd),

@@ -294,7 +294,7 @@ impl Io {
         op.len = len;
         let (id, bid) = self.insert_on(op, buf)?;
         let mem = self.buffer(bid, 0, op.len);
-        self.submit(id, queue::Op::Send { fd: raw(fd), mem })?;
+        self.submit_hot(id, queue::Op::Send { fd: raw(fd), mem })?;
         Ok(id)
     }
 
@@ -358,7 +358,7 @@ impl Io {
         // the slot (or `Quarantined` after cancel) and outlives every kernel read.
         let mem = unsafe { Mem::raw(held.ptr.cast_mut(), send_len as usize) };
         let id = self.insert_with(op, Payload::Shared(held))?;
-        self.submit(id, queue::Op::Send { fd: raw(fd), mem })?;
+        self.submit_hot(id, queue::Op::Send { fd: raw(fd), mem })?;
         Ok(id)
     }
 
