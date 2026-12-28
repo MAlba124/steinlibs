@@ -291,7 +291,8 @@ impl Ring {
         Ok(())
     }
 
-    #[inline]
+    /// Forced, as out of line the entry goes through the stack and its reload stalls.
+    #[inline(always)]
     fn queue(&mut self, e: &squeue::Entry) -> Result<(), IoError> {
         #[cfg(test)]
         {
@@ -302,7 +303,8 @@ impl Ring {
         if unsafe { self.ring.submission().push(e) }.is_ok() {
             return Ok(());
         }
-        self.queue_full(e)
+        // A copy, as lending the entry itself would keep it on the stack above too.
+        self.queue_full(&e.clone())
     }
 
     /// SQ full, submit to make room and push again. With a chain open only the entries
