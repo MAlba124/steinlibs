@@ -32,7 +32,8 @@ pub struct Bump {
     base: *mut u8,
     cap: usize,
     len: Cell<usize>,
-    /// High-water mark. Bytes past it are still kernel zeroes.
+    /// High-water mark as of the last rewind. Bytes past both it and `len` are still kernel
+    /// zeroes.
     high: Cell<usize>,
     /// Offset of the newest non-empty region, [`NO_LAST`] once unknown. Checks `free_last`.
     #[cfg(debug_assertions)]
@@ -76,9 +77,16 @@ impl Bump {
 
     /// Rewind to empty. Pages stay committed and the next allocations reuse them.
     pub fn reset(&mut self) {
-        self.len.set(0);
+        self.rewind(0);
         #[cfg(debug_assertions)]
         self.last.set(NO_LAST);
+    }
+
+    /// Every move of the cursor down goes through here, so `high` never misses used bytes.
+    #[inline]
+    fn rewind(&self, to: usize) {
+        self.high.set(self.high.get().max(self.len.get()));
+        self.len.set(to);
     }
 
     /// `align` is a power of two, so the round up is a mask, not a divide. The address is
@@ -92,16 +100,15 @@ impl Bump {
             asked: len,
             left: self.cap - self.len.get(),
         };
-        let base = self.base.addr();
+        let cursor = self.len.get();
         // Cursor address cannot overflow, it is inside the mapping.
-        let addr = base + self.len.get();
-        let at = (addr.checked_add(align - 1).ok_or_else(full)? & !(align - 1)) - base;
-        let end = at.checked_add(len).ok_or_else(full)?;
-        if end > self.cap {
+        let pad = (self.base.addr() + cursor).wrapping_neg() & (align - 1);
+        let need = pad.checked_add(len).ok_or_else(full)?;
+        if need > self.cap - cursor {
             return Err(full());
         }
-        self.len.set(end);
-        self.high.set(self.high.get().max(end));
+        let at = cursor + pad;
+        self.len.set(cursor + need);
         #[cfg(debug_assertions)]
         if len > 0 {
             self.last.set(at);
@@ -118,8 +125,8 @@ impl Bump {
         Ok(at)
     }
 
-    /// Zero the just handed out `at..end` up to `dirty`, the high-water mark from before.
-    /// The rest is fresh pages.
+    /// Zero the just handed out `at..end` up to `dirty`, the mark from before. The rest is
+    /// fresh pages.
     #[inline]
     fn clear(&self, at: usize, end: usize, dirty: usize) {
         if at < dirty {
@@ -169,7 +176,6 @@ impl Bump {
         }
         let end = cursor.checked_add(more).filter(|end| *end <= self.cap)?;
         self.len.set(end);
-        self.high.set(self.high.get().max(end));
         #[cfg(debug_assertions)]
         if more > 0 {
             self.last.set(offset);
@@ -209,7 +215,7 @@ impl Bump {
             return None;
         }
         if end == self.len.get() && new_len < old_len {
-            self.len.set(offset + new_len);
+            self.rewind(offset + new_len);
         }
         // SAFETY: `offset` is inside the mapping and `self.base` is never null.
         Some(unsafe { NonNull::new_unchecked(self.base.add(offset)) })
@@ -245,7 +251,7 @@ impl Bump {
                 "free_last at {at} len {len} covers the newer region at {last}"
             );
         }
-        self.len.set(at);
+        self.rewind(at);
         true
     }
 
@@ -286,6 +292,7 @@ impl Bump {
 
     /// `n` zero bytes. Fresh pages are not written, reused bytes are cleared.
     #[allow(clippy::mut_from_ref)]
+    #[inline]
     pub fn alloc_bytes(&self, n: usize) -> Result<&mut [u8], ArenaError> {
         let at = self.take_zero(n, 1)?;
         // SAFETY: inside the mapping, unaliased, and zero.
@@ -294,6 +301,7 @@ impl Bump {
 
     /// A copy of `bytes`, unaligned.
     #[allow(clippy::mut_from_ref)]
+    #[inline]
     pub fn copy(&self, bytes: &[u8]) -> Result<&mut [u8], ArenaError> {
         let at = self.take(bytes.len(), 1)?;
         // Not cleared first, the copy writes every byte.
@@ -308,6 +316,7 @@ impl Bump {
 
     /// A copy of `s`.
     #[allow(clippy::mut_from_ref)]
+    #[inline]
     pub fn copy_str(&self, s: &str) -> Result<&mut str, ArenaError> {
         let out = self.copy(s.as_bytes())?;
         // SAFETY: exact copy of a `str`.

@@ -144,6 +144,29 @@ fn shrinking_the_newest_block_gives_the_rest_back() {
 }
 
 #[test]
+fn bytes_given_back_by_a_shrink_a_drop_or_a_reset_read_zero_again() {
+    let mut bump = Bump::reserve(1 << 16).unwrap();
+    let mut values: Vec<u8, &Bump> = Vec::with_capacity_in(1000, &bump);
+    values.resize(1000, 0xff);
+    values.truncate(10);
+    values.shrink_to_fit();
+    let after_shrink = bump.alloc_bytes(2000).unwrap();
+    assert!(after_shrink.iter().all(|byte| *byte == 0), "after a shrink");
+
+    let mut dropped: Vec<u8, &Bump> = Vec::with_capacity_in(3000, &bump);
+    dropped.resize(3000, 0xff);
+    drop(dropped);
+    let after_drop = bump.alloc_bytes(4000).unwrap();
+    assert!(after_drop.iter().all(|byte| *byte == 0), "after a drop");
+
+    after_drop.fill(0xff);
+    drop(values);
+    bump.reset();
+    let after_reset = bump.alloc_bytes(8000).unwrap();
+    assert!(after_reset.iter().all(|byte| *byte == 0), "after a reset");
+}
+
+#[test]
 fn shrinking_on_a_full_bump_works() {
     let bump = Bump::reserve(4096).unwrap();
     let capacity = bump.capacity();
