@@ -57,6 +57,8 @@ impl Storage {
 #[derive(Clone, Copy, Default)]
 struct FdCounts {
     live: u32,
+    /// Slots of the live ops, xored. With one live it is that op's slot.
+    slots: u32,
     /// Ops that look the number up some time after the submit, members of a chain and what
     /// [`Io::submit_late`] takes. Cancelled ones too.
     chained: u32,
@@ -402,7 +404,7 @@ impl Io {
                 let Some(cancelled) = self.ops.cancel_in_flight(id) else {
                     return false;
                 };
-                self.count_fds(&cancelled.op, false);
+                self.count_fds(id.slot(), &cancelled.op, false);
                 if cancelled.key.0 != NO_KEY {
                     self.q.cancel(cancelled.key);
                 }
@@ -536,23 +538,43 @@ impl Io {
             return;
         }
         let mut slot = 0;
-        while let Some(id) = self.ops.next_live(slot) {
-            slot = id.slot() + 1;
-            let names_fd = match self.ops.get(id) {
-                Some(
-                    SlotState::InFlight { op, .. }
-                    | SlotState::InFlightShared { op, .. }
-                    | SlotState::WaitingRearm { op, .. },
-                ) => fds_of(op).contains(&fd),
-                _ => false,
+        loop {
+            if let Some(id) = self.only_op_on(fd) {
+                self.cancel(id);
+                return;
+            }
+            let Some(id) = self.ops.next_live(slot) else {
+                return;
             };
-            if names_fd {
+            slot = id.slot() + 1;
+            if self.names(id, fd) {
                 self.cancel(id);
                 if self.has_no_ops(fd) {
                     return;
                 }
             }
         }
+    }
+
+    fn names(&self, id: OpId, fd: RawFd) -> bool {
+        match self.ops.get(id) {
+            Some(
+                SlotState::InFlight { op, .. }
+                | SlotState::InFlightShared { op, .. }
+                | SlotState::WaitingRearm { op, .. },
+            ) => fds_of(op).contains(&fd),
+            _ => false,
+        }
+    }
+
+    /// The one live op on `fd`, found without a walk. `None` for more or an uncounted fd.
+    fn only_op_on(&self, fd: RawFd) -> Option<OpId> {
+        let counts = self.fd_counts.get(fd as usize)?;
+        if counts.live != 1 {
+            return None;
+        }
+        let id = self.ops.next_live(counts.slots)?;
+        self.names(id, fd).then_some(id)
     }
 
     /// `fd` is counted and no live op names it.
@@ -709,10 +731,12 @@ impl Io {
         const CHECKED: usize = 64;
         let mut live = [0; CHECKED];
         let mut chained = [0; CHECKED];
-        self.ops.visit_fds(|fd, in_chain| {
+        let mut slots = [0; CHECKED];
+        self.ops.visit_fds(|slot, fd, in_chain| {
             let counts = if in_chain { &mut chained } else { &mut live };
             if let Some(count) = counts.get_mut(fd as usize) {
                 *count += 1;
+                slots[fd as usize] ^= if in_chain { 0 } else { slot };
             }
         });
         for (fd, counts) in self.fd_counts.iter().enumerate().take(CHECKED) {
@@ -722,6 +746,9 @@ impl Io {
                     "fd {fd} counts {has} and {of} for {} live and {} chained",
                     live[fd], chained[fd]
                 ));
+            }
+            if counts.slots != slots[fd] {
+                return Some(format!("fd {fd} has the wrong slots of its live ops"));
             }
         }
         let ring_bufs = 0..self.bufs.reserved();
@@ -879,13 +906,13 @@ impl Io {
     /// Give back everything an op that ended still held.
     fn give_up_on(&mut self, slot: u32, ended: Ended) {
         self.release_payload(slot, ended.payload);
-        self.let_go(ended.fds, ended.chained);
+        self.let_go(slot, ended.fds, ended.chained);
     }
 
     /// Uncount an ended op's descriptors, last since a parked close may run here.
-    fn let_go(&mut self, fds: [RawFd; 2], chained: bool) {
+    fn let_go(&mut self, slot: u32, fds: [RawFd; 2], chained: bool) {
         for fd in fds {
-            self.count_on(fd, false);
+            self.count_on(slot, fd, false);
         }
         if chained {
             self.release_chained(fds);
@@ -1066,8 +1093,8 @@ impl Io {
         if buf.is_none() {
             self.release_payload(id.slot(), payload);
         }
-        self.count_on(fd, false);
-        self.count_on(aux, false);
+        self.count_on(id.slot(), fd, false);
+        self.count_on(id.slot(), aux, false);
         if chained {
             self.release_chained([fd, aux]);
         }
@@ -1171,28 +1198,29 @@ impl Io {
             .ops
             .insert_in_flight(op, payload)
             .ok_or(IoError::OpsFull)?;
-        self.count_fds(&op, true);
+        self.count_fds(id.slot(), &op, true);
         Ok(id)
     }
 
     /// [`Io::count_on`] for every descriptor `op` names.
-    fn count_fds(&mut self, op: &Op, more: bool) {
+    fn count_fds(&mut self, slot: u32, op: &Op, more: bool) {
         for fd in fds_of(op) {
-            self.count_on(fd, more);
+            self.count_on(slot, fd, more);
         }
     }
 
-    /// One more or one less live op on `fd`. Every change of an op's fd goes through here
-    /// or [`Io::set_fd`], so [`Io::close`] sees each op on the fd it closes. An fd past
-    /// `fd_counts` is not counted, so a bogus number allocates nothing, and is counted once
-    /// [`Io::grow_fd_counts`] covers it.
-    fn count_on(&mut self, fd: RawFd, more: bool) {
+    /// One more or one less live op on `fd`, the one in `slot`. Every change of an op's fd
+    /// goes through here or [`Io::set_fd`], so [`Io::close`] sees each op on the fd it
+    /// closes. An fd past `fd_counts` is not counted, so a bogus number allocates nothing,
+    /// and is counted once [`Io::grow_fd_counts`] covers it.
+    fn count_on(&mut self, slot: u32, fd: RawFd, more: bool) {
         let Some(counts) = usize::try_from(fd)
             .ok()
             .and_then(|index| self.fd_counts.get_mut(index))
         else {
             return;
         };
+        counts.slots ^= slot;
         counts.live = if more {
             counts.live + 1
         } else {
@@ -1209,7 +1237,7 @@ impl Io {
         }
         self.fd_counts.resize(needed, FdCounts::default());
         let fd_counts = &mut self.fd_counts;
-        self.ops.visit_fds(|fd, is_chained| {
+        self.ops.visit_fds(|slot, fd, is_chained| {
             if let Some(index) = usize::try_from(fd)
                 .ok()
                 .filter(|index| (from..needed).contains(index))
@@ -1218,6 +1246,7 @@ impl Io {
                     fd_counts[index].chained += 1;
                 } else {
                     fd_counts[index].live += 1;
+                    fd_counts[index].slots ^= slot;
                 }
             }
         });
@@ -1236,8 +1265,8 @@ impl Io {
         if old == fd {
             return;
         }
-        self.count_on(old, false);
-        self.count_on(fd, true);
+        self.count_on(id.slot(), old, false);
+        self.count_on(id.slot(), fd, true);
         if let Some(
             SlotState::InFlight { op, .. }
             | SlotState::InFlightShared { op, .. }

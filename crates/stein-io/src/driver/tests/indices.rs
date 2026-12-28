@@ -24,17 +24,21 @@ fn check_side_indices(io: &Io, label: &str) {
     let listed = std::iter::successors(io.ops.first_rearm(), |id| io.ops.next_rearm(*id));
     assert_eq!(listed.count(), waiting, "{label} waiting receives");
 
-    let mut want = vec![(0u32, 0u32); io.fd_counts.len()];
-    io.ops.visit_fds(|fd, chained| {
+    let mut want = vec![(0u32, 0u32, 0u32); io.fd_counts.len()];
+    io.ops.visit_fds(|slot, fd, chained| {
         if let Some(entry) = want.get_mut(fd as usize) {
             match chained {
                 true => entry.1 += 1,
-                false => entry.0 += 1,
+                false => {
+                    entry.0 += 1;
+                    entry.2 ^= slot;
+                }
             }
         }
     });
     for (fd, counts) in io.fd_counts.iter().enumerate() {
-        assert_eq!((counts.live, counts.chained), want[fd], "{label} fd {fd}");
+        let got = (counts.live, counts.chained, counts.slots);
+        assert_eq!(got, want[fd], "{label} fd {fd}");
     }
 }
 
@@ -230,14 +234,50 @@ fn growing_the_descriptor_table_counts_what_is_in_flight() {
         };
         let fd = high.as_raw_fd();
         io.chain();
-        io.ready(fd, false).expect("head");
-        io.ready(fd, false).expect("member");
+        let head = io.ready(fd, false).expect("head");
+        let member = io.ready(fd, false).expect("member");
         assert_eq!(io.own(high), fd);
         let counts = io.fd_counts[fd as usize];
         // Only the ring chains, and only what follows the head waits to look its fd up.
         let chained = u32::from(back == Backend::Uring);
         assert_eq!((counts.live, counts.chained), (2, chained), "{back:?}");
         check_side_indices(&io, "grown");
+        assert!(io.cancel(head));
+        assert_eq!(io.only_op_on(fd), Some(member), "{back:?}");
+    }
+}
+
+/// A close finds the one op on its descriptor by slot, whichever of several was left, and
+/// ends it alone.
+#[test]
+fn a_close_ends_the_op_left_on_its_descriptor_and_no_other() {
+    for back in backends() {
+        for left in 0..3 {
+            driver!(io, back, ops = 16, bufs = 4, size = 64);
+            let (near, _near_peer) = crate::queue::fds::socketpair(SocketType::STREAM);
+            let (other, _other_peer) = crate::queue::fds::socketpair(SocketType::STREAM);
+            let (near, other) = (io.own(near), io.own(other));
+            let mut on_near = Vec::new();
+            let mut on_other = Vec::new();
+            for _ in 0..3 {
+                on_other.push(io.ready(other, false).expect("other"));
+                on_near.push(io.ready(near, false).expect("near"));
+            }
+            assert_eq!(io.only_op_on(near), None, "{back:?} three are live");
+            for (at, id) in on_near.iter().enumerate() {
+                assert!(at == left || io.cancel(*id));
+            }
+            assert_eq!(io.only_op_on(near), Some(on_near[left]), "{back:?} {left}");
+            check_side_indices(&io, "one left");
+            assert!(io.close(near));
+            assert!(
+                !io.cancel(on_near[left]),
+                "{back:?} {left} outlived the close"
+            );
+            assert_eq!(io.in_flight(), 3, "{back:?} {left}");
+            assert!(on_other.iter().all(|id| io.cancel(*id)), "{back:?} {left}");
+            check_side_indices(&io, "closed");
+        }
     }
 }
 

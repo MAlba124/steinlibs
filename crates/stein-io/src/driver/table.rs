@@ -940,17 +940,17 @@ impl Table {
         None
     }
 
-    /// Visit all live and chained fds currently tracked in the table (for table growth).
-    pub(super) fn visit_fds(&self, mut visit: impl FnMut(RawFd, bool)) {
-        for slot in &self.slots {
+    /// Visit the slot and fd of all live and chained fds in the table (for table growth).
+    pub(super) fn visit_fds(&self, mut visit: impl FnMut(u32, RawFd, bool)) {
+        for (index, slot) in (0u32..).zip(&self.slots) {
             match &slot.state {
                 SlotState::InFlight { op, chained, .. }
                 | SlotState::InFlightShared { op, chained, .. } => {
                     for fd in fds_of(op) {
                         if fd >= 0 {
-                            visit(fd, false);
+                            visit(index, fd, false);
                             if *chained {
-                                visit(fd, true);
+                                visit(index, fd, true);
                             }
                         }
                     }
@@ -958,14 +958,14 @@ impl Table {
                 SlotState::WaitingRearm { op, .. } => {
                     for fd in fds_of(op) {
                         if fd >= 0 {
-                            visit(fd, false);
+                            visit(index, fd, false);
                         }
                     }
                 }
                 SlotState::Quarantined { chained_fds, .. } => {
                     for &fd in chained_fds {
                         if fd >= 0 {
-                            visit(fd, true);
+                            visit(index, fd, true);
                         }
                     }
                 }
