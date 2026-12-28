@@ -248,6 +248,7 @@ impl Io {
             if self.stopped(id, stopping) {
                 return;
             }
+            self.ring_dry = true;
             return self.park_for_rearm(id);
         }
         if !cqe.more() {
@@ -262,7 +263,7 @@ impl Io {
             // Already loaned. Delivering would alias it.
             return None;
         }
-        self.ring_free = self.ring_free.saturating_sub(1);
+        self.ring_took();
         Some(self.landed(i, n))
     }
 

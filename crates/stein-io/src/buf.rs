@@ -86,7 +86,8 @@ static STAMPS: AtomicU32 = AtomicU32::new(1);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Own {
-    /// On the free list, or in the provided ring where the kernel may take it any time.
+    /// On the free list, or the provided ring's, where the kernel may take it any time once
+    /// offered.
     Free,
     /// Taken by [`Bufs::take`], claimed, or handed back in a completion.
     Caller,
@@ -97,6 +98,13 @@ pub enum Own {
 const FREE: u8 = 0;
 const CALLER: u8 = 1;
 const KERNEL: u8 = 2;
+/// Free and the ring's, but not offered to the kernel.
+const IDLE: u8 = 3;
+
+/// Whether the caller or the kernel holds a buffer in this state.
+fn loaned(code: u8) -> bool {
+    matches!(code, CALLER | KERNEL)
+}
 
 /// Largest arena the id width allows.
 pub const MAX_BUFFERS: usize = u16::MAX as usize;
@@ -133,7 +141,8 @@ pub struct Bufs<'a> {
     mem: Pinned<u8>,
     /// Holds `mem` for an arena made here, `None` for a borrowed or leaked one.
     map: Option<Bump>,
-    /// Ids not on loan. Live entries are `free[..free_len]`.
+    /// Ids not on loan are `free[..free_len]`. Idle ring ids stack up from `count - reserved`,
+    /// past what the free list can reach.
     free: Col<'a, u16>,
     /// One [`Own`] per buffer.
     state: Col<'a, u8>,
@@ -142,6 +151,8 @@ pub struct Bufs<'a> {
     free_len: u16,
     /// Buffers `0..reserved` belong to a provided buffer ring, never the free list.
     reserved: u16,
+    /// Ring buffers that are [`IDLE`].
+    idle_len: u16,
     /// What its ids carry.
     stamp: u32,
     _lent: PhantomData<&'a mut [u8]>,
@@ -198,6 +209,7 @@ impl<'a> Bufs<'a> {
             count: count as u16,
             free_len: count as u16,
             reserved: 0,
+            idle_len: 0,
             stamp: STAMPS.fetch_add(1, Ordering::Relaxed),
             _lent: PhantomData,
         };
@@ -220,7 +232,7 @@ impl<'a> Bufs<'a> {
             .state
             .iter()
             .take(self.count as usize)
-            .position(|s| *s != FREE);
+            .position(|s| !matches!(*s, FREE | IDLE));
         if let Some(i) = held {
             return Err(IoError::Loaned(i as u16));
         }
@@ -229,8 +241,10 @@ impl<'a> Bufs<'a> {
         for (i, f) in self.free.iter_mut().take(rest as usize).enumerate() {
             *f = count - 1 - i as u16;
         }
+        self.state[..count as usize].fill(FREE);
         self.free_len = rest;
         self.reserved = n;
+        self.idle_len = 0;
         Ok(())
     }
 
@@ -252,6 +266,32 @@ impl<'a> Bufs<'a> {
         }
         self.set(i, CALLER);
         true
+    }
+
+    /// Keep a free ring buffer from the kernel. False unless it is one and not idle yet.
+    pub(crate) fn rest(&mut self, i: u16) -> bool {
+        if !self.ring_at(i) || self.code_at(i) != Some(FREE) {
+            return false;
+        }
+        self.set(i, IDLE);
+        let at = self.count - self.reserved + self.idle_len;
+        self.free[at as usize] = i;
+        self.idle_len += 1;
+        true
+    }
+
+    /// The ring buffer that went idle last, to offer to the kernel.
+    pub(crate) fn wake(&mut self) -> Option<u16> {
+        self.idle_len = self.idle_len.checked_sub(1)?;
+        let at = self.count - self.reserved + self.idle_len;
+        let i = self.free[at as usize];
+        self.set(i, FREE);
+        Some(i)
+    }
+
+    /// Ring buffers kept from the kernel.
+    pub(crate) fn idle(&self) -> u16 {
+        self.idle_len
     }
 
     /// Bytes in each buffer.
@@ -292,13 +332,13 @@ impl<'a> Bufs<'a> {
 
     /// Out of the free list, held by the caller or the kernel.
     pub fn is_loaned(&self, id: &BufId) -> bool {
-        self.code(id).is_some_and(|c| c != FREE)
+        self.code(id).is_some_and(loaned)
     }
 
     /// Who holds it. `None` for an id the arena does not have.
     pub fn owner(&self, id: &BufId) -> Option<Own> {
         match self.code(id)? {
-            FREE => Some(Own::Free),
+            FREE | IDLE => Some(Own::Free),
             CALLER => Some(Own::Caller),
             _ => Some(Own::Kernel),
         }
@@ -403,9 +443,15 @@ impl<'a> Bufs<'a> {
         i < self.reserved
     }
 
+    /// Ring buffer `i` is the kernel's to pick.
+    #[cfg(all(test, sim))]
+    pub(crate) fn offered_at(&self, i: u16) -> bool {
+        self.ring_at(i) && self.code_at(i) == Some(FREE)
+    }
+
     /// Buffer `i` is out of the free list, held by the caller or the kernel.
     pub(crate) fn loaned_at(&self, i: u16) -> bool {
-        self.code_at(i).is_some_and(|c| c != FREE)
+        self.code_at(i).is_some_and(loaned)
     }
 
     /// Never free the arena. The kernel may still write it.

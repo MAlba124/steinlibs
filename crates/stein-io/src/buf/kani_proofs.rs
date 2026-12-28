@@ -17,10 +17,22 @@ fn check_bufs_invariants(bufs: &Bufs<'_>) {
         free_idx += 1;
     }
 
+    assert!(bufs.idle_len as usize <= reserved);
+    let mut in_idle = [false; 4];
+    let mut idle_idx = 0usize;
+    while idle_idx < bufs.idle_len as usize {
+        let index = bufs.free[count - reserved + idle_idx] as usize;
+        assert!(index < reserved);
+        assert!(!in_idle[index]);
+        in_idle[index] = true;
+        idle_idx += 1;
+    }
+
     let mut index = 0usize;
     while index < count {
         let state = bufs.state[index];
-        assert!(state == FREE || state == CALLER || state == KERNEL);
+        assert!(state == FREE || state == CALLER || state == KERNEL || state == IDLE);
+        assert!(in_idle[index] == (state == IDLE));
         if index < reserved {
             assert!(!in_free[index]);
         } else {
@@ -76,7 +88,7 @@ fn bufs_partition_and_ownership_transitions() {
         let prev_state = bufs.state[target as usize];
         let is_ring = target < bufs.reserved;
 
-        match action % 8 {
+        match action % 10 {
             0 => {
                 // Only returns !ring_at(i) && FREE -> CALLER.
                 let was_empty = bufs.free_len == 0;
@@ -150,19 +162,38 @@ fn bufs_partition_and_ownership_transitions() {
             6 => {
                 // Whoever holds it, CALLER or KERNEL -> FREE, once.
                 let freed = bufs.free(target);
-                assert!(freed == (prev_state != FREE));
-                assert!(bufs.state[target as usize] == FREE);
+                assert!(freed == (prev_state == CALLER || prev_state == KERNEL));
+                let now = if freed { FREE } else { prev_state };
+                assert!(bufs.state[target as usize] == now);
                 kani::cover!(prev_state == KERNEL, "taken back from the kernel");
                 kani::cover!(!freed, "a second free");
             }
+            7 => {
+                // Only transitions ring_at(i) && FREE -> IDLE.
+                let ok = bufs.rest(target);
+                assert!(ok == (is_ring && prev_state == FREE));
+                let now = if ok { IDLE } else { prev_state };
+                assert!(bufs.state[target as usize] == now);
+            }
+            8 => {
+                // IDLE -> FREE, the last one first, and only none when none is idle.
+                let idle = bufs.idle();
+                let woken = bufs.wake();
+                assert!(woken.is_some() == (idle > 0));
+                if let Some(index) = woken {
+                    assert!(bufs.ring_at(index) && bufs.state[index as usize] == FREE);
+                    assert!(bufs.idle() == idle - 1);
+                }
+                kani::cover!(woken.is_some(), "an idle buffer goes to the ring");
+            }
             _ => {
-                // Succeeds iff all 0..count are FREE and new_reserved <= count.
+                // Succeeds iff none of 0..count is held and new_reserved <= count.
                 let new_reserved: u16 = kani::any();
                 kani::assume(new_reserved <= count as u16 + 1);
                 let mut all_free = true;
                 let mut scan = 0usize;
                 while scan < count {
-                    if bufs.state[scan] != FREE {
+                    if bufs.state[scan] != FREE && bufs.state[scan] != IDLE {
                         all_free = false;
                     }
                     scan += 1;

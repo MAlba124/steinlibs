@@ -319,6 +319,26 @@ fn an_arena_past_the_address_space_is_an_error() {
 }
 
 #[test]
+fn an_idle_ring_buffer_is_free_but_never_picked() {
+    let (mut m, mut f, mut l) = arena(6, 16);
+    let mut b = bufs!(m, f, l, 16);
+    b.reserve(4).unwrap();
+    assert!(b.rest(1) && b.rest(3));
+    assert!(!b.rest(3), "idle twice");
+    assert!(!b.rest(4), "a free list buffer went idle");
+    assert!(!b.claim(3), "the kernel picked an idle one");
+    let id = b.mint(3);
+    assert_eq!((b.owner(&id), b.is_loaned(&id)), (Some(Own::Free), false));
+    assert!(!b.release(id) && !b.free(3), "freed twice");
+    let sends = [b.take().unwrap(), b.take().unwrap()];
+    assert_eq!(sends.each_ref().map(BufId::index), [4, 5]);
+    assert_eq!((b.take(), b.idle()), (Err(PoolFull), 2));
+    assert!(b.free(4) && b.free(5));
+    assert_eq!((b.wake(), b.wake(), b.wake()), (Some(3), Some(1), None));
+    assert!(b.claim(3) && !b.rest(3), "a held buffer went idle");
+}
+
+#[test]
 fn loans_are_tracked_for_every_buffer() {
     let (mut m, mut f, mut l) = arena(20, 8);
     let mut b = bufs!(m, f, l, 8);

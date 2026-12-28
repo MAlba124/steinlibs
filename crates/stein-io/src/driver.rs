@@ -94,8 +94,13 @@ pub struct Io {
     bufs: Bufs<'static>,
     /// Provided buffer ring over the first buffers of the arena.
     group: Option<queue::Group>,
-    /// Unclaimed buffers in the ring.
+    /// Unclaimed buffers in the ring. More than half the goal, unless none is idle.
     ring_free: u16,
+    /// Buffers to keep in the ring, the other free ones idle in [`Bufs`]. Only grows, see
+    /// [`Io::grow_ring`].
+    ring_goal: u16,
+    /// The kernel found the ring empty since the last [`Io::grow_ring`].
+    ring_dry: bool,
     /// Closes go out as batch entries, see [`Io::close`].
     ring_close: bool,
     /// Adopted mailboxes. A post goes only to one of these, and a ring one, which a ring
@@ -202,6 +207,8 @@ impl Io {
             bufs,
             group: None,
             ring_free: 0,
+            ring_goal: 0,
+            ring_dry: false,
             ring_close: false,
             peers: Vec::new(),
             owned: Vec::with_capacity(FD_ROOM),
@@ -233,12 +240,13 @@ impl Io {
             let _ = self.bufs.reserve(0);
             return;
         };
-        for i in 0..entries {
-            let m = self.buffer(i, 0, u32::MAX);
-            let _ = self.q.provide(g, i, m);
-        }
         self.group = Some(g);
-        self.ring_free = entries;
+        self.ring_goal = entries.min(RING_START);
+        // The lowest wake first.
+        for i in (0..entries).rev() {
+            self.bufs.rest(i);
+        }
+        self.fill_ring();
     }
 
     /// The backend this driver started on.
@@ -307,25 +315,63 @@ impl Io {
         true
     }
 
-    /// Offer ring buffer `i` to the kernel again.
+    /// Offer free ring buffer `i` to the kernel, or keep it while the ring has enough.
     fn give_back(&mut self, i: u16) {
-        let Some(g) = self.group else {
-            return;
-        };
-        let m = self.buffer(i, 0, u32::MAX);
-        if self.q.provide(g, i, m).is_ok() {
-            self.ring_free = self.ring_free.saturating_add(1);
+        if self.ring_free >= self.ring_goal || !self.offer(i) {
+            self.bufs.rest(i);
         }
     }
 
-    /// Provided ring buffers, zero if receives pick a buffer at submission.
+    fn offer(&mut self, i: u16) -> bool {
+        let Some(g) = self.group else {
+            return false;
+        };
+        let m = self.buffer(i, 0, u32::MAX);
+        let offered = self.q.provide(g, i, m).is_ok();
+        self.ring_free += u16::from(offered);
+        offered
+    }
+
+    /// Offer idle buffers up to the goal, the last used first.
+    fn fill_ring(&mut self) {
+        while self.ring_free < self.ring_goal
+            && let Some(i) = self.bufs.wake()
+        {
+            if !self.offer(i) {
+                self.bufs.rest(i);
+                return;
+            }
+        }
+    }
+
+    /// A buffer left the ring. Below half the goal it is filled again, so a receive at a time
+    /// cycles through few buffers and a burst finds more.
+    fn ring_took(&mut self) {
+        self.ring_free = self.ring_free.saturating_sub(1);
+        if self.ring_free <= self.ring_goal / 2 {
+            self.fill_ring();
+        }
+    }
+
+    /// Double the goal if the kernel found the ring dry since the last call. Once for all the
+    /// receives that ended by it.
+    fn grow_ring(&mut self) {
+        if !self.ring_dry {
+            return;
+        }
+        self.ring_dry = false;
+        self.ring_goal = self.ring_goal.saturating_mul(2).min(self.bufs.reserved());
+        self.fill_ring();
+    }
+
+    /// Buffers set aside for the provided ring, zero if receives pick a buffer at submission.
     pub fn provided_buffers(&self) -> usize {
         self.bufs.reserved() as usize
     }
 
     /// Buffers not held by the caller, free list plus ring.
     pub fn available(&self) -> usize {
-        self.bufs.available() + self.ring_free as usize
+        self.bufs.available() + self.ring_free as usize + self.bufs.idle() as usize
     }
 
     /// Excludes ops whose completion is queued but not yet taken.
@@ -645,6 +691,11 @@ impl Io {
     /// completions until some are taken, so go on with a tick that does not wait.
     pub fn flush(&mut self) -> Result<(), IoError> {
         self.retry_rearms();
+        // A readiness backend may run the ring dry right here and no edge follows, so go on
+        // while idle buffers filled it. Each turn uses some up, and none come back meanwhile.
+        while self.ring_dry && self.ring_free > 0 {
+            self.retry_rearms();
+        }
         let stuck = !self.parked.is_empty() && self.close_parked();
         self.q.submit()?;
         if stuck {
@@ -724,6 +775,13 @@ impl Io {
         self.fd_counts.truncate(len);
     }
 
+    /// Lower the ring's goal, so a small arena keeps buffers idle, for the simulation.
+    #[cfg(all(test, sim))]
+    pub(crate) fn lower_ring_goal(&mut self, goal: u16) {
+        // Those offered already stay, so the goal is met once they were taken.
+        self.ring_goal = self.ring_goal.min(goal.max(1));
+    }
+
     /// Counts and lists that are empty once no op is in flight, for the simulation.
     #[cfg(all(test, sim))]
     pub(crate) fn leftovers(&self) -> usize {
@@ -765,10 +823,15 @@ impl Io {
             }
         }
         let ring_bufs = 0..self.bufs.reserved();
-        let in_ring = ring_bufs.filter(|bid| !self.bufs.loaned_at(*bid)).count();
+        let in_ring = ring_bufs.filter(|bid| self.bufs.offered_at(*bid)).count();
         if self.group.is_some() && usize::from(self.ring_free) != in_ring {
             let free = self.ring_free;
             return Some(format!("{free} ring buffers count as free, {in_ring} are"));
+        }
+        let idle = self.bufs.idle();
+        if idle > 0 && self.ring_free <= self.ring_goal / 2 {
+            let (free, goal) = (self.ring_free, self.ring_goal);
+            return Some(format!("{free} of {goal} in the ring with {idle} idle"));
         }
         let spans = self.span_slots.iter().enumerate();
         for (pos, slot_index) in spans {
@@ -782,7 +845,7 @@ impl Io {
 
     /// States a schedule should reach, for the simulation's count of them.
     #[cfg(all(test, sim))]
-    pub(crate) fn odd(&mut self) -> [(&'static str, bool); 16] {
+    pub(crate) fn odd(&mut self) -> [(&'static str, bool); 18] {
         let waiting = self.ops.first_rearm();
         let quarantined = self.ops.quarantined();
         let peers = self.parked.iter().filter(|(_, _, ring)| *ring).count();
@@ -809,6 +872,8 @@ impl Io {
                 "ring of buffers dry",
                 self.group.is_some() && self.ring_free == 0,
             ),
+            ("ring buffers idle", self.bufs.idle() > 0),
+            ("ring of buffers to grow", self.ring_dry),
             ("mailbox poll deferred", self.mail_rearm),
             ("wake poll deferred", self.wake_rearm),
             ("close parked", !self.parked.is_empty()),
@@ -1309,6 +1374,7 @@ impl Io {
 
     /// Arm receives that had no buffer at submission, oldest first, plus deferred own polls.
     fn retry_rearms(&mut self) {
+        self.grow_ring();
         self.retry_own_rearms();
         // One that waits again joins the end, so the walk stops at the last one here now.
         let last = self.ops.last_rearm();
@@ -1414,6 +1480,9 @@ const REGIONS: usize = 8;
 const DRAIN: Duration = Duration::from_secs(2);
 /// Completions reaped per batch.
 const HARVEST: usize = 64;
+/// Buffers in the provided ring at first. The kernel takes them in turn, so all of them end
+/// up in memory.
+const RING_START: u16 = 16;
 /// Queue slots beyond two per op, for the driver's own entries.
 const SPARE_SLOTS: usize = 16;
 

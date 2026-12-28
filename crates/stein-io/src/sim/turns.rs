@@ -184,6 +184,9 @@ impl Turn {
         if rng.chance(300) {
             io.shrink_fd_counts(rng.between(0, 12) as usize);
         }
+        if rng.chance(500) {
+            io.lower_ring_goal(rng.between(1, 4) as u16);
+        }
         let region = io.add_region(vec![0u8; REGION].into_boxed_slice());
         let region = region.map_err(|error| broken(format!("no region, {error}")))?;
         let mut turn = Turn {
