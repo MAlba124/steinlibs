@@ -1,4 +1,5 @@
-//! Slots and their sides are made on first use, so what a queue touches follows its peak use.
+//! Slots are made on first use and sides written by the ops that need one, so what a queue
+//! touches follows its peak use.
 
 use super::*;
 
@@ -150,13 +151,24 @@ fn a_queue_that_ends_unmaps_its_memory(want: Want) {
 }
 
 #[cfg(target_os = "linux")]
-fn a_new_queue_touches_no_side(want: Want) {
+fn a_side_is_touched_only_by_an_op_that_needs_it(want: Want) {
+    let mut got = [0u8; 4];
+    let socket = UdpSocket::bind("127.0.0.1:0").expect("bind");
+    socket.set_nonblocking(true).expect("nonblocking");
     let mut queue = start(want, Owned::new(1000, 64));
     let first = queue.sides.at(0).cast();
     let last = queue.sides.at(999).cast();
     assert_eq!([first, last].map(page_resident), [Some(false), Some(false)]);
-    queue.fresh_slot().expect("a slot");
-    assert_eq!(page_resident(first), Some(true));
+    for user in 0..1000 {
+        queue.push(Op::Nop, user).expect("push");
+    }
+    finish(&mut queue, 0..1000);
+    assert_eq!([first, last].map(page_resident), [Some(false), Some(false)]);
+    let fd = Fd::Raw(socket.as_raw_fd());
+    let mem = mem(&mut got);
+    let key = queue.push(Op::RecvFrom { fd, mem }, 0).expect("push");
+    let used = queue.sides.at(key.slot() as usize).cast();
+    assert_eq!(page_resident(used), Some(true));
 }
 
 /// `Pinned::at` clamps, so slots past a view cut short would share a side.
@@ -185,7 +197,7 @@ both!(
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     a_queue_that_ends_unmaps_its_memory,
     #[cfg(target_os = "linux")]
-    a_new_queue_touches_no_side,
+    a_side_is_touched_only_by_an_op_that_needs_it,
     every_slot_has_a_side_of_its_own,
 );
 
@@ -273,17 +285,18 @@ fn the_timer_heap_has_room_for_a_timer_a_slot_and_never_moves() {
     assert_eq!(queue.timer_heap.as_ptr(), place, "the heap moved");
 }
 
-/// The contents of reserved memory are unspecified, so making a slot writes its side.
+/// A side starts as zeros, so the fields of another crate's types must be zeros when new.
+#[cfg(uring)]
 #[test]
-fn a_side_is_written_when_its_slot_is_made() {
-    let mut queue = start(Want::READINESS, Owned::new(2, 0));
-    let side = queue.sides.at(0);
-    // SAFETY: inside the mapping, and no slot uses it yet.
-    unsafe { side.write_bytes(0xff, 1) };
-    assert_eq!(queue.fresh_slot().expect("a slot"), 0);
-    // SAFETY: written just now, plain integers.
-    let lengths = unsafe { ((*side).namelen, (*side).iov.iov_len) };
-    assert_eq!(lengths, (0, 0));
+fn the_ring_types_of_a_new_side_are_zeros() {
+    fn is_zeros<T>(value: &T) -> bool {
+        let start: *const T = value;
+        // SAFETY: both types are integers without padding.
+        let bytes = unsafe { core::slice::from_raw_parts(start.cast::<u8>(), size_of::<T>()) };
+        bytes.iter().all(|byte| *byte == 0)
+    }
+    let side = Side::new();
+    assert!(is_zeros(&side.ts) && is_zeros(&side.how));
 }
 
 #[test]

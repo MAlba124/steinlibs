@@ -758,8 +758,8 @@ pub struct Queue {
     engine: Engine,
     /// The mapping `sides` and `rings` view. Forgotten once a drain timed out.
     kernel: Option<Bump>,
-    /// Headers the kernel reads and writes by address, one per slot. Written up to
-    /// `slots.len()`.
+    /// Headers the kernel reads and writes by address, one per slot. Zero until an op
+    /// writes its own.
     sides: Pinned<Side>,
     /// Provided buffer ring pages, see [`Queue::add_ring`].
     rings: Pinned<u8>,
@@ -1139,7 +1139,8 @@ impl Queue {
         }
     }
 
-    /// Make the next slot and its side, the only entry of the empty free list.
+    /// Make the next slot, the only entry of the empty free list. Its side stays untouched,
+    /// so it takes no memory before an op needs it.
     #[cold]
     #[inline(never)]
     fn fresh_slot(&mut self) -> Result<u32, IoError> {
@@ -1147,9 +1148,6 @@ impl Queue {
         if next >= self.store.ops {
             return Err(IoError::OpsFull);
         }
-        // SAFETY: one of the `store.ops` sides, and no entry of the kernel names it as its
-        // slot does not exist yet.
-        unsafe { self.sides.at(next).write(Side::new()) };
         self.slots.push(Slot::new()).map_err(|_| IoError::OpsFull)?;
         self.free = next as u32;
         Ok(self.free)

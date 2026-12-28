@@ -65,7 +65,8 @@ impl Member {
     pub(super) const FIRST: Member = Member::Started { misses: 0 };
 }
 
-/// Structures the kernel reads by address.
+/// Structures the kernel reads by address. Integers and pointers, so all zeros is a value,
+/// which is how one starts. An op writes what it uses, as a reused slot has old contents.
 #[repr(C)]
 pub(super) struct Side {
     #[cfg(uring)]
@@ -79,6 +80,7 @@ pub(super) struct Side {
     pub(super) control: ControlRoom,
 }
 
+#[cfg(any(test, kani))]
 impl Side {
     pub(super) fn new() -> Side {
         Side {
@@ -333,7 +335,7 @@ pub(super) fn reserve(store: &Owned, ready: bool) -> Result<Tables, IoError> {
     })
 }
 
-/// `pages` ring pages of `page_bytes`, aligned to that, and then `ops` sides, not written.
+/// `pages` ring pages of `page_bytes`, aligned to that, and then `ops` zero sides, not written.
 pub(super) fn reserve_kernel(
     ops: usize,
     pages: usize,
@@ -349,12 +351,12 @@ pub(super) fn reserve_kernel(
     let map = Bump::reserve(bytes).map_err(refused)?;
     let ring_base = map.alloc_raw(ring_bytes, page_bytes).map_err(refused)?;
     let side_base = map
-        .alloc_raw(side_bytes, align_of::<Side>())
+        .alloc_raw_zeroed(side_bytes, align_of::<Side>())
         .map_err(refused)?;
     Ok(KernelTables {
         // SAFETY: `ring_bytes` bytes of `map`, which is held as long as the view.
         rings: unsafe { Pinned::view(ring_base, ring_bytes) },
-        // SAFETY: as above, room for `ops` sides at their alignment.
+        // SAFETY: as above, room for `ops` sides at their alignment, valid as they are zero.
         sides: unsafe { Pinned::view(side_base.cast(), ops) },
         map,
     })
