@@ -145,6 +145,7 @@ impl Arena {
     /// `align` applies to the offset. The base is page aligned, so the address is aligned
     /// too for any `align` up to the page size. [`ArenaError::BadAlign`] when it is not a
     /// power of two, zero included.
+    #[inline]
     pub fn alloc(&mut self, len: usize, align: usize) -> Result<Span, ArenaError> {
         if !align.is_power_of_two() {
             return Err(ArenaError::BadAlign(align));
@@ -168,6 +169,7 @@ impl Arena {
     }
 
     /// Copy `bytes` in, unaligned, and return where they landed.
+    #[inline]
     pub fn push_bytes(&mut self, bytes: &[u8]) -> Result<Span, ArenaError> {
         let span = self.alloc(bytes.len(), 1)?;
         self.bytes_mut(span).copy_from_slice(bytes);
@@ -175,6 +177,7 @@ impl Arena {
     }
 
     /// The bytes of `span`. A span past the cursor reads empty.
+    #[inline]
     pub fn bytes(&self, span: Span) -> &[u8] {
         let Some(end) = span.at.checked_add(span.len) else {
             return &[];
@@ -187,6 +190,7 @@ impl Arena {
     }
 
     /// The bytes of `span` to write. A span past the cursor reads empty.
+    #[inline]
     pub fn bytes_mut(&mut self, span: Span) -> &mut [u8] {
         let Some(end) = span.at.checked_add(span.len) else {
             return &mut [];
@@ -341,6 +345,7 @@ fn page() -> usize {
 }
 
 /// `v` rounded up to a multiple of `to`, a power of two, `None` past `usize::MAX`.
+#[inline]
 fn round_up(v: usize, to: usize) -> Option<usize> {
     debug_assert!(to.is_power_of_two(), "round to {to}");
     Some(v.checked_add(to - 1)? & !(to - 1))

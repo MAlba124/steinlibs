@@ -64,7 +64,7 @@ impl Interner {
 
     /// The id for `s`, interned on first sight.
     pub fn intern(&mut self, s: &str) -> Result<u32, ArenaError> {
-        let h = fnv(s.as_bytes());
+        let h = hash(s.as_bytes());
         let (at, found) = self.probe(s, h);
         if let Some(id) = found {
             return Ok(id);
@@ -86,13 +86,15 @@ impl Interner {
 
     /// Unknown ids read empty.
     pub fn get(&self, id: u32) -> &str {
-        let bytes = self
-            .spans
+        // SAFETY: every span was pushed from a `&str` and nothing writes the arena after.
+        unsafe { core::str::from_utf8_unchecked(self.held(id)) }
+    }
+
+    #[inline]
+    fn held(&self, id: u32) -> &[u8] {
+        self.spans
             .get(id as usize)
-            .map(|s| self.bytes.bytes(*s))
-            .unwrap_or(&[]);
-        // Never fails, the bytes came from `&str`.
-        core::str::from_utf8(bytes).unwrap_or("")
+            .map_or(&[], |span| self.bytes.bytes(*span))
     }
 
     /// Slot of `s` with its id, or the empty slot to fill.
@@ -102,7 +104,9 @@ impl Interner {
         loop {
             match self.table[at] {
                 EMPTY => return (at, None),
-                id if self.hashes[id as usize] == h && self.get(id) == s => return (at, Some(id)),
+                id if self.hashes[id as usize] == h && self.held(id) == s.as_bytes() => {
+                    return (at, Some(id));
+                }
                 _ => at = (at + 1) & mask,
             }
         }
@@ -133,13 +137,32 @@ fn free_slot(table: &[u32], mask: usize, h: u64) -> usize {
     at
 }
 
-fn fnv(bytes: &[u8]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x100_0000_01b3);
+/// Eight bytes a step. Not keyed, so whoever picks the strings can still make them collide.
+fn hash(bytes: &[u8]) -> u64 {
+    let (words, rest) = bytes.as_chunks::<8>();
+    let mut state = start(bytes.len());
+    for word in words {
+        state = step(state, u64::from_le_bytes(*word));
     }
-    h
+    // At most seven bytes are left, their count goes in the eighth. Gathered in a register,
+    // as a word loaded right after narrower stores stalls.
+    let mut last = 0;
+    for byte in rest.iter().rev() {
+        last = last << 8 | u64::from(*byte);
+    }
+    step(state, last | (rest.len() as u64) << 56)
+}
+
+#[inline]
+fn start(len: usize) -> u64 {
+    0x9e37_79b9_7f4a_7c15 ^ len as u64
+}
+
+/// A folded multiply. It is zero for a `word` equal to `state`, so the state is kept in.
+#[inline]
+fn step(state: u64, word: u64) -> u64 {
+    let wide = u128::from(state ^ word) * 0xd6e8_feb8_6659_fd93;
+    state ^ wide as u64 ^ (wide >> 64) as u64
 }
 
 #[cfg(test)]

@@ -75,7 +75,10 @@ fn any_chunks(total: u32, free: u128) -> (Chunks, u128, u128) {
 }
 
 fn chunks_with(total: u32, taken: u128, used: u128) -> Chunks {
+    let low = kani::any();
+    kani::assume(low <= taken.trailing_ones().min(total));
     Chunks {
+        low,
         base: core::ptr::null_mut(),
         chunk: 4096,
         total,
@@ -96,6 +99,7 @@ fn well_formed(chunks: &Chunks) {
     assert!(taken & !used == 0);
     assert!(chunks.out == taken.count_ones());
     assert!(chunks.idle == (used & !taken).count_ones());
+    assert!(chunks.low <= taken.trailing_ones().min(chunks.total));
 }
 
 /// Leaves the mapping alone, there is none.

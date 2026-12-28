@@ -83,6 +83,7 @@ impl Bump {
 
     /// `align` is a power of two, so the round up is a mask, not a divide. The address is
     /// aligned, not the offset, as the base is only page aligned.
+    #[inline]
     fn take(&self, len: usize, align: usize) -> Result<usize, ArenaError> {
         if !align.is_power_of_two() {
             return Err(ArenaError::BadAlign(align));
@@ -109,6 +110,7 @@ impl Bump {
     }
 
     /// [`Bump::take`] with reused bytes cleared.
+    #[inline]
     fn take_zero(&self, len: usize, align: usize) -> Result<usize, ArenaError> {
         let dirty = self.high.get();
         let at = self.take(len, align)?;
@@ -118,6 +120,7 @@ impl Bump {
 
     /// Zero the just handed out `at..end` up to `dirty`, the high-water mark from before.
     /// The rest is fresh pages.
+    #[inline]
     fn clear(&self, at: usize, end: usize, dirty: usize) {
         if at < dirty {
             // SAFETY: inside the mapping and just handed out, so unaliased.
@@ -126,6 +129,7 @@ impl Bump {
     }
 
     /// [`Bump::alloc_raw`] with every byte zero. Fresh pages are not written.
+    #[inline]
     pub(crate) fn alloc_raw_zeroed(
         &self,
         len: usize,
@@ -143,6 +147,7 @@ impl Bump {
     /// Low level interface, as are [`Bump::grow_last`] and [`Bump::free_last`]. The
     /// `Allocator` impl for `&Bump` is built on them and is the safe way to put collections
     /// on a bump.
+    #[inline]
     pub fn alloc_raw(&self, len: usize, align: usize) -> Result<NonNull<u8>, ArenaError> {
         let at = self.take(len, align)?;
         // SAFETY: inside the mapping, base is never null.
@@ -155,6 +160,7 @@ impl Bump {
     ///
     /// The returned pointer is `start` again, but valid for the grown length. Any older
     /// pointer may reach the old length only.
+    #[inline]
     pub fn grow_last(&self, start: *const u8, old_len: usize, more: usize) -> Option<NonNull<u8>> {
         let offset = start.addr().checked_sub(self.base.addr())?;
         let cursor = self.len.get();
@@ -173,6 +179,7 @@ impl Bump {
     }
 
     /// [`Bump::grow_last`] with the added bytes zero. Fresh pages are not written.
+    #[inline]
     pub(crate) fn grow_last_zeroed(
         &self,
         start: *const u8,
@@ -188,6 +195,7 @@ impl Bump {
     /// Cut the region `start..start + old_len` to its first `new_len` bytes, giving the rest
     /// back when it is the newest. Returns a base-derived pointer as [`Bump::grow_last`]
     /// does, `None` for a pointer below the arena.
+    #[inline]
     pub(crate) fn shrink_last_from(
         &self,
         start: *const u8,
@@ -220,6 +228,7 @@ impl Bump {
     /// length, counting every successful [`Bump::grow_last`]. The caller exclusively owns
     /// all of `start..start + len`, so no other live region lies in it, and never
     /// accesses it again.
+    #[inline]
     pub unsafe fn free_last(&self, start: *const u8, len: usize) -> bool {
         let Some(at) = start.addr().checked_sub(self.base.addr()) else {
             return false;
@@ -286,9 +295,15 @@ impl Bump {
     /// A copy of `bytes`, unaligned.
     #[allow(clippy::mut_from_ref)]
     pub fn copy(&self, bytes: &[u8]) -> Result<&mut [u8], ArenaError> {
-        let out = self.alloc_bytes(bytes.len())?;
-        out.copy_from_slice(bytes);
-        Ok(out)
+        let at = self.take(bytes.len(), 1)?;
+        // Not cleared first, the copy writes every byte.
+        // SAFETY: inside the mapping and just handed out, so `bytes` cannot overlap it, and
+        // all of it is written before the slice is formed.
+        unsafe {
+            let start = self.base.add(at);
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), start, bytes.len());
+            Ok(core::slice::from_raw_parts_mut(start, bytes.len()))
+        }
     }
 
     /// A copy of `s`.
@@ -322,6 +337,20 @@ mod tests {
             let q = b.alloc_raw(1, align).unwrap().as_ptr() as usize;
             assert_eq!(q % align, 0, "align {align}");
             assert!(q >= p + 3 && q - (p + 3) < align, "align {align}");
+        }
+    }
+
+    #[test]
+    fn a_copy_over_used_bytes_holds_only_its_own() {
+        let mut bump = Bump::reserve(1 << 16).unwrap();
+        for len in [0usize, 1, 7, 64, 4097] {
+            bump.alloc_bytes(1 << 13).unwrap().fill(0xff);
+            bump.reset();
+            let bytes: Vec<u8> = (0..len).map(|at| at as u8).collect();
+            assert_eq!(bump.copy(&bytes).unwrap(), bytes, "{len} bytes");
+            // What follows a copy still reads zero.
+            assert!(bump.alloc_bytes(64).unwrap().iter().all(|byte| *byte == 0));
+            bump.reset();
         }
     }
 

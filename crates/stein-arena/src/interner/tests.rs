@@ -88,3 +88,32 @@ fn default_interner_is_usable_at_default_cap() {
     assert_eq!(interner.get(first_id), "hello");
     assert_eq!(interner.get(second_id), "world");
 }
+
+#[test]
+fn keys_apart_only_in_trailing_nuls_hash_apart() {
+    let mut seen = std::collections::HashSet::new();
+    for first in 0..128u8 {
+        for len in 1..=24 {
+            let mut key = vec![0; len];
+            key[0] = first;
+            // Not by the length alone, that puts them in neighbouring slots.
+            assert!(
+                seen.insert(hash(&key) >> 8),
+                "{first} then {} nuls",
+                len - 1
+            );
+        }
+    }
+}
+
+/// A word equal to the state zeroes the multiply, which must not forget what came before.
+#[test]
+fn a_word_equal_to_the_state_keeps_the_prefix() {
+    let count = if cfg!(miri) { 100 } else { 10_000u64 };
+    let mut seen = std::collections::HashSet::new();
+    for head in 0..count {
+        let state = step(start(16), head);
+        let key = [head.to_le_bytes(), state.to_le_bytes()].concat();
+        assert!(seen.insert(hash(&key)), "head {head}");
+    }
+}

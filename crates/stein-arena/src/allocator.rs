@@ -22,6 +22,7 @@ fn dangling(align: usize) -> Result<NonNull<u8>, AllocError> {
 // blocks never reach the bump, so a block whose end is the cursor is always the newest. An
 // older block that shrank ends below every later one, so its new end is never the cursor.
 unsafe impl Allocator for &Bump {
+    #[inline]
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
         if layout.size() == 0 {
             return Ok(NonNull::slice_from_raw_parts(dangling(layout.align())?, 0));
@@ -32,6 +33,7 @@ unsafe impl Allocator for &Bump {
         Ok(NonNull::slice_from_raw_parts(start, layout.size()))
     }
 
+    #[inline]
     fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
         if layout.size() == 0 {
             return self.allocate(layout);
@@ -42,6 +44,7 @@ unsafe impl Allocator for &Bump {
         Ok(NonNull::slice_from_raw_parts(start, layout.size()))
     }
 
+    #[inline]
     unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
         if layout.size() > 0 {
             // SAFETY: `ptr` is a live block of `layout.size()` bytes from this bump, and the
@@ -50,6 +53,7 @@ unsafe impl Allocator for &Bump {
         }
     }
 
+    #[inline]
     unsafe fn grow(
         &self,
         ptr: NonNull<u8>,
@@ -75,6 +79,7 @@ unsafe impl Allocator for &Bump {
         Ok(fresh)
     }
 
+    #[inline]
     unsafe fn grow_zeroed(
         &self,
         ptr: NonNull<u8>,
@@ -99,6 +104,7 @@ unsafe impl Allocator for &Bump {
         Ok(fresh)
     }
 
+    #[inline]
     unsafe fn shrink(
         &self,
         ptr: NonNull<u8>,

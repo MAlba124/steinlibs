@@ -56,6 +56,8 @@ pub struct Chunks {
     chunk: usize,
     total: u32,
     out: u32,
+    /// No chunk below it is free, so a take looks from here.
+    low: u32,
     /// Free chunks that may hold pages.
     idle: u32,
     taken: Bits,
@@ -96,6 +98,7 @@ impl Chunks {
             chunk,
             total,
             out: 0,
+            low: 0,
             idle: 0,
             taken: Bits::clear(total),
             used: Bits::clear(total),
@@ -131,7 +134,8 @@ impl Chunks {
         if count == 0 || count > self.total - self.out {
             return None;
         }
-        let mut at = self.taken.find(false, 0, self.total);
+        let mut at = self.taken.find(false, self.low, self.total);
+        self.low = at;
         while count <= self.total - at {
             let end = self.taken.find(true, at, at + count);
             if end == at + count {
@@ -158,6 +162,7 @@ impl Chunks {
             return Err(ArenaError::NotOut(run));
         }
         self.taken.set(run, false);
+        self.low = self.low.min(run.at);
         self.out -= run.count;
         self.idle += run.count;
         Ok(())
@@ -191,16 +196,23 @@ impl Chunks {
     /// parts, for a caller that must not hold its lock over the system call.
     pub fn take_idle(&mut self, keep: u32) -> Option<Run> {
         let most = self.idle.checked_sub(keep).filter(|most| *most > 0)?;
-        let is_idle = |at: u32| {
-            let (word, bit) = ((at / 64) as usize, at % 64);
-            (self.used.0[word] & !self.taken.0[word]) >> bit & 1 == 1
-        };
-        let last = (0..self.total).rev().find(|at| is_idle(*at))?;
-        let count = (0..=last)
+        let idle_word = |word: usize| self.used.0[word] & !self.taken.0[word];
+        let top = (0..self.used.0.len())
             .rev()
-            .take(most as usize)
-            .take_while(|at| is_idle(*at))
-            .count() as u32;
+            .find(|word| idle_word(*word) != 0)?;
+        let last = top as u32 * 64 + 63 - idle_word(top).leading_zeros();
+        // Whole words down from `last`, each counted from the bit the run reached.
+        let mut count = 0;
+        while count < most && count <= last {
+            let at = last - count;
+            let (word, bit) = ((at / 64) as usize, at % 64);
+            let ones = (idle_word(word) << (63 - bit)).leading_ones();
+            count += ones;
+            if ones <= bit {
+                break;
+            }
+        }
+        let count = count.min(most);
         let run = Run {
             at: last + 1 - count,
             count,
