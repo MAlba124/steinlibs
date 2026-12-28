@@ -135,13 +135,10 @@ impl Bump {
         }
     }
 
-    /// [`Bump::alloc_raw`] with every byte zero. Fresh pages are not written.
+    /// [`Bump::alloc_raw`] with every byte zero. Fresh pages are not written, so they take
+    /// no memory until used.
     #[inline]
-    pub(crate) fn alloc_raw_zeroed(
-        &self,
-        len: usize,
-        align: usize,
-    ) -> Result<NonNull<u8>, ArenaError> {
+    pub fn alloc_raw_zeroed(&self, len: usize, align: usize) -> Result<NonNull<u8>, ArenaError> {
         let at = self.take_zero(len, align)?;
         // SAFETY: inside the mapping, base is never null.
         Ok(unsafe { NonNull::new_unchecked(self.base.add(at)) })

@@ -44,6 +44,20 @@ fn raw_allocations_are_aligned_and_disjoint() {
 }
 
 #[test]
+fn raw_zeroed_bytes_are_aligned_and_zero_over_reused_ones() {
+    let mut b = Bump::reserve(1 << 20).unwrap();
+    b.alloc_bytes(100).unwrap().fill(0xFF);
+    b.reset();
+    b.alloc_raw(3, 1).unwrap();
+    let start = b.alloc_raw_zeroed(4096, 64).unwrap();
+    assert_eq!(start.as_ptr().addr() % 64, 0);
+    // SAFETY: just handed out, zeroed and not written since.
+    let bytes = unsafe { core::slice::from_raw_parts(start.as_ptr(), 4096) };
+    assert!(bytes.iter().all(|&x| x == 0));
+    assert_eq!(b.alloc_raw_zeroed(1, 3), Err(ArenaError::BadAlign(3)));
+}
+
+#[test]
 fn only_the_newest_region_grows_in_place() {
     let b = Bump::reserve(1 << 16).unwrap();
     let a = b.alloc_raw(16, 8).unwrap();
