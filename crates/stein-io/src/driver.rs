@@ -10,6 +10,7 @@ use rustix::io::Errno;
 
 use crate::buf::{Buf, BufId, Bufs, Own};
 use crate::error::IoError;
+use crate::fd_table::{Entry, FdTable};
 use crate::net;
 use crate::op::{Completion, Kind, Op, OpId};
 use crate::pinned::Pinned;
@@ -54,7 +55,7 @@ impl Storage {
 }
 
 /// Op counts for a single descriptor number.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, PartialEq)]
 struct FdCounts {
     live: u32,
     /// Slots of the live ops, xored. With one live it is that op's slot.
@@ -62,6 +63,15 @@ struct FdCounts {
     /// Ops that look the number up some time after the submit, members of a chain and what
     /// [`Io::submit_late`] takes. Cancelled ones too.
     chained: u32,
+}
+
+// SAFETY: three zero counts.
+unsafe impl Entry for FdCounts {
+    const EMPTY: FdCounts = FdCounts {
+        live: 0,
+        slots: 0,
+        chained: 0,
+    };
 }
 
 /// The driver. Owns an arena of equal buffers, an operation table and the descriptors it
@@ -95,7 +105,7 @@ pub struct Io {
     owned: Vec<Option<OwnedFd>>,
     done: VecDeque<Completion>,
     /// Per-descriptor live and chained op counts, indexed by fd number.
-    fd_counts: Vec<FdCounts>,
+    fd_counts: FdTable<FdCounts>,
     /// Memory held for the driver's life, by [`Region`].
     regions: Vec<Pinned<u8>>,
     /// Compact index of slots holding `Payload::Region` for O(active_spans) conflict checks.
@@ -180,6 +190,7 @@ impl Io {
             return Err(IoError::TooManySlots(store.ops));
         }
         let bufs = Bufs::owned(store.bufs, buf_size)?;
+        let fd_counts = FdTable::with_len(FD_ROOM).map_err(queue::refused)?;
         let mut q = Queue::new(store.queue, setup).map_err(|r| r.error)?;
         // Cancelled ops keep their queue slot until the kernel lets go, so up to one each.
         let slots = q.room();
@@ -195,7 +206,7 @@ impl Io {
             peers: Vec::new(),
             owned: Vec::with_capacity(FD_ROOM),
             done: VecDeque::with_capacity(cap * 2),
-            fd_counts: vec![FdCounts::default(); FD_ROOM],
+            fd_counts,
             regions: Vec::with_capacity(REGIONS),
             span_slots: Vec::with_capacity(slots),
             mail: None,
@@ -1240,7 +1251,7 @@ impl Io {
         if needed <= from {
             return;
         }
-        self.fd_counts.resize(needed, FdCounts::default());
+        self.fd_counts.cover_or_abort(needed);
         let fd_counts = &mut self.fd_counts;
         self.ops.visit_fds(|slot, fd, is_chained| {
             if let Some(index) = usize::try_from(fd)
@@ -1346,7 +1357,7 @@ impl Drop for Io {
         for (_, file, _) in self.parked.drain(..) {
             core::mem::forget(file);
         }
-        for (slot, counts) in self.owned.iter_mut().zip(&self.fd_counts) {
+        for (slot, counts) in self.owned.iter_mut().zip(self.fd_counts.iter()) {
             if counts.chained > 0 {
                 core::mem::forget(slot.take());
             }

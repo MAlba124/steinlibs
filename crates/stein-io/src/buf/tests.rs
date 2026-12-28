@@ -280,6 +280,44 @@ fn an_owned_arena_frees_and_takes_like_a_borrowed_one() {
     assert!(matches!(Bufs::owned(0, 32), Err(IoError::BadArena { .. })));
 }
 
+/// The second arena of a process too, which the heap would hand out as used memory to clear.
+#[cfg(all(target_os = "linux", not(miri)))]
+#[test]
+fn an_owned_arena_takes_memory_only_for_buffers_used() {
+    use crate::fd_table::page_resident;
+    const SIZE: u32 = 64 << 10;
+    for round in 0..2 {
+        let mut bufs = Bufs::owned(8, SIZE).expect("arena");
+        let (used, unused) = (bufs.take().unwrap(), bufs.take().unwrap());
+        assert!(bufs.bytes_mut(&used).iter().all(|byte| *byte == 0));
+        bufs.bytes_mut(&used).fill(1);
+        let first_page = |bufs: &Bufs, id: &BufId| page_resident(bufs.bytes(id).as_ptr());
+        assert_eq!(first_page(&bufs, &used), Some(true), "round {round}");
+        assert_eq!(first_page(&bufs, &unused), Some(false), "round {round}");
+    }
+}
+
+/// What the kernel may still write stays mapped.
+#[cfg(all(target_os = "linux", not(miri)))]
+#[test]
+fn a_leaked_arena_stays_mapped() {
+    let mut bufs = Bufs::owned(2, 4096).expect("arena");
+    let id = bufs.take().unwrap();
+    let start = bufs.bytes(&id).as_ptr();
+    bufs.leak();
+    drop(bufs);
+    assert!(crate::fd_table::page_resident(start).is_some());
+}
+
+/// 2^48 bytes, more than a process can map.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn an_arena_past_the_address_space_is_an_error() {
+    let refused = Bufs::owned(MAX_BUFFERS, u32::MAX).err();
+    let refused = refused.expect("mapped");
+    assert!(matches!(refused, IoError::Kernel(rustix::io::Errno::NOMEM)));
+}
+
 #[test]
 fn loans_are_tracked_for_every_buffer() {
     let (mut m, mut f, mut l) = arena(20, 8);

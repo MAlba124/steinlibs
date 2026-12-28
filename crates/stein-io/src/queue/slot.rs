@@ -14,6 +14,7 @@ use stein_arena::{ArenaError, Bump, Grow};
 
 use super::{NONE, Op};
 use crate::error::IoError;
+use crate::fd_table::{Entry, FdTable};
 use crate::pinned::Pinned;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -214,10 +215,37 @@ impl List {
     }
 }
 
+/// A [`List`] as a watch keeps it, one past each slot, so all zeros is the empty one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Kept {
+    head: u32,
+    tail: u32,
+}
+
+impl Kept {
+    const EMPTY: Kept = Kept { head: 0, tail: 0 };
+
+    /// [`NONE`] wraps to zero.
+    pub(super) fn of(list: List) -> Kept {
+        Kept {
+            head: list.head.wrapping_add(1),
+            tail: list.tail.wrapping_add(1),
+        }
+    }
+
+    pub(super) fn list(self) -> List {
+        List {
+            head: self.head.wrapping_sub(1),
+            tail: self.tail.wrapping_sub(1),
+        }
+    }
+}
+
 /// Whether a descriptor's file description blocks, asked once per watch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub(super) enum Blocks {
-    Unknown,
+    Unknown = 0,
     Yes,
     No,
 }
@@ -229,22 +257,23 @@ pub(super) struct Watch {
     pub(super) added: bool,
     /// Lacks `O_NONBLOCK`, so an accept on it waits for readable first.
     pub(super) blocks: Blocks,
-    pub(super) read: List,
-    pub(super) write: List,
+    pub(super) read: Kept,
+    pub(super) write: Kept,
     /// Polls, each tried on any edge.
-    pub(super) poll: List,
+    pub(super) poll: Kept,
 }
 
 /// `Owned::new` promises under 32 bytes a number.
 const _: () = assert!(size_of::<Watch>() < 32);
 
-impl Watch {
-    pub(super) const EMPTY: Watch = Watch {
+// SAFETY: false, `Blocks::Unknown` and empty lists are all zeros.
+unsafe impl Entry for Watch {
+    const EMPTY: Watch = Watch {
         added: false,
         blocks: Blocks::Unknown,
-        read: List::EMPTY,
-        write: List::EMPTY,
-        poll: List::EMPTY,
+        read: Kept::EMPTY,
+        write: Kept::EMPTY,
+        poll: Kept::EMPTY,
     };
 }
 
@@ -301,7 +330,7 @@ impl Owned {
 pub(super) struct Tables {
     pub(super) kernel: KernelTables,
     pub(super) slots: Grow<Slot>,
-    pub(super) watches: Vec<Watch>,
+    pub(super) watches: FdTable<Watch>,
     pub(super) timer_heap: Vec<Timer>,
 }
 
@@ -317,12 +346,9 @@ pub(super) struct KernelTables {
 pub(super) fn reserve(store: &Owned, ready: bool) -> Result<Tables, IoError> {
     let kernel = reserve_kernel(store.ops, store.pages, super::page_size())?;
     let slots = Grow::reserve(store.ops).map_err(refused)?;
-    let (mut watches, mut timer_heap) = (Vec::new(), Vec::new());
+    let (mut watches, mut timer_heap) = (FdTable::new(), Vec::new());
     if ready {
-        watches
-            .try_reserve_exact(store.fds)
-            .map_err(|_| NO_MEMORY)?;
-        watches.resize(store.fds, Watch::EMPTY);
+        watches = FdTable::with_len(store.fds).map_err(refused)?;
         timer_heap
             .try_reserve_exact(store.ops)
             .map_err(|_| NO_MEMORY)?;
@@ -365,7 +391,7 @@ pub(super) fn reserve_kernel(
 const NO_MEMORY: IoError = IoError::Kernel(Errno::NOMEM);
 
 #[cold]
-fn refused(error: ArenaError) -> IoError {
+pub(crate) fn refused(error: ArenaError) -> IoError {
     match error {
         ArenaError::Map(code) => {
             let errno = if (1..4096).contains(&code) {
@@ -382,6 +408,27 @@ fn refused(error: ArenaError) -> IoError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The watch table never writes an empty entry, so one must read as such from zeros.
+    #[test]
+    fn a_zero_watch_is_the_empty_one() {
+        // SAFETY: what `Entry` promises, checked here.
+        let zeros: Watch = unsafe { core::mem::zeroed() };
+        assert_eq!(zeros, Watch::EMPTY);
+        for list in [zeros.read, zeros.write, zeros.poll] {
+            assert_eq!(list.list(), List::EMPTY);
+        }
+        assert_eq!(Kept::of(List::EMPTY), Kept::EMPTY);
+    }
+
+    #[test]
+    fn a_kept_list_reads_back() {
+        for (head, tail) in [(0, 0), (3, 1), (super::super::MAX_SLOTS - 1, 0)] {
+            let list = List { head, tail };
+            assert_eq!(Kept::of(list).list(), list);
+            assert_ne!(Kept::of(list), Kept::EMPTY);
+        }
+    }
 
     #[test]
     fn a_mapping_the_kernel_refuses_keeps_its_errno() {

@@ -64,3 +64,15 @@ fn a_forgotten_descriptor_no_longer_wakes_the_poller() {
     let woken = poll(&mut fds, Some(&rustix::time::Timespec::default()));
     assert_eq!(woken, Ok(0), "still watched");
 }
+
+/// A wait on a high number takes the page of its entry and no more.
+#[cfg(all(target_os = "linux", not(miri)))]
+#[test]
+fn a_new_watch_table_takes_no_memory() {
+    use crate::fd_table::page_resident;
+    let q = Queue::new(Owned::new(8, 8192), Setup::new(Want::READINESS)).expect("a queue");
+    for number in [0, 4096, 8191] {
+        let at = (&raw const q.watches[number]).cast();
+        assert_eq!(page_resident(at), Some(false), "number {number}");
+    }
+}

@@ -1,4 +1,4 @@
-//! Buffer arena. One allocation split into equal buffers, handed out by id.
+//! Buffer arena. One mapping split into equal buffers, handed out by id.
 //!
 //! Ids are 16 bits to match the `io_uring` buffer id width. Each buffer is free, the
 //! caller's, or the kernel's, and only the caller's are readable or writable through the
@@ -9,8 +9,11 @@ use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicU32, Ordering};
 
+use stein_arena::Bump;
+
 use crate::error::{IoError, PoolFull};
 use crate::pinned::Pinned;
+use crate::queue::refused;
 
 /// A buffer the caller holds. Made only by its arena and never copied, so a call that
 /// takes one by value spends it, and an id of another arena names nothing here.
@@ -128,6 +131,8 @@ impl<T> DerefMut for Col<'_, T> {
 pub struct Bufs<'a> {
     /// The arena. Raw, since the kernel writes buffers it holds while the caller reads others.
     mem: Pinned<u8>,
+    /// Holds `mem` for an arena made here, `None` for a borrowed or leaked one.
+    map: Option<Bump>,
     /// Ids not on loan. Live entries are `free[..free_len]`.
     free: Col<'a, u16>,
     /// One [`Own`] per buffer.
@@ -141,6 +146,9 @@ pub struct Bufs<'a> {
     stamp: u32,
     _lent: PhantomData<&'a mut [u8]>,
 }
+
+// Only the cursor in `map` is a `Cell`, and nothing reads or moves it after the start.
+impl core::panic::RefUnwindSafe for Bufs<'_> {}
 
 /// How many bytes of state an arena of `count` buffers needs, one per buffer.
 pub const fn state_bytes(count: usize) -> usize {
@@ -165,6 +173,7 @@ impl<'a> Bufs<'a> {
         }
         Ok(Bufs::start(
             Pinned::borrowed(mem),
+            None,
             Col::Lent(free),
             Col::Lent(state),
             size,
@@ -174,6 +183,7 @@ impl<'a> Bufs<'a> {
 
     fn start(
         mem: Pinned<u8>,
+        map: Option<Bump>,
         free: Col<'a, u16>,
         state: Col<'a, u8>,
         size: u32,
@@ -181,6 +191,7 @@ impl<'a> Bufs<'a> {
     ) -> Bufs<'a> {
         let mut b = Bufs {
             mem,
+            map,
             free,
             state,
             size,
@@ -399,7 +410,7 @@ impl<'a> Bufs<'a> {
 
     /// Never free the arena. The kernel may still write it.
     pub(crate) fn leak(&mut self) {
-        self.mem.leak();
+        core::mem::forget(self.map.take());
     }
 
     /// Off the free list, marked `code`.
@@ -471,12 +482,18 @@ impl<'a> Bufs<'a> {
 }
 
 impl Bufs<'static> {
-    /// `count` buffers of `size` bytes, allocated here and freed on drop.
+    /// `count` buffers of `size` bytes, mapped here and unmapped on drop. A buffer takes
+    /// memory on its first use.
     pub fn owned(count: usize, size: u32) -> Result<Bufs<'static>, IoError> {
         let bytes = count.saturating_mul(size as usize);
         let count = count_of(bytes, size)?;
+        let map = Bump::reserve(bytes).map_err(refused)?;
+        let base = map.alloc_raw_zeroed(bytes, 1).map_err(refused)?;
+        // SAFETY: `bytes` bytes of `map`, which is held or leaked as long as the view.
+        let mem = unsafe { Pinned::view(base, bytes) };
         Ok(Bufs::start(
-            Pinned::new(vec![0u8; bytes].into_boxed_slice()),
+            mem,
+            Some(map),
             Col::Own(vec![0u16; count].into_boxed_slice()),
             Col::Own(vec![FREE; state_bytes(count)].into_boxed_slice()),
             size,

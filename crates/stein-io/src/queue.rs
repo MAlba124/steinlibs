@@ -26,6 +26,7 @@ use rustix::io::Errno;
 use stein_arena::{Bump, Grow};
 
 use crate::error::IoError;
+use crate::fd_table::FdTable;
 use crate::pinned::Pinned;
 
 #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
@@ -56,6 +57,8 @@ pub(crate) use poller::fds;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use rustix::fs::{Statx, StatxTimestamp};
 pub use slot::Owned;
+#[cfg(feature = "driver")]
+pub(crate) use slot::refused;
 
 use hold::Holds;
 use slot::{Behind, Member, PushMode, Side, Slot, State, Timer, Watch};
@@ -770,7 +773,7 @@ pub struct Queue {
     store: Owned,
     /// Readiness state per fd number, grown for higher ones, see [`Owned::new`]. Empty on
     /// the ring.
-    watches: Vec<Watch>,
+    watches: FdTable<Watch>,
     /// Head of the list of used slots that are free again.
     free: u32,
     live: u32,
@@ -809,7 +812,7 @@ impl core::panic::RefUnwindSafe for Queue {}
 
 impl Queue {
     /// Start a queue and reserve the tables `store` asks for. Slots and what the kernel
-    /// reads of them take memory on first use, the watch table of a readiness backend at once.
+    /// reads of them take memory on first use, and so do the watches of a readiness backend.
     ///
     /// Refuses more slots than a key can name, and tables that cannot be reserved, with
     /// `ENOMEM` for a size past the address space. The store comes back with the error.
@@ -917,7 +920,7 @@ impl Queue {
     /// made without one wait on descriptors. No-op on the ring.
     pub fn reserve_fds(&mut self, n: usize) {
         if matches!(self.engine, Engine::Ready(_)) && self.watches.len() < n {
-            self.watches.resize(n, Watch::EMPTY);
+            self.watches.cover_or_abort(n);
         }
     }
 

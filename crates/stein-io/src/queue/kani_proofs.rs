@@ -998,7 +998,7 @@ pub(super) fn ready_queue<const SLOTS: usize>(
     queue: &mut core::mem::ManuallyDrop<Queue>,
     slots: &mut [Slot; SLOTS],
     sides: &mut [core::mem::MaybeUninit<Side>; SLOTS],
-    watches: Vec<Watch>,
+    watches: FdTable<Watch>,
 ) {
     let sides = core::ptr::NonNull::from(sides).cast::<Side>();
     let queue: *mut Queue = &raw mut **queue;

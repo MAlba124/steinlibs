@@ -2,6 +2,9 @@
 //! touches follows its peak use.
 
 use super::*;
+use crate::fd_table::Entry;
+#[cfg(target_os = "linux")]
+use crate::fd_table::page_resident;
 
 fn start(want: Want, store: Owned) -> Queue {
     Queue::new(store, Setup::new(want)).expect("a queue")
@@ -13,16 +16,6 @@ fn finish(queue: &mut Queue, users: core::ops::Range<u64>) {
         assert_eq!(wait(queue, user, &mut seen).result(), Ok(0));
     }
     assert_eq!(queue.in_flight(), 0);
-}
-
-/// Whether the page of `at` is in memory, `None` if it is not mapped.
-#[cfg(target_os = "linux")]
-fn page_resident(at: *mut u8) -> Option<bool> {
-    let page_start = at.map_addr(|addr| addr & !(page_size() - 1));
-    let mut resident = 0u8;
-    // SAFETY: only asks about one page, and writes one byte for it.
-    let code = unsafe { libc::mincore(page_start.cast(), 1, &mut resident) };
-    (code == 0).then_some(resident & 1 == 1)
 }
 
 fn a_new_queue_has_made_no_slot_and_offers_them_all(want: Want) {
@@ -158,12 +151,18 @@ fn a_side_is_touched_only_by_an_op_that_needs_it(want: Want) {
     let mut queue = start(want, Owned::new(1000, 64));
     let first = queue.sides.at(0).cast();
     let last = queue.sides.at(999).cast();
-    assert_eq!([first, last].map(page_resident), [Some(false), Some(false)]);
+    assert_eq!(
+        [first, last].map(|at| page_resident(at)),
+        [Some(false), Some(false)]
+    );
     for user in 0..1000 {
         queue.push(Op::Nop, user).expect("push");
     }
     finish(&mut queue, 0..1000);
-    assert_eq!([first, last].map(page_resident), [Some(false), Some(false)]);
+    assert_eq!(
+        [first, last].map(|at| page_resident(at)),
+        [Some(false), Some(false)]
+    );
     let fd = Fd::Raw(socket.as_raw_fd());
     let mem = mem(&mut got);
     let key = queue.push(Op::RecvFrom { fd, mem }, 0).expect("push");
@@ -236,10 +235,7 @@ fn a_push_refused_by_a_broken_chain_leaves_its_fresh_slot_free() {
 #[test]
 fn a_ring_makes_no_watches_and_no_timers() {
     let queue = start(Want::Uring, Owned::new(4, usize::MAX));
-    assert_eq!(
-        (queue.watches.capacity(), queue.timer_heap.capacity()),
-        (0, 0)
-    );
+    assert_eq!((queue.watches.room(), queue.timer_heap.capacity()), (0, 0));
     let store = queue.into_store().expect("nothing in flight");
     assert_eq!(store.fds, usize::MAX);
 }

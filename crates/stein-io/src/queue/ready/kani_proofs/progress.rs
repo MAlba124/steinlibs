@@ -6,6 +6,7 @@
 use core::mem::MaybeUninit;
 
 use super::super::*;
+use crate::fd_table::FdTable;
 use crate::queue::MAX_RW_COUNT;
 use crate::queue::kani_proofs::{queue_room, ready_queue};
 use crate::queue::poller;
@@ -56,7 +57,7 @@ fn try_whole(op: fn(Fd, Mem) -> Op, whole: bool, most: u32) {
     let mut slots = [Slot::new(); 1];
     let mut sides = [const { MaybeUninit::<Side>::uninit() }; 1];
     let mut queue = queue_room();
-    ready_queue(&mut queue, &mut slots, &mut sides, Vec::new());
+    ready_queue(&mut queue, &mut slots, &mut sides, FdTable::new());
     let (base, len): (usize, u32) = (kani::any(), kani::any());
     // Addresses of a process end there, and the solver's own do not go further.
     kani::assume(len <= most && base < 1 << 47);
@@ -181,7 +182,7 @@ fn ready_a_timeout_of_any_length_gets_a_deadline() {
     let mut slots = [Slot::new(); 1];
     let mut sides = [const { MaybeUninit::<Side>::uninit() }; 1];
     let mut queue = queue_room();
-    ready_queue(&mut queue, &mut slots, &mut sides, Vec::new());
+    ready_queue(&mut queue, &mut slots, &mut sides, FdTable::new());
     queue.timer_heap = Vec::with_capacity(1);
     let now = any_clock();
     // SAFETY: one thread.
@@ -229,7 +230,7 @@ fn ready_a_tick_sleeps_no_longer_than_it_may() {
     let mut slots = [Slot::new(); 1];
     let mut sides = [const { MaybeUninit::<Side>::uninit() }; 1];
     let mut queue = queue_room();
-    ready_queue(&mut queue, &mut slots, &mut sides, Vec::new());
+    ready_queue(&mut queue, &mut slots, &mut sides, FdTable::new());
     let now = any_clock();
     // SAFETY: one thread.
     unsafe { NOW = Some(now) };

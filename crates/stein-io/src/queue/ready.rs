@@ -21,9 +21,10 @@ use std::time::{Duration, Instant};
 use rustix::io::Errno;
 
 use super::poller::sys as os;
-use super::slot::{Blocks, List, PushMode, Slot, State, TimerEntry, Watch};
+use super::slot::{Blocks, Kept, List, PushMode, Slot, State, TimerEntry, Watch};
 use super::{Cqe, F_BUFFER, F_MORE, FOREVER, Fd, Mem, NONE, Op, POSITION, Queue, ring_entry};
 use crate::error::IoError;
+use crate::fd_table::Entry;
 
 /// Count a state the simulation wants to reach. Nothing in any other build.
 macro_rules! seen {
@@ -244,24 +245,20 @@ impl Queue {
     #[cold]
     pub(super) fn cover(&mut self, fd: usize) -> bool {
         let n = fd.saturating_add(1).next_power_of_two();
-        let more = n.saturating_sub(self.watches.len());
-        if self.watches.try_reserve_exact(more).is_err() {
-            return false;
-        }
-        self.watches.resize(n, Watch::EMPTY);
-        true
+        self.watches.cover(n).is_ok()
     }
 
     fn list(&mut self, fd: RawFd, on: Wait) -> List {
         let w = &self.watches[fd as usize];
         match on {
-            Wait::Read => w.read,
-            Wait::Write => w.write,
-            Wait::Poll => w.poll,
+            Wait::Read => w.read.list(),
+            Wait::Write => w.write.list(),
+            Wait::Poll => w.poll.list(),
         }
     }
 
     fn set_list(&mut self, fd: RawFd, on: Wait, l: List) {
+        let l = Kept::of(l);
         let w = &mut self.watches[fd as usize];
         match on {
             Wait::Read => w.read = l,

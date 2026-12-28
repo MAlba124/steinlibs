@@ -9,6 +9,7 @@ pub mod dir;
 #[cfg(feature = "driver")]
 pub mod driver;
 pub mod error;
+mod fd_table;
 #[cfg(feature = "driver")]
 pub mod file;
 pub mod msg;

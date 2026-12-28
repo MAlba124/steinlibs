@@ -14,8 +14,10 @@
 //! What a try of an op finds is up to the solver, [`attempt_any`] stands for the syscalls.
 
 use core::mem::{ManuallyDrop, MaybeUninit};
+use core::ptr::NonNull;
 
 use super::super::*;
+use crate::fd_table::FdTable;
 use crate::queue::kani_proofs::{queue_room, ready_queue};
 use crate::queue::poller;
 use crate::queue::slot::Side;
@@ -378,9 +380,9 @@ fn any_state(
         watches[fd] = Watch {
             added,
             blocks: Blocks::Unknown,
-            read,
-            write,
-            poll,
+            read: Kept::of(read),
+            write: Kept::of(write),
+            poll: Kept::of(poll),
         };
         fd += 1;
     }
@@ -466,7 +468,7 @@ fn check(queue: &Queue, named: usize, before: &Before, forgot: Option<usize>) ->
         let watch = watches[fd];
         let mut side = 0;
         while side < SIDES.len() {
-            let list = [watch.read, watch.write, watch.poll][side];
+            let list = [watch.read, watch.write, watch.poll][side].list();
             assert!(list.is_empty() || watch.added);
             let mut place = [NONE; SLOTS];
             places(list, links, &mut place);
@@ -536,8 +538,9 @@ macro_rules! queue_in_any_state {
         let mut sides = [const { MaybeUninit::<Side>::uninit() }; SLOTS];
         let (retry, done, $before) = any_state(&mut slots, $layout, $done_order);
         let mut watches = ManuallyDrop::new($before.watches);
-        // SAFETY: never dropped and never grown, every descriptor is below its length.
-        let watches = unsafe { Vec::from_raw_parts(watches.as_mut_ptr(), FDS, FDS) };
+        // SAFETY: written, and reached only through the table. Every descriptor is below its
+        // length, so it never grows.
+        let watches = unsafe { FdTable::lent(NonNull::from(&mut *watches).cast(), FDS) };
         let mut $queue = queue_room();
         ready_queue(&mut $queue, &mut slots, &mut sides, watches);
         ($queue.retry, $queue.done) = (retry, done);
