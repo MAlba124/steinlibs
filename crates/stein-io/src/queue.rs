@@ -1456,8 +1456,15 @@ impl Queue {
     /// A write to one that is full may fail with `EAGAIN` there. `epoll` runs in push order and chains nothing, there a linked
     /// send only goes whole.
     ///
-    /// On the ring a chain reaches the kernel in one submit, as the kernel ends a chain at
-    /// the end of each. A push that finds the submission queue full submits only the
+    /// On the ring a chain goes to the kernel in one submit, as the kernel ends a chain at
+    /// the end of each. A kernel short of memory may still take only its first members. The
+    /// rest go in with a later submit as a chain of their own, which waits for none of the
+    /// first ones and does not fail with them. So a later member may run or end before an
+    /// earlier one, and a [`Queue::close`] there may free a number that an earlier member has
+    /// yet to look up, see [`Queue::in_chain`]. Nothing reports the cut. Where the order must
+    /// hold, push the next op once the completion of the one before is taken.
+    ///
+    /// A push that finds the submission queue full submits only the
     /// entries before the chain. The submission queue holds the slot count rounded up to a
     /// power of two, at most 4096 entries, so only a queue of more slots can build a chain
     /// longer than it. The member past it is refused with [`IoError::OpsFull`], which ends

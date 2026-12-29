@@ -480,8 +480,9 @@ impl Io {
     /// goes out before the next. A send linked to the next waits for all its bytes, so a
     /// short one on a stream fails the chain too. A write does not. One the kernel cuts short
     /// ends the chain, though the driver writes the rest and tells the whole count.
-    /// On the ring it reaches the kernel in one submit, see [`Queue::link`]. A member it
-    /// cannot take is refused and ends it. Epoll runs all in order and fails none, a linked
+    /// On the ring it goes to the kernel in one submit, but one short of memory may cut it,
+    /// and then the rest waits for nothing before the cut, see [`Queue::link`]. A member the
+    /// ring cannot take is refused and ends it. Epoll runs all in order and fails none, a linked
     /// send still goes whole. Ends at the first op not chained on, or when [`Io::flush`] or
     /// [`Io::tick`] submits. Ends too at a call that fails or queues no entry, a receive
     /// waiting for a buffer, a connect or post settled at once, a plain close, so no later
