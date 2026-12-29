@@ -27,7 +27,8 @@ ChainStates == {"Closed", "Open", "Broken"}
 SqKinds == {"Op", "Close", "Nop", "OwnNop", "Cancel"}
 KernelStages == {"None", "Held", "TaskWork", "Running"}
 KernelOpKinds == {"None", "Normal", "ReadWrite", "Blocking", "Close", "Nop"}
-CqeKinds == {"Op", "CancelMiss"}
+CqeKinds == {"Op", "CancelMiss", "CancelAlready"}
+AheadKinds == {"Clear", "Runs", "Landed"}
 
 \* System state variables
 VARIABLES
@@ -59,6 +60,8 @@ EmptySlot ==
      afterChain  |-> FALSE,
      void        |-> FALSE,
      apart       |-> FALSE,
+     ahead       |-> "Clear",
+     earlier     |-> {},          \* Members before it in its chain not reaped yet, checks only
      waitNext    |-> NoSlot,
      waitNextGen |-> 0]
 
@@ -77,6 +80,7 @@ EmptyKOp ==
      next    |-> NoSlot,
      opKind  |-> "None",
      gen     |-> 0,
+     polled  |-> FALSE,          \* A worker missed the cancel and left the op to a poll
      chained |-> FALSE]
 
 OwnNopSqe ==
@@ -110,13 +114,17 @@ SlotHasOpCqe(targetSlot) ==
 FreshGen(targetSlot) ==
     IF ~HasStaleEntry(targetSlot, 0, slots, sq, kOp, cq) THEN 0 ELSE 1
 
-\* Allow ReadWrite cancel miss nondeterminism whenever a submitted batch cancels a ReadWrite op
+\* Ops a cancel may fail to stop though they run, a ReadWrite one at the device, and a Blocking
+\* one that a worker is about to leave to a poll (EALREADY, before Linux 7.3.3)
+Missable == {"ReadWrite", "Blocking"}
+
+\* Allow cancel miss nondeterminism whenever a submitted batch cancels a Missable op
 RwMissForSubmit(shouldSubmit, entries) ==
     IF shouldSubmit /\ \E idx \in 1..Len(entries) :
         entries[idx].kind = "Cancel"
-        /\ (kOp[entries[idx].slot].opKind = "ReadWrite"
+        /\ (kOp[entries[idx].slot].opKind \in Missable
             \/ (slots[entries[idx].slot].state = "Flying"
-                /\ slots[entries[idx].slot].opKind = "ReadWrite"))
+                /\ slots[entries[idx].slot].opKind \in Missable))
     THEN BOOLEAN
     ELSE {FALSE}
 
@@ -133,6 +141,8 @@ SlotOk(rec) ==
     /\ rec.afterChain \in BOOLEAN
     /\ rec.void \in BOOLEAN
     /\ rec.apart \in BOOLEAN
+    /\ rec.ahead \in AheadKinds
+    /\ rec.earlier \subseteq Slots
     /\ rec.waitNext \in Slots \cup {NoSlot}
     /\ rec.waitNextGen \in Gens
 
@@ -147,6 +157,7 @@ KOpOk(req) ==
     /\ req.next \in Slots \cup {NoSlot}
     /\ req.opKind \in KernelOpKinds
     /\ req.gen \in Gens
+    /\ req.polled \in BOOLEAN
     /\ req.chained \in BOOLEAN
 
 CqeOk(cqe) ==
@@ -196,7 +207,17 @@ ApplySubmitBatch(entries, idx, inChain, prevSlot, st, rwMiss) ==
     IF idx > Len(entries) THEN st
     ELSE LET entry == entries[idx]
          IN IF entry.kind = "Cancel" THEN
-                IF /\ st.kOp[entry.slot].stage = "Running"
+                IF /\ rwMiss
+                   /\ st.kOp[entry.slot].stage = "Running"
+                   /\ st.kOp[entry.slot].gen = entry.gen
+                   /\ st.kOp[entry.slot].opKind = "Blocking"
+                   /\ ~st.kOp[entry.slot].polled
+                THEN ApplySubmitBatch(
+                        entries, idx + 1, FALSE, NoSlot,
+                        [st EXCEPT !.kOp[entry.slot].polled = TRUE,
+                                   !.cq = Append(@, [kind |-> "CancelAlready", slot |-> entry.slot, gen |-> entry.gen])],
+                        rwMiss)
+                ELSE IF /\ st.kOp[entry.slot].stage = "Running"
                    /\ st.kOp[entry.slot].gen = entry.gen
                    /\ st.kOp[entry.slot].opKind # "Close"
                    /\ ~(rwMiss /\ st.kOp[entry.slot].opKind = "ReadWrite")
@@ -225,6 +246,7 @@ ApplySubmitBatch(entries, idx, inChain, prevSlot, st, rwMiss) ==
                          next    |-> NoSlot,
                          opKind  |-> kKind,
                          gen     |-> entry.gen,
+                         polled  |-> FALSE,
                          chained |-> (inChain \/ entry.linked)]
                     nextSt ==
                         IF inChain THEN
@@ -239,11 +261,11 @@ ApplySubmitBatch(entries, idx, inChain, prevSlot, st, rwMiss) ==
                     nextSt, rwMiss)
 
 \* A submit that stopped short leaves rest. A member at its head lost the one before it, so
-\* the kernel starts it on its own (Ring.cuts and Reap.start_cut)
+\* the kernel starts it on its own, beside those before the cut (Ring.cuts and Reap.start_cut)
 StartCut(rest, curSlots) ==
     LET entry == Head(rest)
     IN IF entry.kind \in {"Op", "Nop"} /\ curSlots[entry.slot].member = "Held"
-       THEN [curSlots EXCEPT ![entry.slot].member = "Started"]
+       THEN [curSlots EXCEPT ![entry.slot].member = "Started", ![entry.slot].ahead = "Runs"]
        ELSE curSlots
 
 \* Push one non-linked SQE into sq, submitting full sq first when ringChained = 0
@@ -345,7 +367,9 @@ PushOp(slot, opKind) ==
                                             IF linked THEN "Held" ELSE "Started", after, FALSE)]
                           armedSt ==
                               IF linked THEN
-                                  [armedBase EXCEPT !.slots[chainTail].waitNext = slot,
+                                  [armedBase EXCEPT !.slots[slot].earlier =
+                                                        mended.slots[chainTail].earlier \cup {chainTail},
+                                                    !.slots[chainTail].waitNext = slot,
                                                     !.slots[chainTail].waitNextGen = armGen]
                               ELSE armedBase
                           pushedSt ==
@@ -524,7 +548,7 @@ FlushBehindSlot(slot) ==
     /\ LET rec == slots[slot]
        IN IF rec.behind = "Op" THEN
             \E rwMiss \in RwMissForSubmit(Len(sq) = SqCap, sq) :
-                LET entry == [kind |-> IF rec.void THEN "Nop" ELSE "Op", slot |-> slot, gen |-> rec.gen, linked |-> FALSE]
+                LET entry == [kind |-> IF rec.void \/ rec.afterChain THEN "Nop" ELSE "Op", slot |-> slot, gen |-> rec.gen, linked |-> FALSE]
                     res == PushUnlinkedSqe(entry, [CurState EXCEPT !.slots[slot].behind = "None"], rwMiss)
                 IN /\ slots' = res.slots
                    /\ sq' = res.sq
@@ -610,7 +634,49 @@ KernelCompleteOp(slot, outcome, nextInTaskWork) ==
           /\ cq' = res.cq
           /\ fdPending' = IF req.opKind = "Close" THEN [fdPending EXCEPT ![slot] = FALSE] ELSE fdPending
 
-\* Queue.reap and Ring.reap consume head CQE, run close_after, free slot, and call start_member
+\* The kernel started nextSlot, with others before it still there if beside (Reap.start_member,
+\* start_beside and member_ended)
+Promote(curSlots, curBehind, nextSlot, beside) ==
+    LET old == curSlots[nextSlot]
+        asks == old.member = "HeldMissed"
+        again == ~beside /\ old.ahead = "Landed"
+        next ==
+            [old EXCEPT
+                !.misses = IF old.member \in {"Held", "HeldMissed"} THEN 0 ELSE @,
+                !.member = "Started",
+                !.behind = IF asks THEN "Cancel" ELSE IF again THEN "Op" ELSE @,
+                !.ahead = IF ~beside THEN "Clear" ELSE IF old.ahead = "Clear" THEN "Runs" ELSE @]
+        added == IF old.behind = "None" /\ next.behind # "None" THEN 1 ELSE 0
+    IN [slots |-> [curSlots EXCEPT ![nextSlot] = next], behindCount |-> curBehind + added]
+
+\* Free slot, whose member had rec, and promote the one behind it (Reap.member_ended). With
+\* members before the cut still there, that one takes its place behind them (Reap.relink), else
+\* a close whose nop landed early sends the nop again
+EndMember(slot, rec) ==
+    LET nextSlot == rec.waitNext
+        nextGen == rec.waitNextGen
+        freed ==
+            [other \in Slots |->
+                IF other = slot THEN EmptySlot ELSE [slots[other] EXCEPT !.earlier = @ \ {slot}]]
+        baseBehind == IF rec.behind # "None" THEN behindCount - 1 ELSE behindCount
+        before == {other \in Slots :
+            /\ slots[other].state = "Flying"
+            /\ slots[other].waitNext = slot
+            /\ slots[other].waitNextGen = rec.gen}
+        nextLives ==
+            /\ nextSlot # NoSlot
+            /\ freed[nextSlot].state = "Flying"
+            /\ freed[nextSlot].gen = nextGen
+        runs == rec.ahead = "Runs" /\ before # {}
+        linked ==
+            [other \in Slots |->
+                IF runs /\ other \in before
+                THEN [freed[other] EXCEPT !.waitNext = nextSlot, !.waitNextGen = nextGen]
+                ELSE freed[other]]
+    IN IF ~nextLives THEN [slots |-> freed, behindCount |-> baseBehind]
+       ELSE Promote(linked, baseBehind, nextSlot, runs)
+
+\* Queue.reap and Ring.reap consume head CQE, run close_after, free slot, and call member_ended
 Reap ==
     /\ Len(cq) > 0
     /\ cq' = Tail(cq)
@@ -618,7 +684,7 @@ Reap ==
     /\ LET cqe == Head(cq)
            slot == cqe.slot
            rec == slots[slot]
-       IN IF cqe.kind = "CancelMiss" THEN
+       IN IF cqe.kind \in {"CancelMiss", "CancelAlready"} THEN
             /\ UNCHANGED fdPending
             /\ IF rec.gen = cqe.gen /\ rec.state = "Flying" /\ rec.member # "HeldMissed" THEN
                 IF rec.member = "Held" THEN
@@ -635,27 +701,21 @@ Reap ==
           ELSE
             /\ rec.gen = cqe.gen
             /\ rec.state = "Flying"
-            /\ LET nextSlot == rec.waitNext
-                   nextSlotGen == rec.waitNextGen
-                   baseBehind == IF rec.behind # "None" THEN behindCount - 1 ELSE behindCount
-                   freedSlots == [slots EXCEPT ![slot] = EmptySlot]
-               IN /\ IF /\ nextSlot # NoSlot
-                        /\ freedSlots[nextSlot].state = "Flying"
-                        /\ freedSlots[nextSlot].gen = nextSlotGen
-                        /\ freedSlots[nextSlot].member \in {"Held", "HeldMissed"}
-                     THEN
-                       IF freedSlots[nextSlot].member = "Held" THEN
-                           /\ slots' = [freedSlots EXCEPT ![nextSlot].member = "Started", ![nextSlot].misses = 0]
-                           /\ behindCount' = baseBehind
-                       ELSE
-                           /\ slots' = [freedSlots EXCEPT ![nextSlot].member = "Started",
-                                                          ![nextSlot].misses = 0,
-                                                          ![nextSlot].behind = "Cancel"]
-                           /\ behindCount' = IF freedSlots[nextSlot].behind # "Cancel" THEN baseBehind + 1 ELSE baseBehind
-                     ELSE
-                       /\ slots' = freedSlots
-                       /\ behindCount' = baseBehind
-                  /\ fdPending' = IF rec.afterChain THEN [fdPending EXCEPT ![slot] = FALSE] ELSE fdPending
+            /\ IF rec.afterChain /\ rec.ahead # "Clear" THEN
+                /\ LET landed == [slots EXCEPT ![slot].ahead = "Landed"]
+                       res ==
+                           IF rec.waitNext # NoSlot
+                              /\ slots[rec.waitNext].state = "Flying"
+                              /\ slots[rec.waitNext].gen = rec.waitNextGen
+                           THEN Promote(landed, behindCount, rec.waitNext, TRUE)
+                           ELSE [slots |-> landed, behindCount |-> behindCount]
+                   IN /\ slots' = res.slots
+                      /\ behindCount' = res.behindCount
+                /\ UNCHANGED fdPending
+               ELSE
+                /\ slots' = EndMember(slot, rec).slots
+                /\ behindCount' = EndMember(slot, rec).behindCount
+                /\ fdPending' = IF rec.afterChain THEN [fdPending EXCEPT ![slot] = FALSE] ELSE fdPending
 
 \* ---- Next-State Relation and Fairness ----
 
@@ -731,7 +791,7 @@ BehindCountSound ==
     /\ \A slot \in Slots :
         slots[slot].behind = "Op" =>
             /\ slots[slot].state = "Flying"
-            /\ slots[slot].apart
+            /\ slots[slot].apart \/ slots[slot].afterChain
             /\ ~SlotInSq(slot)
             /\ kOp[slot].stage = "None"
             /\ ~SlotHasOpCqe(slot)
@@ -755,7 +815,15 @@ NoStrandedChainMember ==
                 /\ slots[pred].waitNextGen = slots[slot].gen
     /\ \A slot \in Slots :
         slots[slot].state = "Flying" =>
-            (slots[slot].behind = "Op" \/ SlotInSq(slot) \/ kOp[slot].stage # "None" \/ SlotHasOpCqe(slot))
+            \/ slots[slot].behind = "Op"
+            \/ SlotInSq(slot)
+            \/ kOp[slot].stage # "None"
+            \/ SlotHasOpCqe(slot)
+            \/ /\ slots[slot].ahead = "Landed"
+               /\ \E pred \in Slots :
+                    /\ slots[pred].state = "Flying"
+                    /\ slots[pred].waitNext = slot
+                    /\ slots[pred].waitNextGen = slots[slot].gen
 
 \* Every kernel-Held op is still tracked as Held or HeldMissed by the queue
 KernelHeldMeansQueueHeld ==
@@ -774,6 +842,35 @@ MissedCancelNotForgotten ==
                 /\ slots[pred].waitNext = slot
                 /\ slots[pred].waitNextGen = slots[slot].gen
                 /\ SlotHasOpCqe(pred)
+
+\* A Blocking op that runs once cancelled has a cancel on its way, or a word that one missed it
+\* or that the member before it ended, whose reap asks again
+CancelStillAsked ==
+    \A slot \in Slots :
+        (/\ slots[slot].state = "Flying"
+         /\ slots[slot].cancel
+         /\ kOp[slot].stage = "Running"
+         /\ kOp[slot].opKind = "Blocking") =>
+            \/ slots[slot].behind = "Cancel"
+            \/ \E idx \in 1..Len(sq) :
+                sq[idx].kind = "Cancel" /\ sq[idx].slot = slot /\ sq[idx].gen = slots[slot].gen
+            \/ \E idx \in 1..Len(cq) :
+                cq[idx].kind # "Op" /\ cq[idx].slot = slot /\ cq[idx].gen = slots[slot].gen
+            \/ /\ slots[slot].member = "HeldMissed"
+               /\ \E pred \in Slots :
+                    /\ slots[pred].waitNext = slot
+                    /\ slots[pred].waitNextGen = slots[slot].gen
+                    /\ SlotHasOpCqe(pred)
+
+\* A close behind a chain runs only once every member before it is reaped, so none looks its
+\* number up after another file took it. A cut lets the nop land first
+CloseWaitsForEarlier ==
+    LET rec == slots[Head(cq).slot]
+    IN (/\ Len(cq) > 0
+        /\ Head(cq).kind = "Op"
+        /\ rec.gen = Head(cq).gen
+        /\ rec.afterChain
+        /\ rec.ahead = "Clear") => rec.earlier = {}
 
 \* Queue chain state, chainTail, ringChained, and SQ link flags stay consistent
 ChainLinkConsistency ==
@@ -815,12 +912,16 @@ LinkedBehind(slot, fuel) ==
     IF fuel = 0 \/ kOp[slot].next = NoSlot THEN {}
     ELSE {kOp[slot].next} \cup LinkedBehind(kOp[slot].next, fuel - 1)
 
-\* Held in the kernel behind a Blocking op nobody cancelled, which may never end
+\* Held in the kernel behind a Blocking op nobody cancelled, which may never end, or a close
+\* the queue holds behind one
 WaitsOnBlocking(slot) ==
-    \E pred \in Slots :
+    \/ \E pred \in Slots :
         /\ kOp[pred].opKind = "Blocking"
         /\ ~slots[pred].cancel
         /\ slot \in LinkedBehind(pred, Cardinality(Slots))
+    \/ /\ slots[slot].afterChain
+       /\ \E pred \in slots[slot].earlier :
+            slots[pred].opKind = "Blocking" /\ ~slots[pred].cancel
 
 \* Every non-blocking op eventually completes and frees its slot, unless it waits on a Blocking one
 OpsEventuallyComplete ==
@@ -853,6 +954,8 @@ THEOREM Spec => []BehindCountSound
 THEOREM Spec => []NoStrandedChainMember
 THEOREM Spec => []KernelHeldMeansQueueHeld
 THEOREM Spec => []MissedCancelNotForgotten
+THEOREM Spec => []CancelStillAsked
+THEOREM Spec => []CloseWaitsForEarlier
 THEOREM Spec => []ChainLinkConsistency
 THEOREM Spec => []NoLostClose
 THEOREM Spec => OpsEventuallyComplete

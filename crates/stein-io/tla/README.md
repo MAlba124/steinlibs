@@ -28,12 +28,12 @@ Formal specifications for `stein-io` queue chaining (`RingChain`) and driver lif
 | `MCDriverLifecycleQuarantine` | 46,357 | 2 s |
 | `MCDriverLifecycleOpen` | 97,572 | 2 s |
 | `MCDriverLifecycle` | 172,102 | 3 s |
-| `MCRingChain` | 1,501,348 | 15 s |
-| `MCRingChain3` | 810,762 | 16 s |
-| `MCRingChain3Long` | 1,778,210 | 28 s |
+| `MCRingChain` | 1,643,548 | 51 s |
+| `MCRingChain3` | 877,294 | 64 s |
+| `MCRingChain3Long` | 2,165,578 | 101 s |
 | `MCDriverLifecycleMulti` | 2,410,088 | 28 s |
 
-Times are from TLC 1.7.4 on 32 threads. With liveness, `MCDriverLifecycleQuarantine` took about 1 minute and `MCDriverLifecycleOpen` and `MCDriverLifecycle` 6 to 7, with other runs beside them. `MCRingChain` as a whole did not finish in 10 minutes. One property at a time and for one slot, as the slots are symmetric, it took 3 to 4 minutes each.
+Times are from TLC 1.7.4 on 32 threads, those of `MCRingChain*` with 6 workers on a busy machine. With liveness, `MCDriverLifecycleQuarantine` took about 1 minute and `MCDriverLifecycleOpen` and `MCDriverLifecycle` 6 to 7, with other runs beside them. `MCRingChain` as a whole did not finish in 10 minutes. One property at a time and for one slot, as the slots are symmetric, it took 3 to 4 minutes each.
 
 ## Commands
 
