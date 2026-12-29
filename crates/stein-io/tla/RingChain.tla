@@ -281,7 +281,8 @@ FlushTaskWork(curKOp) ==
         IF curKOp[slot].stage = "TaskWork" THEN [curKOp[slot] EXCEPT !.stage = "Running"]
         ELSE curKOp[slot]]
 
-\* Try to end a broken chain with an OwnNop (Queue.end_broken_chain and Ring.end_chain)
+\* End a broken chain with an OwnNop (Queue.end_broken_chain and Ring.end_chain). One that
+\* fills the SQ ended with its last member
 TryEndBrokenChain(st, rwMiss) ==
     IF Len(st.sq) < SqCap THEN
         [st EXCEPT !.sq = Append(@, OwnNopSqe), !.ringChained = 0, !.chain = "Closed"]
@@ -293,7 +294,7 @@ TryEndBrokenChain(st, rwMiss) ==
                 !.sq = Append(tailSeq, OwnNopSqe),
                 !.ringChained = 0,
                 !.chain = "Closed"]
-    ELSE st
+    ELSE [st EXCEPT !.ringChained = 0, !.chain = "Closed"]
 
 \* ---- Initial State ----
 
@@ -340,17 +341,14 @@ PushOp(slot, opKind) ==
               ELSE
                   LET wantLink == link
                       mended == IF chain = "Broken" THEN TryEndBrokenChain(CurState, rwMiss) ELSE CurState
-                  IN IF mended.chain = "Broken" THEN
+                  IN IF Len(mended.sq) = SqCap /\ mended.ringChained = SqCap THEN
+                      \* Open chain fills SQ so push fails with OpsFull and ends chain
                       /\ link' = FALSE
-                      /\ UNCHANGED << slots, chain, chainTail, behindCount, sq, ringChained, kOp, cq, fdPending >>
-                     ELSE IF Len(mended.sq) = SqCap /\ mended.ringChained = SqCap THEN
-                      \* Open chain fills SQ so push fails with OpsFull and breaks chain
-                      /\ link' = FALSE
-                      /\ chain' = "Broken"
+                      /\ chain' = "Closed"
                       /\ chainTail' = NoSlot
                       /\ slots' = mended.slots
                       /\ sq' = mended.sq
-                      /\ ringChained' = mended.ringChained
+                      /\ ringChained' = 0
                       /\ kOp' = mended.kOp
                       /\ cq' = mended.cq
                       /\ UNCHANGED << behindCount, fdPending >>
@@ -360,7 +358,9 @@ PushOp(slot, opKind) ==
                           after == (linked /\ closes)
                           doLink == (wantLink /\ (linked \/ ~closes))
                           entryKind == IF after THEN "Nop" ELSE IF closes THEN "Close" ELSE "Op"
-                          entry == [kind |-> entryKind, slot |-> slot, gen |-> armGen, linked |-> doLink]
+                          \* None can follow in the last place, so it goes without IO_LINK
+                          room == mended.ringChained + 1 < SqCap
+                          entry == [kind |-> entryKind, slot |-> slot, gen |-> armGen, linked |-> doLink /\ room]
                           armedBase ==
                               [mended EXCEPT !.slots[slot] =
                                   ArmedSlot(armGen, opKind, "None",
@@ -460,6 +460,16 @@ BreakChain ==
            /\ cq' = res.cq
            /\ UNCHANGED << slots, behindCount, fdPending >>
 
+\* Queue.break_chain hitting transient backpressure on the entries ahead of the chain
+BreakChainBackpressure ==
+    /\ chain = "Open"
+    /\ Len(sq) = SqCap
+    /\ ringChained < SqCap
+    /\ link' = FALSE
+    /\ chain' = "Broken"
+    /\ chainTail' = NoSlot
+    /\ UNCHANGED << slots, behindCount, sq, ringChained, kOp, cq, fdPending >>
+
 \* Queue.cancel marks slot cancelled and queues void, Behind.Cancel, or AsyncCancel SQE
 Cancel(slot) ==
     /\ slots[slot].state = "Flying"
@@ -494,7 +504,7 @@ CancelBackpressure(slot) ==
     /\ behindCount' = behindCount + 1
     /\ UNCHANGED << link, chain, chainTail, sq, ringChained, kOp, cq, fdPending >>
 
-\* Queue.close_chain ends any open or broken chain (using OwnNop or full-SQ chain submit)
+\* Queue.close_chain ends any open or broken chain
 CloseChain ==
     /\ (chain # "Closed" \/ link)
     /\ link' = FALSE
@@ -503,40 +513,13 @@ CloseChain ==
     /\ ringChained' = 0
     /\ UNCHANGED << slots, behindCount, fdPending >>
     /\ IF chain \in {"Open", "Broken"} THEN
-        IF Len(sq) = SqCap /\ ringChained = SqCap THEN
-            /\ sq' = << >>
-            /\ \E rwMiss \in RwMissForSubmit(TRUE, sq) :
-                LET submitted == ApplySubmitBatch(sq, 1, FALSE, NoSlot, CurState, rwMiss)
-                IN /\ kOp' = FlushTaskWork(submitted.kOp)
-                   /\ cq' = submitted.cq
-        ELSE
-            \E rwMiss \in RwMissForSubmit(Len(sq) = SqCap, SubSeq(sq, 1, Len(sq) - ringChained)) :
-                LET res == TryEndBrokenChain(CurState, rwMiss)
-                IN /\ sq' = res.sq
-                   /\ kOp' = res.kOp
-                   /\ cq' = res.cq
+        \E rwMiss \in RwMissForSubmit(Len(sq) = SqCap, SubSeq(sq, 1, Len(sq) - ringChained)) :
+            LET res == TryEndBrokenChain(CurState, rwMiss)
+            IN /\ sq' = res.sq
+               /\ kOp' = res.kOp
+               /\ cq' = res.cq
        ELSE
         /\ UNCHANGED << sq, kOp, cq >>
-
-\* Queue.close_chain full-SQ submit stopping partway with EAGAIN or EBUSY (sync_chained)
-CloseChainPartial ==
-    /\ chain \in {"Open", "Broken"}
-    /\ Len(sq) = SqCap
-    /\ ringChained = SqCap
-    /\ \E cut \in 1..(Len(sq) - 1) :
-        LET prefix == SubSeq(sq, 1, cut)
-            rest == SubSeq(sq, cut + 1, Len(sq))
-        IN \E rwMiss \in RwMissForSubmit(TRUE, prefix) :
-            LET submitted == ApplySubmitBatch(prefix, 1, FALSE, NoSlot, CurState, rwMiss)
-            IN /\ link' = FALSE
-               /\ chain' = "Broken"
-               /\ chainTail' = NoSlot
-               /\ ringChained' = Len(rest)
-               /\ sq' = rest
-               /\ kOp' = submitted.kOp
-               /\ cq' = submitted.cq
-               /\ slots' = StartCut(rest, slots)
-               /\ UNCHANGED << behindCount, fdPending >>
 
 \* Queue.flush_behind flushes one Behind slot once chain is closed
 FlushBehindSlot(slot) ==
@@ -731,10 +714,10 @@ Next ==
     \/ \E slot \in Slots : \E opKind \in NonCloseOpKinds : PushApart(slot, opKind)
     \/ \E slot \in Slots : \E opKind \in NonCloseOpKinds : PushApartBackpressure(slot, opKind)
     \/ BreakChain
+    \/ BreakChainBackpressure
     \/ \E slot \in Slots : Cancel(slot)
     \/ \E slot \in Slots : CancelBackpressure(slot)
     \/ CloseChain
-    \/ CloseChainPartial
     \/ \E slot \in Slots : FlushBehindSlot(slot)
     \/ SubmitSq
     \/ SubmitSqPartial
@@ -872,7 +855,8 @@ CloseWaitsForEarlier ==
         /\ rec.afterChain
         /\ rec.ahead = "Clear") => rec.earlier = {}
 
-\* Queue chain state, chainTail, ringChained, and SQ link flags stay consistent
+\* Queue chain state, chainTail, ringChained, and SQ link flags stay consistent. No submit
+\* ends on IO_LINK, as the kernel would hand such a chain to a worker
 ChainLinkConsistency ==
     /\ (chain = "Open" =>
         /\ chainTail \in Slots
@@ -883,7 +867,8 @@ ChainLinkConsistency ==
         /\ sq[Len(sq)].slot = chainTail
         /\ sq[Len(sq)].gen = slots[chainTail].gen
         /\ \A idx \in (Len(sq) - ringChained + 1)..Len(sq) :
-            sq[idx].linked /\ sq[idx].kind \in {"Op", "Nop"}
+            /\ sq[idx].linked = (idx < Len(sq) \/ ringChained < SqCap)
+            /\ sq[idx].kind \in {"Op", "Nop"}
         /\ (Len(sq) > ringChained => ~sq[Len(sq) - ringChained].linked))
     /\ (chain = "Closed" =>
         /\ chainTail = NoSlot
