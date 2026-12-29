@@ -97,6 +97,9 @@ pub(super) fn run(plan: &Plan) -> Result<(), Broken> {
         });
         flow.rng = Rng::new(step.seed ^ 0x5eed);
         flow.step(*step)?;
+        if let Some(text) = flow.queue.unsound() {
+            return Err(broken(text));
+        }
         check()?;
     }
     flow.end(plan)

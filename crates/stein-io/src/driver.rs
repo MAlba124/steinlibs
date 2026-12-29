@@ -530,6 +530,13 @@ impl Io {
         drop(file);
     }
 
+    /// Whether any parked close has no chained ops left and can run on the next flush or tick.
+    pub(super) fn has_ready_parked_close(&self) -> bool {
+        self.parked
+            .iter()
+            .any(|(fd, _, _)| !self.is_fd_chained(*fd))
+    }
+
     /// Run the parked closes that wait no more. True when one waits for a submit.
     #[cold]
     fn close_parked(&mut self) -> bool {
@@ -841,7 +848,7 @@ impl Io {
                 return Some(format!("span {pos} is not that of slot {slot_index}"));
             }
         }
-        None
+        self.q.unsound_behind()
     }
 
     /// States a schedule should reach, for the simulation's count of them.

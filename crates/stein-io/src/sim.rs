@@ -558,3 +558,177 @@ fn a_failure_is_shortened() {
             .contains(&format!("seed={seed} keep="))
     );
 }
+
+/// End-to-end split-chain regression on `Queue`: a cut `Slot0 -> Slot1` chain lets `Slot1`
+/// finish and be reused as `HeldMissed` in `Slot2 -> Slot1` before `Slot0` reaps.
+#[test]
+fn split_chain_reused_slot_keeps_held_missed_and_exact_behind() {
+    use crate::queue::{Op, Owned, Queue, Setup, Want};
+
+    let mut mix = Mix::new();
+    mix.set("again", 500);
+    mix.set("cut_chain", 1000);
+    mix.set("small_sq", 0);
+    mix.set("eintr", 0);
+    mix.set("busy", 0);
+    mix.set("portion", 0);
+    mix.set("race", 0);
+
+    let mut verified = false;
+    for seed in 0..64u64 {
+        let mut sim_kernel = Box::new(Kernel::new(&mix, mix::Backing::Plain, false));
+        sim_kernel.rng = Rng::new(seed);
+        ACTIVE.set(&raw mut *sim_kernel);
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            let setup = Setup {
+                want: Want::Uring,
+                ..Setup::default()
+            };
+            let mut queue = Queue::new(Owned::new(3, 0), setup).expect("ring queue");
+            queue.link();
+            let first = queue
+                .push(
+                    Op::Timeout {
+                        after: Duration::from_secs(10),
+                    },
+                    1,
+                )
+                .expect("first");
+            let second = queue.push(Op::Nop, 2).expect("second");
+
+            for _ in 0..16 {
+                let _ = queue.submit();
+                if queue.ready() {
+                    break;
+                }
+            }
+            if !queue.ready() {
+                return false;
+            }
+
+            // Push `third` into fresh slot 2 before popping `second`, so `reused` takes slot 1.
+            kernel(|sim| sim.calm = true);
+            queue.link();
+            let third = queue
+                .push(
+                    Op::Timeout {
+                        after: Duration::from_secs(20),
+                    },
+                    3,
+                )
+                .expect("third");
+            let Some(cqe) = queue.pop() else {
+                return false;
+            };
+            if cqe.user != 2 {
+                return false;
+            }
+            // The chain was split so `second` completed while `first` stayed in flight.
+            assert_eq!(queue.in_flight(), 2);
+            assert_eq!(queue.unsound(), None);
+
+            let reused = queue
+                .push(
+                    Op::Timeout {
+                        after: Duration::from_secs(30),
+                    },
+                    4,
+                )
+                .expect("reused");
+            assert_eq!(reused.slot(), second.slot());
+            assert_ne!(reused.generation(), second.generation());
+
+            queue.submit().expect("submit second chain");
+            assert!(queue.cancel(reused));
+            queue.submit().expect("submit cancel miss");
+            assert!(queue.pop().is_none());
+            assert!(queue.is_held_missed_only(reused));
+            assert_eq!(queue.unsound(), None);
+
+            // Reaping `first` calls `start_member` with the stale `(second.slot, second.gen)`.
+            assert!(queue.cancel(first));
+            queue.submit().expect("cancel first");
+            let first_cqe = queue.pop().expect("first completed");
+            assert_eq!(first_cqe.user, 1);
+            assert!(queue.is_held_missed_only(reused));
+            assert_eq!(queue.unsound(), None);
+
+            // Cancelling `third` ends the second chain cleanly.
+            assert!(queue.cancel(third));
+            queue.submit().expect("cancel third");
+            let mut seen = Vec::new();
+            while let Some(done) = queue.pop() {
+                seen.push(done);
+            }
+            assert_eq!(seen.len(), 2);
+            assert!(seen.iter().all(|done| done.result().is_err()));
+            assert_eq!(queue.in_flight(), 0);
+            assert_eq!(queue.unsound(), None);
+            true
+        }));
+        ACTIVE.set(core::ptr::null_mut());
+        if outcome.expect("split-chain test panicked") {
+            verified = true;
+            break;
+        }
+    }
+    assert!(verified, "no seed split the chain in 64 attempts");
+}
+
+/// Full-SQ `close_chain` under partial drains and `EAGAIN`/`EBUSY` keeps `ring.chained <= sq.len()`.
+#[test]
+fn close_chain_partial_drain_syncs_ring_chained() {
+    use crate::queue::{Op, Owned, Queue, Setup, Want};
+
+    let mut mix = Mix::new();
+    mix.set("small_sq", 1000);
+    mix.set("again", 500);
+    mix.set("cut_chain", 1000);
+    mix.set("busy", 500);
+    mix.set("portion", 1000);
+    mix.set("eintr", 0);
+
+    for seed in 0..64u64 {
+        let mut sim_kernel = Box::new(Kernel::new(&mix, mix::Backing::Deferred, false));
+        sim_kernel.rng = Rng::new(seed);
+        ACTIVE.set(&raw mut *sim_kernel);
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            let setup = Setup {
+                want: Want::Uring,
+                single_issuer: true,
+                ..Setup::default()
+            };
+            let mut queue = Queue::new(Owned::new(16, 0), setup).expect("ring queue");
+            // Push linked nops until the SQ is full of an open chain.
+            for user in 0..16u64 {
+                queue.link();
+                if queue.push(Op::Nop, user).is_err() {
+                    break;
+                }
+            }
+            // Drive `close_chain` through partial submits and errors; invariants must hold every step.
+            for _ in 0..32 {
+                let _ = queue.submit();
+                assert_eq!(queue.unsound(), None, "seed {seed}");
+                while queue.pop().is_some() {
+                    assert_eq!(queue.unsound(), None, "seed {seed}");
+                }
+                if queue.in_flight() == 0 && !queue.unsubmitted() {
+                    break;
+                }
+            }
+            kernel(|sim| sim.calm = true);
+            for _ in 0..16 {
+                queue.submit().expect("calm drain");
+                while queue.pop().is_some() {}
+                if queue.in_flight() == 0 {
+                    break;
+                }
+            }
+            assert_eq!(queue.in_flight(), 0);
+            assert_eq!(queue.unsound(), None);
+        }));
+        ACTIVE.set(core::ptr::null_mut());
+        outcome.expect("close_chain partial drain test panicked");
+    }
+}

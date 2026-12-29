@@ -493,22 +493,43 @@ fn queue_free_slot_retirement_and_reuse() {
     slot.after_chain = kani::any();
     slot.void = kani::any();
     slot.heap_pos = kani::any();
+    let prev_wait_next: u32 = kani::any();
+    let prev_wait_next_gen: u32 = kani::any();
+    slot.wait_next = prev_wait_next;
+    slot.wait_next_gen = prev_wait_next_gen;
     slot.next = kani::any();
 
     let old_key = Key::new(target_index, prev_gen);
+    let was_behind = slot.behind != Behind::None;
+    let prev_behind: u32 = kani::any();
+    kani::assume(prev_behind >= u32::from(was_behind));
     let mut free = prev_free;
     let mut retired = prev_retired;
-    free_slot(&mut slots, &mut free, &mut retired, target_index);
+    let mut behind = prev_behind;
+    free_slot(
+        &mut slots,
+        &mut free,
+        &mut retired,
+        &mut behind,
+        target_index,
+    );
 
     let cleared = &slots[target_index as usize];
     assert!(cleared.state == State::Free);
     assert!(matches!(cleared.op, Op::Nop));
     assert!(cleared.behind == Behind::None);
+    assert!(behind == prev_behind - u32::from(was_behind));
     assert!(cleared.member == Member::FIRST);
     assert!(!cleared.after_chain);
     assert!(!cleared.void);
     assert!(cleared.heap_pos == NONE);
+    assert!(cleared.wait_next == NONE);
+    assert!(cleared.wait_next_gen == 0);
     assert!(cleared.generation == prev_gen.wrapping_add(1));
+
+    kani::cover!(was_behind, "free_slot decrements behind");
+    kani::cover!(!was_behind, "free_slot preserves behind");
+    kani::cover!(prev_wait_next_gen != 0, "free_slot clears wait_next_gen");
 
     let mut reused_and_retired = false;
     if prev_gen == u32::MAX {
@@ -533,7 +554,7 @@ fn queue_free_slot_retirement_and_reuse() {
         assert!(reused_key != old_key);
         slots[popped as usize].state = State::Flying;
 
-        free_slot(&mut slots, &mut free, &mut retired, popped);
+        free_slot(&mut slots, &mut free, &mut retired, &mut behind, popped);
         let second_gen = slots[popped as usize].generation;
         if prev_gen == u32::MAX - 1 {
             assert!(second_gen == 0);

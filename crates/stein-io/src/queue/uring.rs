@@ -78,11 +78,11 @@ impl Reap<'_> {
 
     /// The member before `next` ended, so the kernel starts `next` or fails it.
     #[cold]
-    fn start_member(&mut self, next: u32) {
-        let Some(slot) = self.slots.get_mut(next as usize) else {
+    fn start_member(&mut self, next: Key) {
+        let Some(slot) = self.slots.get_mut(next.slot() as usize) else {
             return;
         };
-        if slot.state != State::Flying {
+        if slot.generation != next.generation() || slot.state != State::Flying {
             return;
         }
         match slot.member {
@@ -259,6 +259,24 @@ impl Ring {
     /// The last member of the open chain went in without `IO_LINK`.
     pub(super) fn chain_closed(&mut self) {
         self.chained = 0;
+    }
+
+    /// Clamp `chained` to what remains in the SQ after a submit attempt.
+    pub(super) fn sync_chained(&mut self) {
+        self.chained = self.chained.min(self.ring.submission().len() as u32);
+    }
+
+    /// Check ring bookkeeping invariants, for the simulation.
+    #[cfg(all(test, sim))]
+    pub(super) fn unsound(&mut self) -> Option<String> {
+        let queued = self.ring.submission().len();
+        if self.chained as usize > queued {
+            return Some(format!(
+                "ring chained {} exceeds {} queued SQ entries",
+                self.chained, queued
+            ));
+        }
+        None
     }
 
     pub(super) fn cancel(&mut self, key: Key) -> Result<(), IoError> {
@@ -491,10 +509,11 @@ impl Ring {
             // A close is done with its fd whatever `res` says, see `Queue::close`.
             at.groups.ended(&s.op);
             let next = s.wait_next;
-            super::free_slot(at.slots, at.free, at.retired, key.slot());
+            let next_gen = s.wait_next_gen;
+            super::free_slot(at.slots, at.free, at.retired, at.behind, key.slot());
             freed += 1;
             if next != NONE {
-                at.start_member(next);
+                at.start_member(Key::new(next, next_gen));
             }
         }
         (n, freed)
@@ -1307,6 +1326,50 @@ mod tests {
             |_| Ok(()),
         );
         assert!(matches!(fatal_result, Err(IoError::Kernel(Errno::BADF))));
+    }
+
+    #[test]
+    fn start_member_ignores_stale_generation_on_reused_slot() {
+        let mut slots = [Slot::new(), Slot::new()];
+        slots[1].state = State::Flying;
+        slots[1].generation = 2;
+        slots[1].member = Member::HeldMissed;
+        slots[1].behind = Behind::None;
+
+        // SAFETY: zero-length view is never dereferenced by `start_member`.
+        let sides = unsafe { crate::pinned::Pinned::view(core::ptr::NonNull::dangling(), 0) };
+        let mut groups = super::super::Groups::empty();
+        let mut free = NONE;
+        let mut retired = 0u32;
+        let mut behind = 0u32;
+
+        let mut reap = Reap {
+            slots: &mut slots,
+            sides: &sides,
+            groups: &mut groups,
+            free: &mut free,
+            retired: &mut retired,
+            behind: &mut behind,
+            draining: false,
+        };
+
+        // Stale link from a split chain must not promote or queue cancel on the reused slot.
+        reap.start_member(Key::new(1, 1));
+        assert_eq!(reap.slots[1].member, Member::HeldMissed);
+        assert_eq!(reap.slots[1].behind, Behind::None);
+        assert_eq!(*reap.behind, 0);
+
+        // Matching generation promotes `HeldMissed` and schedules the cancel retry.
+        reap.start_member(Key::new(1, 2));
+        assert_eq!(reap.slots[1].member, Member::FIRST);
+        assert_eq!(reap.slots[1].behind, Behind::Cancel);
+        assert_eq!(*reap.behind, 1);
+
+        // Freeing a slot with `Behind::Cancel` decrements `behind` exactly.
+        super::super::free_slot(reap.slots, reap.free, reap.retired, reap.behind, 1);
+        assert_eq!(reap.slots[1].state, State::Free);
+        assert_eq!(reap.slots[1].behind, Behind::None);
+        assert_eq!(*reap.behind, 0);
     }
 }
 

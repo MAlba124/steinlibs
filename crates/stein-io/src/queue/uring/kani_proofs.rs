@@ -386,16 +386,26 @@ fn uring_reap_cancel_missed_ignores_invalid_targets() {
     assert!(*reap.behind == 0);
 
     // Out-of-bounds `start_member` is also a no-op.
-    reap.start_member(2);
+    reap.start_member(Key::new(2, slot_gen));
     assert!(reap.slots[0].member == target_member);
     assert!(reap.slots[1].member == Member::Held);
     assert!(*reap.behind == 0);
+
+    // `start_member` with a stale generation on a flying slot must be a no-op.
+    if key_slot == 0 && key_gen != slot_gen {
+        reap.start_member(Key::new(0, key_gen));
+        assert!(reap.slots[0].state == target_state);
+        assert!(reap.slots[0].member == target_member);
+        assert!(reap.slots[0].behind == Behind::None);
+        assert!(reap.slots[1].member == Member::Held);
+        assert!(*reap.behind == 0);
+    }
 
     // `start_member` on a non-flying or already-started slot must be a no-op.
     let start_is_noop =
         target_state != State::Flying || matches!(target_member, Member::Started { .. });
     if start_is_noop {
-        reap.start_member(0);
+        reap.start_member(Key::new(0, slot_gen));
         assert!(reap.slots[0].state == target_state);
         assert!(reap.slots[0].member == target_member);
         assert!(reap.slots[0].behind == Behind::None);
@@ -405,6 +415,13 @@ fn uring_reap_cancel_missed_ignores_invalid_targets() {
 
     kani::cover!(key_slot == 2, "out of bounds slot");
     kani::cover!(key_slot == 0 && key_gen != slot_gen, "stale generation");
+    kani::cover!(
+        key_slot == 0
+            && key_gen != slot_gen
+            && target_state == State::Flying
+            && target_member == Member::HeldMissed,
+        "start_member ignores stale generation on held missed slot"
+    );
     kani::cover!(
         key_slot == 0 && key_gen == slot_gen && target_state != State::Flying,
         "non-flying slot"
@@ -474,7 +491,7 @@ fn uring_reap_cancel_missed_and_start_member_state_machine() {
     let mut step = 0usize;
     while step < 6 {
         let action: u8 = kani::any();
-        kani::assume(action < 4);
+        kani::assume(action < 5);
         match action {
             0 => {
                 // Matching cancel miss.
@@ -490,7 +507,7 @@ fn uring_reap_cancel_missed_and_start_member_state_machine() {
             }
             1 => {
                 // Calling `start_member` starts once and is a no-op once already started.
-                reap.start_member(0);
+                reap.start_member(Key::new(0, slot_gen));
                 if !started {
                     if missed_while_held {
                         cancel_queued = true;
@@ -513,9 +530,13 @@ fn uring_reap_cancel_missed_and_start_member_state_machine() {
                     cancel_queued = false;
                 }
             }
-            _ => {
+            3 => {
                 // Stale generation cancel miss must never change state.
                 reap.cancel_missed(Key::new(0, slot_gen.wrapping_add(1)));
+            }
+            _ => {
+                // Stale generation `start_member` must never change state.
+                reap.start_member(Key::new(0, slot_gen.wrapping_add(1)));
             }
         }
 

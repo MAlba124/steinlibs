@@ -68,6 +68,9 @@ impl Io {
         if (self.wake_rearm || self.mail_rearm) && self.q.room() > 0 {
             return true;
         }
+        if self.has_ready_parked_close() {
+            return true;
+        }
         // Bufferless receives rearm on tick once a buffer of their kind frees.
         let mut waiting = self.ops.first_rearm();
         if (self.bufs.is_empty() && self.ring_free == 0) || self.q.room() == 0 {

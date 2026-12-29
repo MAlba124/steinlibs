@@ -795,8 +795,7 @@ pub struct Queue {
     chain: Chain,
     /// Pushes that may join a chain, wrapping. Lets the driver see a call that pushed none.
     pushes: u32,
-    /// Slots that may have something waiting behind an open chain, see [`Behind`].
-    /// May overcount, a flush counts again.
+    /// Slots waiting behind an open chain, or cancels to ask again, see [`Behind`].
     behind: u32,
     /// Slot of the open chain's last member, ring only.
     #[cfg_attr(not(uring), allow(dead_code))]
@@ -1177,8 +1176,8 @@ impl Queue {
     fn arm(&mut self, i: u32, op: Op, user: u64, mode: PushMode) -> Key {
         let s = &mut self.slots[i as usize];
         self.free = s.next;
-        (s.op, s.user, s.state, s.cancel, s.next, s.wait_next) =
-            (op, user, State::Flying, false, NONE, NONE);
+        (s.op, s.user, s.state, s.cancel, s.next, s.wait_next, s.wait_next_gen) =
+            (op, user, State::Flying, false, NONE, NONE, 0);
         (s.progress, s.mode, s.whole) = (0, mode, false);
         let key = Key::new(i, s.generation);
         self.live += 1;
@@ -1256,7 +1255,9 @@ impl Queue {
                     }
                     self.chain = if link { Chain::Open } else { Chain::Closed };
                     if linked {
-                        self.slots[self.chain_tail as usize].wait_next = i;
+                        let tail = &mut self.slots[self.chain_tail as usize];
+                        tail.wait_next = i;
+                        tail.wait_next_gen = key.generation();
                         self.slots[i as usize].member = Member::Held;
                     }
                     self.chain_tail = i;
@@ -1340,9 +1341,12 @@ impl Queue {
             #[cfg(uring)]
             Err(IoError::OpsFull) => {
                 if let Engine::Uring(ring) = &mut self.engine {
-                    ring.submit()?;
-                    ring.chain_closed();
-                    self.chain = Chain::Closed;
+                    let result = ring.submit();
+                    ring.sync_chained();
+                    if !ring.unsubmitted() {
+                        self.chain = Chain::Closed;
+                    }
+                    result?;
                 }
             }
             Err(err) => return Err(err),
@@ -1393,8 +1397,10 @@ impl Queue {
             };
             pushed?;
             slot.behind = Behind::None;
+            debug_assert!(self.behind > 0);
             self.behind = self.behind.saturating_sub(1);
         }
+        debug_assert_eq!(self.behind, 0);
         self.behind = 0;
         Ok(())
     }
@@ -1511,6 +1517,7 @@ impl Queue {
                 } else if self.chain != Chain::Closed || r.cancel(key).is_err() {
                     // In the chain it would wait behind it, or fail with it. One the ring
                     // has no room for waits as well.
+                    debug_assert_eq!(s.behind, Behind::None);
                     s.behind = Behind::Cancel;
                     self.behind += 1;
                 }
@@ -1945,6 +1952,49 @@ impl Queue {
         uses as usize + removed + self.timer_heap.len()
     }
 
+    /// Check exact `behind` count against slots, for the simulation.
+    #[cfg(all(test, sim))]
+    pub(crate) fn unsound_behind(&self) -> Option<String> {
+        let actual = self
+            .slots
+            .iter()
+            .filter(|slot| slot.behind != Behind::None)
+            .count();
+        if self.behind as usize != actual {
+            return Some(format!(
+                "behind count {} does not match {} waiting slots",
+                self.behind, actual
+            ));
+        }
+        None
+    }
+
+    /// Check queue and ring bookkeeping invariants, for the simulation.
+    #[cfg(all(test, sim))]
+    pub(crate) fn unsound(&mut self) -> Option<String> {
+        if let Some(text) = self.unsound_behind() {
+            return Some(text);
+        }
+        #[cfg(uring)]
+        if let Engine::Uring(ring) = &mut self.engine
+            && let Some(text) = ring.unsound()
+        {
+            return Some(text);
+        }
+        None
+    }
+
+    /// Whether `key` is flying in `Member::HeldMissed` with `Behind::None`, for split-chain tests.
+    #[cfg(all(test, sim))]
+    pub(crate) fn is_held_missed_only(&self, key: Key) -> bool {
+        self.slots.get(key.slot() as usize).is_some_and(|slot| {
+            slot.state == State::Flying
+                && slot.generation == key.generation()
+                && slot.member == Member::HeldMissed
+                && slot.behind == Behind::None
+        })
+    }
+
     /// Leak the kernel mapping and skip the drain on drop. For a drain that timed out.
     fn abandon(&mut self) {
         core::mem::forget(self.kernel.take());
@@ -1973,7 +2023,13 @@ impl Queue {
             self.timer_remove(i);
         }
         self.groups.ended(&self.slots[i as usize].op);
-        free_slot(&mut self.slots, &mut self.free, &mut self.retired, i);
+        free_slot(
+            &mut self.slots,
+            &mut self.free,
+            &mut self.retired,
+            &mut self.behind,
+            i,
+        );
         self.live -= 1;
     }
 
@@ -2243,6 +2299,15 @@ struct Groups {
 }
 
 impl Groups {
+    #[cfg(test)]
+    pub(super) fn empty() -> Groups {
+        Groups {
+            entry: [None; GROUPS],
+            ops: [0; GROUPS],
+            holds: core::array::from_fn(|_| Holds::new()),
+        }
+    }
+
     /// An op that took from a group ended. A removed group goes with its last op.
     fn ended(&mut self, op: &Op) {
         let Some(g) = group_of(op) else { return };
@@ -2271,20 +2336,30 @@ impl Groups {
 /// Free slot `i` and bump its generation. One whose generation wraps retires instead, as a
 /// reuse would let a key from 2^32 uses ago name the new op. Clears the chain fields, so a
 /// push that joins no chain leaves them alone.
-fn free_slot(slots: &mut [Slot], free: &mut u32, retired: &mut u32, i: u32) {
-    let s = &mut slots[i as usize];
-    (s.state, s.op, s.behind) = (State::Free, Op::Nop, Behind::None);
-    s.member = Member::FIRST;
-    (s.after_chain, s.void) = (false, false);
-    s.heap_pos = NONE;
-    s.generation = s.generation.wrapping_add(1);
-    if s.generation == 0 {
-        s.next = NONE;
+fn free_slot(
+    slots: &mut [Slot],
+    free: &mut u32,
+    retired: &mut u32,
+    behind: &mut u32,
+    slot_index: u32,
+) {
+    let slot = &mut slots[slot_index as usize];
+    if slot.behind != Behind::None {
+        debug_assert!(*behind > 0);
+        *behind = behind.saturating_sub(1);
+    }
+    (slot.state, slot.op, slot.behind) = (State::Free, Op::Nop, Behind::None);
+    slot.member = Member::FIRST;
+    (slot.after_chain, slot.void) = (false, false);
+    (slot.heap_pos, slot.wait_next, slot.wait_next_gen) = (NONE, NONE, 0);
+    slot.generation = slot.generation.wrapping_add(1);
+    if slot.generation == 0 {
+        slot.next = NONE;
         *retired += 1;
         return;
     }
-    s.next = *free;
-    *free = i;
+    slot.next = *free;
+    *free = slot_index;
 }
 
 /// Close the fd of a close that stood behind a chain as a nop, which ran or was cancelled

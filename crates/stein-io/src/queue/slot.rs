@@ -122,6 +122,8 @@ pub(super) struct Slot {
     pub(super) retry_next: u32,
     /// Per-descriptor wait list on readiness, the next member of its chain on the ring.
     pub(super) wait_next: u32,
+    /// Generation of `wait_next` on the ring, so a stale link never touches a reused slot.
+    pub(super) wait_next_gen: u32,
     /// Readiness completion result and flags.
     pub(super) res: i32,
     pub(super) flags: u32,
@@ -163,6 +165,7 @@ impl Slot {
             next: NONE,
             retry_next: NONE,
             wait_next: NONE,
+            wait_next_gen: 0,
             res: 0,
             flags: 0,
             heap_pos: NONE,

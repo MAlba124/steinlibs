@@ -575,3 +575,63 @@ fn a_timeout_that_ran_out_lets_its_chain_go_on() {
         assert_eq!(ended, [(pause, Ok(0)), (send, Ok(5))], "{back:?}");
     }
 }
+
+/// A chained parked close does not spin `pending()`, closes once its chain ends, and an
+/// unchained parked close shows up in `pending()` and actually closes its fd on `tick()`.
+#[test]
+fn parked_close_pending_and_drains_on_tick() {
+    if !starts().contains(&Start::Core) {
+        return;
+    }
+    let mut io = start(Start::Core, 8);
+    let chained_tell = Tell::new(&mut io);
+
+    // Link a write on `chained_tell.w` behind a long timeout, then close while chained.
+    io.chain();
+    let gate = io.timeout(Duration::from_secs(10)).expect("timeout");
+    let buf = io.alloc().expect("alloc");
+    io.buf_mut(&buf)[..2].copy_from_slice(b"hi");
+    let _write = io.write(chained_tell.w, buf, 2, POSITION).expect("write");
+    io.flush().expect("flush chain");
+
+    assert!(io.close(chained_tell.w));
+    assert!(!chained_tell.closed(), "close must wait while chained");
+    assert!(!io.parked.is_empty());
+
+    // Submit and reap the cancel miss on the held write while parked close stays chained.
+    io.flush().expect("flush cancel");
+    turn(&mut io);
+    assert!(!chained_tell.closed(), "still chained behind gate");
+    assert!(!io.pending(), "chained parked close must not spin");
+
+    // Cancel the gate so the chain ends, unparking and closing `chained_tell`.
+    assert!(io.cancel(gate));
+    let deadline = Instant::now() + LIMIT;
+    while !chained_tell.closed() || io.q.in_flight() > 0 || io.pending() {
+        assert!(Instant::now() < deadline, "chained close did not drain");
+        io.tick(Some(Duration::from_millis(20))).expect("tick");
+    }
+    assert!(io.next_completion().is_none());
+    assert!(io.parked.is_empty());
+    assert!(chained_tell.closed(), "chained fd did not close");
+    assert_eq!(io.q.in_flight(), 0);
+    assert!(!io.pending());
+
+    // White-box setup synthesizing an unchained close re-parked during harvest under submit pressure.
+    let (read_end, write_end) = crate::queue::fds::pipe(true).expect("pipe");
+    let raw_fd = write_end.as_raw_fd();
+    let unchained_tell = Tell {
+        w: raw_fd,
+        r: read_end,
+    };
+    io.grow_fd_counts(raw_fd as usize + 1);
+    io.parked.push((raw_fd, write_end, false));
+
+    assert!(!unchained_tell.closed());
+    assert!(io.pending(), "unchained parked close must be pending");
+    turn(&mut io);
+    assert!(io.parked.is_empty(), "parked close did not drain");
+    assert!(unchained_tell.closed(), "unchained fd did not close");
+    assert_eq!(io.q.in_flight(), 0);
+    assert!(!io.pending());
+}
