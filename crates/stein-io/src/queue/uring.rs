@@ -203,6 +203,8 @@ pub(super) struct Ring {
     /// Entries of the open chain still in the SQ, its tail. A full SQ submits only what
     /// lies before them, so a chain reaches the kernel in one submit.
     chained: u32,
+    /// Places in the SQ, all a chain can have.
+    entries: u32,
     /// Entries the kernel took so far, wrapping.
     taken: u32,
     /// Places a submit stopped short at, until the next reap looks for a member cut off
@@ -226,6 +228,7 @@ impl Ring {
             return Err(IoError::Kernel(Errno::NOSYS));
         }
         let pauses = ring.params().is_feature_skip_cqe_on_success();
+        let entries = ring.params().sq_entries();
         let mut r = Ring {
             ring,
             pauses,
@@ -234,6 +237,7 @@ impl Ring {
             fixed_used: 0,
             punt_reads: setup.punt_reads,
             chained: 0,
+            entries,
             taken: 0,
             cuts: Vec::new(),
             #[cfg(test)]
@@ -313,7 +317,7 @@ impl Ring {
         self.queue(&entry)
     }
 
-    /// [`Ring::push`] of an entry that carries `IO_LINK`, see [`encode_linked`].
+    /// [`Ring::push`] of a member linked to the next, see [`encode_linked`].
     #[inline(never)]
     fn push_linked(
         &mut self,
@@ -322,7 +326,12 @@ impl Ring {
         key: Key,
         mode: PushMode,
     ) -> Result<(), IoError> {
-        let mut flags = squeue::Flags::IO_LINK;
+        // None can follow in the last place, see `submit_before_chain`. A submit that ends on
+        // `IO_LINK` has a worker start the chain, whose calls fail where a poll would wait.
+        let mut flags = match self.chained + 1 < self.entries {
+            true => squeue::Flags::IO_LINK,
+            false => squeue::Flags::empty(),
+        };
         if mode == PushMode::Punted || (mode == PushMode::Normal && self.punt_reads && punted(op)) {
             flags |= squeue::Flags::ASYNC;
         }
@@ -360,11 +369,6 @@ impl Ring {
         result
     }
 
-    /// Clamp `chained` to what remains in the SQ after a submit attempt.
-    pub(super) fn sync_chained(&mut self) {
-        self.chained = self.chained.min(self.ring.submission().len() as u32);
-    }
-
     /// Check ring bookkeeping invariants, for the simulation.
     #[cfg(all(test, sim))]
     pub(super) fn unsound(&mut self) -> Option<String> {
@@ -400,8 +404,13 @@ impl Ring {
         self.cancel(key)
     }
 
-    /// A nop of the queue's own without `IO_LINK`, which ends an open chain.
+    /// A nop of the queue's own without `IO_LINK`, which ends an open chain. One that fills
+    /// the SQ ended with its last member.
     pub(super) fn end_chain(&mut self) -> Result<(), IoError> {
+        if self.chained == self.entries {
+            self.chained = 0;
+            return Ok(());
+        }
         let e = opcode::Nop::new().build().user_data(OWN);
         self.queue(&e)?;
         self.chained = 0;
@@ -1533,6 +1542,88 @@ mod tests {
         assert_eq!(reap.slots[1].state, State::Free);
         assert_eq!(reap.slots[1].behind, Behind::None);
         assert_eq!(*reap.behind, 0);
+    }
+
+    /// Tell the queue that a cancel of slot zero found nothing. How many wait to ask again.
+    fn miss(slots: &mut [Slot; 1]) -> u32 {
+        // SAFETY: a view of no sides is never dereferenced.
+        let sides = unsafe { crate::pinned::Pinned::view(core::ptr::NonNull::dangling(), 0) };
+        let mut groups = super::super::Groups::empty();
+        let (mut free, mut retired, mut behind) = (NONE, 0, 0);
+        let mut reap = Reap {
+            slots,
+            sides: &sides,
+            groups: &mut groups,
+            free: &mut free,
+            retired: &mut retired,
+            behind: &mut behind,
+            draining: false,
+        };
+        reap.cancel_missed(Key::new(0, 0));
+        behind
+    }
+
+    fn file_read() -> Op {
+        Op::Read {
+            fd: Fd::Raw(0),
+            mem: Mem::EMPTY,
+            at: 0,
+        }
+    }
+
+    /// Each miss counts, so a read no cancel finds, one on a disk say, is left alone.
+    #[test]
+    fn a_read_that_cancels_keep_missing_is_left_alone() {
+        let mut ring = Ring::new(&Setup::new(crate::queue::Want::Uring), 8).expect("ring");
+        let mut slots = [Slot::new()];
+        (slots[0].generation, slots[0].state) = (0, State::Flying);
+        slots[0].op = file_read();
+        let mut asked = 0;
+        for _ in 0..MAX_MISSES * 2 + 2 {
+            assert_eq!(miss(&mut slots), 1);
+            slots[0].behind = Behind::None;
+            let before = ring.ring.submission().len();
+            let key = Key::new(0, 0);
+            ring.cancel_again(&mut slots[0], key).expect("cancel");
+            asked += ring.ring.submission().len() - before;
+            ring.submit().expect("submit");
+            while ring.ring.completion().next().is_some() {}
+        }
+        assert_eq!(asked, MAX_MISSES as usize);
+    }
+
+    /// With task work left a cancel may miss because of it, so the misses do not count.
+    #[test]
+    fn misses_start_over_while_task_work_is_left() {
+        let setup = Setup {
+            single_issuer: true,
+            ..Setup::new(crate::queue::Want::Uring)
+        };
+        let mut ring = Ring::new(&setup, 8).expect("ring");
+        if ring.flags != RingFlags::Deferred {
+            return;
+        }
+        let (rx, tx) = crate::queue::fds::pipe(true).expect("pipe");
+        let mut side = Side::new();
+        let poll = Op::Poll {
+            fd: Fd::Raw(rx.as_raw_fd()),
+            events: libc::POLLIN as u32,
+            multi: false,
+        };
+        let key = Key::new(3, 0);
+        ring.push(&poll, &mut side, key, false, PushMode::Normal)
+            .expect("push");
+        ring.submit().expect("submit");
+        rustix::io::write(&tx, b"x").expect("write");
+        assert!(ring.ring.submission().taskrun(), "no task work waits");
+        let mut slot = Slot::new();
+        slot.op = file_read();
+        slot.member = Member::Started {
+            misses: MAX_MISSES + 1,
+        };
+        ring.cancel_again(&mut slot, Key::new(0, 0))
+            .expect("cancel");
+        assert!(ring.unsubmitted(), "not asked again");
     }
 }
 

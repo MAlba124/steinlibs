@@ -55,3 +55,46 @@ fn cancelled(want: Want) {
 }
 
 both!(out_of_buffers, cancelled);
+
+/// A repeating receive linked to the next keeps the stream until it ends, on readiness by
+/// its place in line, on the ring as the next is not started.
+#[test]
+fn a_linked_multishot_is_not_cut_into() {
+    let (near, mut far) = UnixStream::pair().expect("pair");
+    near.set_nonblocking(true).expect("nonblocking");
+    let fd = Fd::Raw(near.as_raw_fd());
+    let mut ring = Queue::new(Owned::with_rings(8, 64, 1), Setup::new(Want::Epoll)).expect("queue");
+    let group = ring.add_ring(4).expect("group");
+    let mut room = [[0u8; 8]; 4];
+    for (index, part) in room.iter_mut().enumerate() {
+        ring.provide(group, index as u16, mem(part))
+            .expect("provide");
+    }
+    ring.link();
+    ring.push(Op::RecvMulti { fd, group }, 1).expect("multi");
+    let mut last = [0u8; 8];
+    let recv = Op::Recv {
+        fd,
+        mem: mem(&mut last),
+    };
+    ring.push(recv, 2).expect("recv");
+    // The second comes while the first is not taken yet.
+    for block in [b"aaaaaaaa", b"bbbbbbbb"] {
+        far.write_all(block).expect("write");
+        ring.tick(Some(Duration::from_millis(5))).expect("tick");
+    }
+    let mut order = Vec::new();
+    let mut turns = |ring: &mut Queue| {
+        for _ in 0..10 {
+            ring.tick(Some(Duration::from_millis(1))).expect("tick");
+            order.extend(std::iter::from_fn(|| ring.pop()).map(|cqe| (cqe.user, cqe.res)));
+        }
+        order.clone()
+    };
+    assert_eq!(turns(&mut ring), [(1, 8), (1, 8)]);
+    far.write_all(b"ccccccccddddddddeeeeeeee").expect("write");
+    let ended = (1, -libc::ENOBUFS);
+    let all = [(1, 8), (1, 8), (1, 8), (1, 8), ended, (2, 8)];
+    assert_eq!(turns(&mut ring), all);
+    assert_eq!(&last, b"eeeeeeee");
+}

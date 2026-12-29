@@ -634,6 +634,8 @@ impl Queue {
                 seen!("edge, a delivery is not taken");
                 if on == Wait::Poll {
                     self.widen(i, told);
+                } else if self.slots[i as usize].whole {
+                    break;
                 }
                 (prev, i) = (i, next);
                 continue;
@@ -653,6 +655,9 @@ impl Queue {
                 Try::More(r, f) => {
                     seen!("edge, a delivery");
                     self.finish(i, r, f | F_MORE, false);
+                    if on != Wait::Poll && self.slots[i as usize].whole {
+                        break;
+                    }
                     prev = i;
                 }
                 Try::Done(r, f) => {
@@ -804,6 +809,9 @@ impl Queue {
                 let nowait = self.slots[i as usize].mode == PushMode::Nowait;
                 self.at_position(raw(fd), mem, false, nowait)
             }
+            Op::Write { fd, mem, .. } if self.slots[i as usize].whole => {
+                self.write_all(i, raw(fd), mem)
+            }
             Op::Write { fd, mem, .. } => self.at_position(raw(fd), mem, true, false),
             Op::Accept { fd, .. } if !self.acceptable(raw(fd)) => Try::Again,
             Op::Accept { fd, multi: true } => repeat(os::accept(raw(fd), None), true, 0),
@@ -943,6 +951,22 @@ impl Queue {
                 }
                 r if have + r as usize >= end => return Try::Done(end as i32, 0),
                 r => self.slots[i as usize].progress = (have + r as usize) as u32,
+            }
+        }
+    }
+
+    /// [`Queue::send_all`] for a linked write at the position.
+    fn write_all(&mut self, i: u32, fd: RawFd, mem: Mem) -> Try {
+        let end = mem.part(0, i32::MAX as usize).len();
+        loop {
+            let have = self.slots[i as usize].progress as usize;
+            match self.at_position(fd, mem.part(have, end - have), true, false) {
+                Try::Done(r, _) if r > 0 && have + (r as usize) < end => {
+                    self.slots[i as usize].progress = (have + r as usize) as u32;
+                }
+                Try::Done(r, _) if r > 0 => return Try::Done(end as i32, 0),
+                Try::Done(_, _) if have > 0 => return Try::Done(have as i32, 0),
+                tried => return tried,
             }
         }
     }

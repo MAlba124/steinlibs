@@ -92,28 +92,35 @@ impl Builder {
 /// The features the crate asks for.
 pub(crate) enum Params<'ring> {
     Real(&'ring io_uring::Parameters),
-    Fake,
+    Fake { sq_entries: u32 },
 }
 
 impl Params<'_> {
+    pub(crate) fn sq_entries(&self) -> u32 {
+        match self {
+            Params::Real(params) => params.sq_entries(),
+            Params::Fake { sq_entries } => *sq_entries,
+        }
+    }
+
     pub(crate) fn is_feature_ext_arg(&self) -> bool {
         match self {
             Params::Real(params) => params.is_feature_ext_arg(),
-            Params::Fake => true,
+            Params::Fake { .. } => true,
         }
     }
 
     pub(crate) fn is_feature_skip_cqe_on_success(&self) -> bool {
         match self {
             Params::Real(params) => params.is_feature_skip_cqe_on_success(),
-            Params::Fake => true,
+            Params::Fake { .. } => true,
         }
     }
 
     pub(crate) fn is_feature_rw_cur_pos(&self) -> bool {
         match self {
             Params::Real(params) => params.is_feature_rw_cur_pos(),
-            Params::Fake => true,
+            Params::Fake { .. } => true,
         }
     }
 }
@@ -144,7 +151,11 @@ impl IoUring {
     pub(crate) fn params(&self) -> Params<'_> {
         match self {
             IoUring::Real(ring) => Params::Real(ring.params()),
-            IoUring::Fake { .. } => Params::Fake,
+            IoUring::Fake { ring, .. } => Params::Fake {
+                sq_entries: on_ring(*ring, |kernel, ring| {
+                    kernel.rings[ring as usize].entries as u32
+                }),
+            },
         }
     }
 

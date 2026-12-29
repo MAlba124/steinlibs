@@ -406,10 +406,7 @@ impl Turn {
     }
 
     fn tick(&mut self) -> Result<(), Broken> {
-        // With completions to take it comes back at once and submits nothing.
-        if self.io.queued().is_empty() {
-            self.chain_ends();
-        }
+        self.chain_ends();
         let timeout = patience(&mut self.rng);
         if self.embed {
             return self.embedded_turn(timeout);
@@ -1778,7 +1775,6 @@ impl Turn {
             }
             // Its socket was refused.
             libc::ECONNREFUSED | libc::ENOTCONN | libc::EPIPE if early => true,
-            libc::EINTR => flight.stopped,
             libc::ENOMEM => !self.ring,
             // A re-arm, or the rest of a short send, found no queue slot.
             libc::ENOBUFS | libc::EAGAIN if self.pressed => true,

@@ -1263,7 +1263,7 @@ impl Queue {
         }
         let key = self.arm(i, op, user, mode);
         let s = &mut self.slots[i as usize];
-        // Read by `epoll` only, the ring sends a linked send whole by its flags.
+        // Read by readiness only, the ring sends a linked send whole by its flags.
         s.whole = link;
         s.after_chain = after;
         s.behind = if wait { Behind::Op } else { Behind::None };
@@ -1365,9 +1365,8 @@ impl Queue {
         Ok(())
     }
 
-    /// A submit or tick ends a chain left open with a nop and drops a pending link, so
-    /// what waits behind it goes out. If the chain alone filled the SQ, submitting it ends
-    /// it in the kernel and frees room for what waited behind it.
+    /// A submit or tick ends a chain left open and drops a pending link, so what waits
+    /// behind it goes out.
     fn close_chain(&mut self) -> Result<(), IoError> {
         if self.chain == Chain::Closed && !self.link && self.behind == 0 {
             return Ok(());
@@ -1376,21 +1375,7 @@ impl Queue {
         if self.chain == Chain::Open {
             self.chain = Chain::Broken;
         }
-        match self.end_broken_chain() {
-            Ok(()) => {}
-            #[cfg(uring)]
-            Err(IoError::OpsFull) => {
-                if let Engine::Uring(ring) = &mut self.engine {
-                    let result = ring.submit();
-                    ring.sync_chained();
-                    if !ring.unsubmitted() {
-                        self.chain = Chain::Closed;
-                    }
-                    result?;
-                }
-            }
-            Err(err) => return Err(err),
-        }
+        self.end_broken_chain()?;
         self.flush_behind()
     }
 
@@ -1486,15 +1471,17 @@ impl Queue {
     /// one fails the link. An accept, or a read at zero or [`POSITION`], behind a member goes
     /// to a worker as with [`Queue::push_punted`], where it waits for a non blocking stream.
     /// A write to one that is full may fail with `EAGAIN` there. `epoll` runs in push order
-    /// and chains nothing, there a linked send only goes whole.
+    /// and chains nothing. There a linked send, or write at [`POSITION`], moves all its bytes
+    /// before the next on the stream, and a linked repeating receive goes on until it ends.
     ///
-    /// On the ring a chain goes to the kernel in one submit, as the kernel ends a chain at
-    /// the end of each. A kernel short of memory may still take only its first members. The
-    /// rest go in with a later submit as a chain of their own, which waits for none of the
-    /// first ones and does not fail with them. So a later member may run or end before an
-    /// earlier one, but a [`Queue::close`] still waits for all before it. Nothing reports the
-    /// cut. Where the order must hold, push the next op once the completion of the one
-    /// before is taken.
+    /// On the ring a chain goes to the kernel in one submit, as the kernel ends a chain at the
+    /// end of each. A kernel short of memory may still take only its first members. The rest go
+    /// in with a later submit as a chain of their own, which waits for none of the first ones
+    /// and does not fail with them. So a later member may run or end before an earlier one, but
+    /// a [`Queue::close`] still waits for all before it. A worker starts the first ones, so a
+    /// read of a non blocking stream at their front may fail with `EAGAIN`. Nothing reports the
+    /// cut. Where the order must hold, push the next op once the completion of the one before
+    /// is taken.
     ///
     /// A push that finds the submission queue full submits only the
     /// entries before the chain. The submission queue holds the slot count rounded up to a

@@ -981,3 +981,131 @@ fn a_close_waits_for_all_before_it_in_a_cut_chain() {
     }
     assert!(landed > 0, "no close landed before a member before it");
 }
+
+/// A kernel with no trouble but a short SQ, and `again` in a thousand submits out of memory.
+fn short_sq(again: u32) -> Mix {
+    let mut mix = Mix::new();
+    for knob in [
+        "small_cq",
+        "eintr",
+        "busy",
+        "portion",
+        "race",
+        "cut_chain",
+        "late",
+        "punt",
+    ] {
+        mix.set(knob, 0);
+    }
+    mix.set("small_sq", 1000);
+    mix.set("again", again);
+    mix
+}
+
+/// An entry apart that finds the SQ full and the kernel out of memory keeps its slot and goes
+/// out later.
+#[test]
+fn an_entry_apart_waits_while_the_kernel_has_no_memory() {
+    use crate::queue::{Op, Owned, Queue, Setup, Want};
+
+    let mix = short_sq(1000);
+    let mut waited = 0u32;
+    for seed in 0..64u64 {
+        let mut sim_kernel = Box::new(Kernel::new(&mix, mix::Backing::Deferred, false));
+        sim_kernel.rng = Rng::new(seed);
+        ACTIVE.set(&raw mut *sim_kernel);
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            let setup = Setup {
+                want: Want::Uring,
+                single_issuer: true,
+                ..Setup::default()
+            };
+            let mut queue = Queue::new(Owned::new(32, 0), setup).expect("ring queue");
+            let mut pushed = 0;
+            while kernel(|sim| sim.sq_room()) > 0 {
+                queue.push(Op::Nop, pushed).expect("nop");
+                pushed += 1;
+            }
+            queue.push_apart(Op::Nop, 99).expect("apart");
+            let held = kernel(|sim| sim.rings[0].sq.len()) == pushed as usize;
+            kernel(|sim| sim.calm = true);
+            for _ in 0..8 {
+                queue.submit().expect("submit");
+                while let Some(done) = queue.pop() {
+                    if done.user == 99 {
+                        return held;
+                    }
+                }
+            }
+            panic!("the entry apart never ended");
+        }));
+        ACTIVE.set(core::ptr::null_mut());
+        waited += u32::from(outcome.expect("entry apart test panicked"));
+    }
+    assert!(waited > 0, "no seed held the entry back");
+}
+
+/// A close the full queue put off runs in the flush or tick that made room, and the tick does
+/// not sleep first. Closes that were ready to run and met no error.
+fn put_off_closes(tick: bool) -> u32 {
+    use crate::driver::{Io, Storage};
+    use std::os::fd::{FromRawFd, OwnedFd};
+
+    let mix = short_sq(0);
+    let mut ran = 0;
+    for seed in 0..512u64 {
+        let mut sim_kernel = Box::new(Kernel::new(&mix, mix::Backing::Coop, false));
+        sim_kernel.rng = Rng::new(seed);
+        ACTIVE.set(&raw mut *sim_kernel);
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            let mut store = Storage::new(4, 1);
+            store.queue = crate::queue::Owned::with_rings(2, 64, 1);
+            let mut io = Io::new(store, 64).expect("driver");
+            let fd = kernel(|sim| {
+                let stream = sim.add_stream(sock::Phase::Open);
+                sim.give(kernel::Object::Stream(stream), true)
+            });
+            // SAFETY: a number the fake kernel just opened, closed through it too.
+            let fd = io.own(unsafe { OwnedFd::from_raw_fd(fd) });
+            for _ in 0..2 {
+                io.timeout(Duration::from_secs(1000)).expect("timeout");
+            }
+            kernel(|sim| sim.mix.set("again", 700));
+            assert!(io.close(fd));
+            let ready = io.has_ready_parked_close();
+            let before = kernel(|sim| sim.now);
+            let turned = match tick {
+                true => io.tick(Some(Duration::from_secs(10))).map(drop),
+                false => io.flush(),
+            };
+            let slept = kernel(|sim| sim.now) - before;
+            let left = io.has_ready_parked_close();
+            kernel(|sim| sim.calm = true);
+            if !ready || turned.is_err() {
+                return false;
+            }
+            match tick {
+                // It may sleep once the close ran.
+                true => assert!(
+                    !left || slept < 1_000_000_000,
+                    "seed {seed} slept {slept} over a ready close"
+                ),
+                false => assert!(!left, "seed {seed} left a ready close"),
+            }
+            true
+        }));
+        ACTIVE.set(core::ptr::null_mut());
+        ran += u32::from(outcome.expect("put off close test panicked"));
+    }
+    ran
+}
+
+#[test]
+fn a_flush_runs_a_close_its_submit_made_room_for() {
+    assert!(put_off_closes(false) > 0, "no seed put a close off");
+}
+
+#[test]
+fn a_tick_does_not_sleep_over_a_put_off_close() {
+    assert!(put_off_closes(true) > 0, "no seed put a close off");
+}

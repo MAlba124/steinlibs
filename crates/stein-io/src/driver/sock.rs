@@ -475,20 +475,20 @@ impl Io {
     }
 
     /// Link the next submitted op to the one after. Repeat to extend.
-    /// On failure (a short splice counts) the rest get `ECANCELED`. A batched
-    /// [`Io::close`] after it runs once the chain ends, failed or not, one at the front only
-    /// goes out before the next. A send linked to the next waits for all its bytes, so a
-    /// short one on a stream fails the chain too. A write does not. One the kernel cuts short
-    /// ends the chain, though the driver writes the rest and tells the whole count.
-    /// On the ring it goes to the kernel in one submit, but one short of memory may cut it,
-    /// and then the rest waits for nothing before the cut, see [`Queue::link`]. A repeating
-    /// receive that runs out of buffers fails the next op, though the driver arms it again.
-    /// A member the ring cannot take is refused and ends it. Epoll runs all in order and
-    /// fails none, a linked send still goes whole. Ends at the first op not chained on, or
-    /// when [`Io::flush`] or [`Io::tick`] submits. Ends too at a call that fails or queues no entry, a receive
-    /// waiting for a buffer, a connect or post settled at once, a plain close, so no later
-    /// op joins it. The driver's own entries, re-arms, the rest of short writes, cancels and
-    /// wake polls, never join it and wait until it ends.
+    /// On failure (a short splice counts) the rest get `ECANCELED`. A batched [`Io::close`]
+    /// after it runs once the chain ends, failed or not, one at the front only goes out before
+    /// the next. A send linked to the next waits for all its bytes, so a short one on a stream
+    /// fails the chain too. A write does not. One the kernel cuts short ends the chain, though
+    /// the driver writes the rest and tells the whole count. On the ring it goes to the kernel
+    /// in one submit, but one short of memory may cut it, and then the rest waits for nothing
+    /// before the cut, see [`Queue::link`]. A repeating receive that runs out of buffers fails
+    /// the next op, though the driver arms it again. A member the ring cannot take is refused
+    /// and ends it. Epoll runs all in order and fails none, a linked send or write still goes
+    /// whole. Ends at the first op not chained on, or at the next [`Io::flush`] or
+    /// [`Io::tick`]. Ends too at a call that fails or queues no entry, a receive waiting for a
+    /// buffer, a connect or post settled at once, a plain close, so no later op joins it. The
+    /// driver's own entries, re-arms, the rest of short writes, cancels and wake polls, never
+    /// join it and wait until it ends.
     pub fn chain(&mut self) {
         self.q.link();
     }

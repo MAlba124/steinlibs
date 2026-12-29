@@ -143,9 +143,9 @@ pub(super) struct Slot {
     pub(super) flags: u32,
     /// Position in the readiness timer heap, or `NONE`.
     pub(super) heap_pos: u32,
-    /// Bytes a readiness [`Op::RecvAll`] or whole [`Op::Send`] has moved so far.
+    /// Bytes a readiness [`Op::RecvAll`], or a whole [`Op::Send`] or [`Op::Write`], has moved.
     pub(super) progress: u32,
-    /// A send linked to the next, which readiness sends whole.
+    /// Linked to the next, so on readiness it keeps the stream until it ends.
     pub(super) whole: bool,
     /// A close behind a ring chain, pushed as a nop. Its fd closes when the nop lands.
     pub(super) after_chain: bool,

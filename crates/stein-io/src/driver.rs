@@ -731,6 +731,10 @@ impl Io {
     pub fn tick(&mut self, timeout: Option<Duration>) -> Result<usize, IoError> {
         // Undrained completions return at once, so the caller never blocks with work pending.
         if !self.done.is_empty() {
+            // The next op must not join a chain from before the turn.
+            if self.q.chain_pending() {
+                self.q.break_chain();
+            }
             return Ok(self.done.len());
         }
         self.retry_rearms();
@@ -1041,6 +1045,14 @@ impl Io {
         };
         if let Some(fds) = hit.unchained_fds {
             self.release_chained(fds);
+        }
+        if hit.stopping && cqe.res == -Errno::INTR.raw_os_error() {
+            // The stop met a call in a worker.
+            let halted = Cqe {
+                res: -Errno::CANCELED.raw_os_error(),
+                ..*cqe
+            };
+            return self.apply(id, hit.op, true, &halted);
         }
         self.apply(id, hit.op, hit.stopping, cqe);
     }

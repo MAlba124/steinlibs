@@ -635,3 +635,80 @@ fn parked_close_pending_and_drains_on_tick() {
     assert_eq!(io.q.in_flight(), 0);
     assert!(!io.pending());
 }
+
+/// A tick ends an open chain though completions not taken yet keep it from submitting.
+#[test]
+fn a_tick_with_completions_left_ends_the_chain() {
+    for how in starts() {
+        let mut io = start(how, 8);
+        io.timeout(Duration::ZERO).expect("first");
+        while io.done.is_empty() {
+            io.tick(Some(Duration::from_millis(5))).expect("tick");
+        }
+        let (near, _far) = UnixStream::pair().expect("pair");
+        let near = io.own(near.into());
+        io.chain();
+        let head = io.ready(near, false).expect("head");
+        assert_eq!(io.tick(Some(Duration::ZERO)).expect("tick"), 1);
+        let apart = io.timeout(Duration::from_millis(1)).expect("apart");
+        while io.next_completion().is_some() {}
+        turn(&mut io);
+        assert!(io.stop(head));
+        let mut ends = [None; 2];
+        while ends.contains(&None) {
+            let done = pump(&mut io).expect("completion");
+            ends[usize::from(done.op == apart)] = Some(done.result);
+        }
+        let want = [Some(Err(Errno::CANCELED)), Some(Ok(0))];
+        assert_eq!(ends, want, "{how:?}");
+    }
+}
+
+/// A stop says `ECANCELED` also where it reaches a worker, whose call ends with `EINTR`.
+#[test]
+fn a_stopped_receive_in_a_worker_is_cancelled() {
+    for how in starts() {
+        let mut io = start(how, 8);
+        let (near, _far) = UnixStream::pair().expect("pair");
+        let near = io.own(near.into());
+        for round in 0..30 {
+            io.chain();
+            let stat = io.stat(b"/proc/self/exe").expect("stat");
+            let receive = io.recv(near, false).expect("receive");
+            let first = pump(&mut io).expect("stat");
+            assert_eq!(first.op, stat);
+            first.result.expect("stat");
+            if let Some(buf) = first.buf {
+                io.release(buf);
+            }
+            turn(&mut io);
+            assert!(io.stop(receive));
+            let last = pump(&mut io).expect("receive");
+            assert_eq!((last.op, last.result), (receive, Err(Errno::CANCELED)));
+            assert!(last.buf.is_none(), "{how:?} round {round}");
+        }
+    }
+}
+
+/// A close that waits for a chain runs in the tick that ends the chain, not one later.
+#[test]
+fn a_close_runs_in_the_tick_that_ends_the_chain() {
+    if !starts().contains(&Start::Core) {
+        return;
+    }
+    let mut io = start(Start::Core, 8);
+    let tell = Tell::new(&mut io);
+    io.chain();
+    io.timeout(Duration::from_millis(5)).expect("timeout");
+    let buf = io.alloc().expect("alloc");
+    io.write(tell.w, buf, 2, POSITION).expect("write");
+    assert!(io.close(tell.w));
+    assert!(!io.parked.is_empty(), "the close did not wait");
+    let deadline = Instant::now() + LIMIT;
+    while !io.parked.is_empty() {
+        assert!(Instant::now() < deadline);
+        io.tick(Some(Duration::from_millis(20))).expect("tick");
+        while io.next_completion().is_some() {}
+        assert!(!io.has_ready_parked_close(), "the close was left ready");
+    }
+}

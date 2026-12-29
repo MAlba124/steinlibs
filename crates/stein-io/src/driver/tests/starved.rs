@@ -26,3 +26,26 @@ fn a_waiting_receive_outlives_a_full_queue() {
         assert_eq!((done.op, done.result), (recv, Ok(5)), "{back:?}");
     }
 }
+
+/// A full queue takes no re-arm, so `pending` does not send the program into a tick for one.
+#[test]
+fn a_full_queue_leaves_no_rearm_pending() {
+    let mut store = Storage::new(3, 1);
+    store.queue = queue::Owned::new(2, 64);
+    let mut io = Io::single_issuer(store, 64).expect("driver");
+    if io.ring_flags() != RingFlags::Deferred {
+        return;
+    }
+    let (near, _far) = UnixStream::pair().expect("pair");
+    near.set_nonblocking(true).expect("nonblocking");
+    let fd = io.own(near.into());
+    let only = io.alloc().expect("alloc");
+    io.recv(fd, false).expect("recv");
+    for _ in 0..2 {
+        io.timeout(Duration::from_secs(60)).expect("timeout");
+    }
+    assert_eq!(io.q.room(), 0);
+    assert!(io.release(only));
+    io.flush().expect("flush");
+    assert!(!io.pending(), "a tick can do nothing");
+}

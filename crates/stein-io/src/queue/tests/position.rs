@@ -79,3 +79,45 @@ fn a_partly_cached_file_is_moved_whole() {
     assert_eq!((wrote, count), (Ok(20_000), Ok(20_000)));
     assert_eq!(got[..20_000], bytes);
 }
+
+/// A write linked to the next holds the stream until all of it went, also where only
+/// `PIPE_BUF` bytes go at a time.
+#[test]
+fn linked_writes_do_not_mix_on_a_full_pipe() {
+    const LEN: usize = 100_000;
+    for room in [usize::MAX, 0] {
+        NOWAIT_ROOM.set(room);
+        let (rx, tx) = crate::queue::fds::pipe(true).expect("pipe");
+        let mut ring = queue(Want::Epoll);
+        let mut blocks = [vec![0u8; LEN], vec![1u8; LEN], vec![2u8; LEN]];
+        for (user, block) in blocks.iter_mut().enumerate() {
+            if user < 2 {
+                ring.link();
+            }
+            let write = Op::Write {
+                fd: Fd::Raw(tx.as_raw_fd()),
+                mem: mem(block),
+                at: POSITION,
+            };
+            ring.push(write, user as u64).expect("write");
+        }
+        let (mut got, mut part) = (Vec::new(), vec![0u8; 5000]);
+        let mut counts = Vec::new();
+        let start = Instant::now();
+        while counts.len() < 3 {
+            assert!(start.elapsed() < LIMIT, "room {room}, {counts:?}");
+            ring.tick(Some(Duration::ZERO)).expect("tick");
+            counts.extend(std::iter::from_fn(|| ring.pop()).map(|cqe| (cqe.user, cqe.result())));
+            while let Ok(count @ 1..) = rustix::io::read(&rx, &mut part) {
+                got.extend_from_slice(&part[..count]);
+            }
+        }
+        assert_eq!(counts[..2], [(0, Ok(LEN as u32)), (1, Ok(LEN as u32))]);
+        let last = counts[2].1.expect("last") as usize;
+        while let Ok(count @ 1..) = rustix::io::read(&rx, &mut part) {
+            got.extend_from_slice(&part[..count]);
+        }
+        assert_eq!(got.len(), 2 * LEN + last, "room {room}");
+        assert!(got.is_sorted(), "room {room}, the writes mixed");
+    }
+}

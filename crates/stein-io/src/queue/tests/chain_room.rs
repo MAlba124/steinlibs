@@ -272,3 +272,42 @@ fn quiesce_drains_overflowed_cq_with_full_chain_and_behind_cancel() {
     assert!(target.quiesce(Duration::from_secs(1)));
     assert_eq!(target.in_flight(), 0);
 }
+
+/// A chain that fills the submission queue with its last member linked too ends there. Were
+/// it left open, the kernel would hand its first member to a worker, where a read of a non
+/// blocking pipe fails.
+#[test]
+fn a_chain_that_fills_the_queue_waits_as_any_other() {
+    for refused in [false, true] {
+        let Some(mut q) = ring(8) else {
+            return;
+        };
+        let (rx, tx) = crate::queue::fds::pipe(true).expect("pipe");
+        let mut bytes = [0u8; 4];
+        q.link();
+        let read = Op::Read {
+            fd: Fd::Raw(rx.as_raw_fd()),
+            mem: mem(&mut bytes),
+            at: POSITION,
+        };
+        q.push(read, 0).expect("head");
+        for user in 1..8 {
+            q.link();
+            q.push(Op::Nop, user).expect("member");
+        }
+        if refused {
+            assert!(matches!(q.push(Op::Nop, 8), Err(IoError::OpsFull)));
+        }
+        q.tick(Some(Duration::from_millis(5))).expect("tick");
+        assert!(
+            q.pop().is_none(),
+            "refused {refused}, the read did not wait"
+        );
+        assert_eq!(rustix::io::write(&tx, b"news"), Ok(4));
+        let mut seen = Vec::new();
+        assert_eq!(wait(&mut q, 0, &mut seen).result(), Ok(4));
+        for user in 1..8 {
+            assert_eq!(wait(&mut q, user, &mut seen).result(), Ok(0));
+        }
+    }
+}

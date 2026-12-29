@@ -517,16 +517,17 @@ impl Kernel {
             );
             self.ring(ring).requests.push(request);
             if !linked {
-                let refused = self.issue_first(ring, open);
+                let refused = self.issue_first(ring, open, false);
                 open = 0;
                 if refused && self.ring(ring).mode == Backing::Plain {
                     break;
                 }
             }
         }
-        // The end of a submit ends a chain left open.
+        // The end of a submit ends a chain left open, and a worker starts it.
         if open != 0 {
-            self.issue_first(ring, open);
+            self.saw("chain left open");
+            self.issue_first(ring, open, true);
         }
         let left = entries.split_off(taken);
         self.ring(ring).sq.splice(0..0, left);
@@ -534,8 +535,9 @@ impl Kernel {
     }
 
     /// Issue the entry just taken, or the first of the chain it closed. A chain with a member
-    /// the kernel refused fails whole and runs nothing. True for that.
-    fn issue_first(&mut self, ring: u32, chain: u32) -> bool {
+    /// the kernel refused fails whole and runs nothing. True for that. One left open goes to
+    /// a worker.
+    fn issue_first(&mut self, ring: u32, chain: u32, left_open: bool) -> bool {
         let requests = &self.ring(ring).requests;
         let at = match chain {
             0 => requests.len() - 1,
@@ -557,6 +559,10 @@ impl Kernel {
                 self.saw("chain refused at submit");
             }
             return true;
+        }
+        if left_open {
+            self.punt(ring, at);
+            return false;
         }
         self.request(ring, at).stage = Stage::Start { woken: false };
         self.attempt(ring, at, false);

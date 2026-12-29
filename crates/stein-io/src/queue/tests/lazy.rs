@@ -207,24 +207,20 @@ fn a_ring_starts_with_the_most_slots_a_key_can_name() {
     assert_eq!(queue.room(), MAX_SLOTS as usize);
 }
 
-/// The chain fills the 4096 entry ring, so the nop that ends it has no room and the push
-/// fails with its slot just made.
+/// The chain fills the 4096 entry ring, so the push of one more member fails with its slot
+/// just made. That ends the chain, and the next push goes in after it.
 #[cfg(uring)]
 #[test]
-fn a_push_refused_by_a_broken_chain_leaves_its_fresh_slot_free() {
+fn a_push_refused_by_a_full_chain_leaves_its_fresh_slot_free() {
     let mut queue = start(Want::Uring, Owned::new(4097, 0));
     for user in 0..4096 {
         queue.link();
         queue.push(Op::Nop, user).expect("member");
     }
-    queue.break_chain();
-    assert_eq!((queue.chain, queue.slots.len()), (Chain::Broken, 4096));
-    for _ in 0..2 {
-        assert!(matches!(queue.push(Op::Nop, 4096), Err(IoError::OpsFull)));
-        assert_eq!((queue.slots.len(), queue.free), (4097, 4096));
-        assert_eq!((queue.room(), queue.in_flight()), (1, 4096));
-    }
-    queue.submit().expect("submit");
+    assert_eq!((queue.chain, queue.slots.len()), (Chain::Open, 4096));
+    assert!(matches!(queue.push(Op::Nop, 4096), Err(IoError::OpsFull)));
+    assert_eq!((queue.slots.len(), queue.free), (4097, 4096));
+    assert_eq!((queue.room(), queue.in_flight()), (1, 4096));
     let key = queue.push(Op::Nop, 4096).expect("the slot again");
     assert_eq!((key.slot(), queue.room()), (4096, 0));
 }

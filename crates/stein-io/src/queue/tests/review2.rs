@@ -259,3 +259,33 @@ both!(
     an_empty_region_inside_a_busy_one_unregisters,
     a_region_in_flight_is_not_unregistered,
 );
+
+/// The index and buffers of a removed group stay while a second receive still uses them.
+#[test]
+fn a_removed_group_stays_until_its_last_receive_ends() {
+    for want in [Want::Uring, Want::READINESS] {
+        let mut q = Queue::new(Owned::with_rings(8, 64, 2), setup(want)).expect("queue");
+        let group = q.add_ring(2).expect("ring");
+        let region = leaked(&mut q, 128);
+        for bid in 0..2u16 {
+            let part = q.mem(region, usize::from(bid) * 64, 64).expect("mem");
+            q.provide(group, bid, part).expect("provide");
+        }
+        let pairs = [(); 2].map(|()| UnixStream::pair().expect("pair"));
+        let keys = [0, 1].map(|at: usize| {
+            let near = &pairs[at].0;
+            near.set_nonblocking(true).expect("nonblocking");
+            let fd = Fd::Raw(near.as_raw_fd());
+            let recv = Op::RecvMulti { fd, group };
+            q.push(recv, at as u64 + 1).expect("recv")
+        });
+        q.submit().expect("submit");
+        q.remove_group(group).expect("removed");
+        assert!(q.cancel(keys[0]));
+        let mut seen = Vec::new();
+        while wait(&mut q, 1, &mut seen).more() {}
+        assert_eq!(q.in_flight(), 1, "{want:?}");
+        assert!(q.unregister(region).is_err(), "{want:?}");
+        assert_ne!(q.add_ring(2).ok(), Some(group), "{want:?}");
+    }
+}
