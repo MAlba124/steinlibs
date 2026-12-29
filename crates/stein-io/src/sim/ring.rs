@@ -606,6 +606,14 @@ impl Kernel {
             Outcome::DoneWith(res, bid) => {
                 self.end(ring, at, res, F_BUFFER | u32::from(bid) << 16, worker);
             }
+            Outcome::Wait(events)
+                if self.killed(ring, at)
+                    && !self.stays(ring, at)
+                    && self.strikes(Knob::lost_stop) =>
+            {
+                self.saw("cancel lost by a worker");
+                self.arm(ring, at, events, worker);
+            }
             // The signal of a cancel ends what would wait.
             Outcome::Wait(_) if self.killed(ring, at) => {
                 let res = match self.request(ring, at).halted() {
@@ -1114,6 +1122,7 @@ impl Kernel {
             return -libc::ENOENT;
         };
         self.cancel_seen(ring, at);
+        let now = self.now;
         let request = self.request(ring, at);
         let ended = Stage::Finish {
             res: request.halted(),
@@ -1125,9 +1134,12 @@ impl Kernel {
             Stage::Worker {
                 running: true,
                 killed,
-                ..
+                until,
             } => {
                 *killed = true;
+                // Asking takes time too, so a program that asks until then gets there.
+                let left = until.saturating_sub(now);
+                self.now += left.min(100_000_000);
                 -libc::EALREADY
             }
             stage => {

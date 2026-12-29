@@ -901,3 +901,83 @@ fn a_cut_chain_is_held_as_the_kernel_holds_it() {
     }
     assert!(cut_twice > 0, "no seed cut a chain twice");
 }
+
+/// However short submits cut a chain, a close in it ends after every member before it, so none
+/// looks its number up once another file may have it. A cancelled member ends whatever closes
+/// stand around it.
+#[test]
+fn a_close_waits_for_all_before_it_in_a_cut_chain() {
+    use crate::queue::{Op, Owned, Queue, Setup, Want};
+    use std::os::fd::{FromRawFd as _, OwnedFd};
+
+    let mut mix = Mix::new();
+    for (knob, chance) in [("again", 600), ("cut_chain", 1000), ("small_sq", 0)] {
+        mix.set(knob, chance);
+    }
+    let mut landed = 0u32;
+    for seed in 0..1024u64 {
+        let mut sim_kernel = Box::new(Kernel::new(&mix, mix::Backing::Deferred, false));
+        sim_kernel.rng = Rng::new(seed);
+        ACTIVE.set(&raw mut *sim_kernel);
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            let mut rng = Rng::new(seed ^ 0xc105e);
+            let setup = Setup {
+                want: Want::Uring,
+                single_issuer: true,
+                ..Setup::default()
+            };
+            let mut queue = Queue::new(Owned::new(16, 0), setup).expect("ring queue");
+            let mut closes = Vec::new();
+            let mut timers = Vec::new();
+            let members = 3 + u64::from(rng.below(6));
+            for user in 0..members {
+                if user + 1 < members {
+                    queue.link();
+                }
+                if user > 0 && (user + 1 == members || rng.chance(400)) {
+                    let fd = kernel(|sim| {
+                        let stream = sim.add_stream(sock::Phase::Open);
+                        let fd = sim.give(kernel::Object::Stream(stream), true);
+                        sim.set_owner(fd, kernel::Owner::Closing);
+                        fd
+                    });
+                    // SAFETY: handed over for good.
+                    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+                    queue.close(fd, user).expect("close");
+                    closes.push(user);
+                } else {
+                    let after = Duration::from_millis(u64::from(rng.below(900)) + 1);
+                    timers.push(queue.push(Op::Timeout { after }, user).expect("timeout"));
+                }
+            }
+            let mut ended = 0u64;
+            let mut held = false;
+            for turn in 0..200 {
+                if turn == 80 {
+                    kernel(|sim| sim.calm = true);
+                }
+                if turn < 40 && rng.chance(100) {
+                    let _ = queue.cancel(timers[rng.below(timers.len() as u32) as usize]);
+                }
+                let _ = queue.tick(Some(Duration::from_millis(20)));
+                while let Some(done) = queue.pop() {
+                    if closes.contains(&done.user) {
+                        let before = (1u64 << done.user) - 1;
+                        assert_eq!(ended & before, before, "seed {seed} close {}", done.user);
+                    }
+                    ended |= 1 << done.user;
+                }
+                held |= queue.holds_close();
+                assert_eq!(queue.unsound(), None, "seed {seed}");
+                if queue.in_flight() == 0 {
+                    break;
+                }
+            }
+            assert_eq!(ended, (1 << members) - 1, "seed {seed}");
+            held
+        }));
+        ACTIVE.set(core::ptr::null_mut());
+        landed += u32::from(outcome.expect("a chain with closes panicked"));
+    }
+    assert!(landed > 0, "no close landed before a member before it");
+}

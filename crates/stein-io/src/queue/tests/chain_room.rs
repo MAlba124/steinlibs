@@ -168,7 +168,7 @@ fn overflowed_cq_with_full_chain_and_behind_cancel_drains_without_livelock() {
         sender
             .push(
                 Op::Post {
-                    ring: target_fd,
+                    ring: ring_fd(target_fd),
                     value,
                 },
                 value,
@@ -242,7 +242,7 @@ fn quiesce_drains_overflowed_cq_with_full_chain_and_behind_cancel() {
         sender
             .push(
                 Op::Post {
-                    ring: target_fd,
+                    ring: ring_fd(target_fd),
                     value,
                 },
                 value,

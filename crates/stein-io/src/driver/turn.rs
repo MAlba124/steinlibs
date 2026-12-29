@@ -6,7 +6,8 @@ use super::*;
 impl Io {
     /// Stat the fd an in-flight open returns, as a plain call once it lands. No punt.
     /// Completes in the same tick as the open. Open failure propagates, cancel gives `ECANCELED`.
-    /// One stat per open. Buffers shorter than [`crate::file::META_LEN`] are [`IoError::TooLong`].
+    /// One stat per open, asked before its descriptor is closed, as it names the number.
+    /// Buffers shorter than [`crate::file::META_LEN`] are [`IoError::TooLong`].
     pub fn stat_opened(&mut self, open: OpId) -> Result<OpId, IoError> {
         self.call(|io| io.stat_opened_in(open))
     }

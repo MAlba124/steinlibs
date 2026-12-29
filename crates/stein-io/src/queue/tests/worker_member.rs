@@ -63,3 +63,56 @@ fn a_read_behind_a_worker_waits(want: Want) {
         assert_eq!(cqe.result(), Ok(4), "{want:?}");
     }
 }
+
+/// A cancel a worker answered is asked again only for what may wait on a poll. A file on disk
+/// ends by itself, and asking until then would spin.
+#[cfg(uring)]
+#[test]
+fn a_worker_leaves_all_but_disk_reads_to_a_poll() {
+    use crate::queue::uring::polls;
+    let (rx, _tx) = crate::queue::fds::pipe(true).expect("pipe");
+    let file = std::fs::File::open("/proc/self/exe").expect("open");
+    let read = |fd: RawFd| Op::Read {
+        fd: Fd::Raw(fd),
+        mem: Mem::EMPTY,
+        at: POSITION,
+    };
+    assert!(polls(&read(rx.as_raw_fd())));
+    assert!(!polls(&read(file.as_raw_fd())));
+    assert!(polls(&read(-1)));
+    let sync = Op::Fsync {
+        fd: Fd::Raw(rx.as_raw_fd()),
+        data_only: false,
+    };
+    assert!(!polls(&sync));
+}
+
+/// A connect a worker takes over from the member before it waits for the peer, though the
+/// socket does not block.
+#[cfg(uring)]
+#[test]
+fn a_connect_behind_a_worker_member_connects() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let to = listener.local_addr().expect("address");
+    let mut ring = queue(Want::Uring);
+    let mut meta = vec![0u8; crate::queue::STATX_LEN];
+    for turn in 0..50 {
+        let sock = nonblocking_tcp();
+        ring.link();
+        let stat = Op::Statx {
+            dir: crate::queue::CWD,
+            path: Mem::EMPTY,
+            out: mem(&mut meta),
+            follow: true,
+        };
+        ring.push(stat, 1).expect("stat");
+        let connect = Op::Connect {
+            fd: Fd::Raw(sock),
+            to,
+        };
+        let done = one(&mut ring, connect, 2);
+        assert_eq!(done.result(), Ok(0), "turn {turn}");
+        assert_eq!(close(&mut ring, sock, 3).result(), Ok(0));
+        drop(listener.accept().expect("accept"));
+    }
+}

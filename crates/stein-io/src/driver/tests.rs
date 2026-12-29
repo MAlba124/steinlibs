@@ -1317,7 +1317,8 @@ fn unconnected_datagrams_carry_their_addresses() {
 fn sockopt_int(io: &mut Io, fd: RawFd, level: i32, name: i32, v: i32) {
     let b = io.alloc().expect("buffer");
     io.buf_mut(&b)[..4].copy_from_slice(&v.to_ne_bytes());
-    let id = io.set_sockopt(fd, level, name, b, 4).expect("set_sockopt");
+    // SAFETY: the option holds no address.
+    let id = unsafe { io.set_sockopt(fd, level, name, b, 4) }.expect("set_sockopt");
     let c = pump_kind(io, Kind::SetSockOpt).expect("sockopt completion");
     assert_eq!((c.op, c.result), (id, Ok(0)));
 }

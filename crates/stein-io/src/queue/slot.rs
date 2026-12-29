@@ -62,6 +62,19 @@ pub(super) enum Member {
     Started { misses: u8 },
 }
 
+/// Whether earlier members of a ring chain still run beside this one, which only a cut
+/// lets happen. A close waits for them, as one may have yet to look its number up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(uring), allow(dead_code))]
+pub(super) enum Ahead {
+    /// None that the kernel does not wait for itself.
+    Clear,
+    /// The slot whose `wait_next` names this one, and maybe more before it.
+    Runs,
+    /// As `Runs`, and the nop of this close landed.
+    Landed,
+}
+
 impl Member {
     pub(super) const FIRST: Member = Member::Started { misses: 0 };
 }
@@ -140,6 +153,11 @@ pub(super) struct Slot {
     pub(super) behind: Behind,
     /// Ring only.
     pub(super) member: Member,
+    /// Ring only.
+    pub(super) ahead: Ahead,
+    /// Told when cancelled, ring only. A worker may leave the op to a poll, see
+    /// `Reap::cancel_met_worker`.
+    pub(super) polls: bool,
     /// Cancelled before it went out, so a nop goes in its place and it ends with `ECANCELED`.
     pub(super) void: bool,
     /// Submission mode requested by the caller.
@@ -175,6 +193,8 @@ impl Slot {
             after_chain: false,
             behind: Behind::None,
             member: Member::FIRST,
+            ahead: Ahead::Clear,
+            polls: false,
             void: false,
             mode: PushMode::Normal,
         }

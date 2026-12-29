@@ -481,10 +481,11 @@ impl Io {
     /// short one on a stream fails the chain too. A write does not. One the kernel cuts short
     /// ends the chain, though the driver writes the rest and tells the whole count.
     /// On the ring it goes to the kernel in one submit, but one short of memory may cut it,
-    /// and then the rest waits for nothing before the cut, see [`Queue::link`]. A member the
-    /// ring cannot take is refused and ends it. Epoll runs all in order and fails none, a linked
-    /// send still goes whole. Ends at the first op not chained on, or when [`Io::flush`] or
-    /// [`Io::tick`] submits. Ends too at a call that fails or queues no entry, a receive
+    /// and then the rest waits for nothing before the cut, see [`Queue::link`]. A repeating
+    /// receive that runs out of buffers fails the next op, though the driver arms it again.
+    /// A member the ring cannot take is refused and ends it. Epoll runs all in order and
+    /// fails none, a linked send still goes whole. Ends at the first op not chained on, or
+    /// when [`Io::flush`] or [`Io::tick`] submits. Ends too at a call that fails or queues no entry, a receive
     /// waiting for a buffer, a connect or post settled at once, a plain close, so no later
     /// op joins it. The driver's own entries, re-arms, the rest of short writes, cancels and
     /// wake polls, never join it and wait until it ends.
@@ -494,7 +495,12 @@ impl Io {
 
     /// `setsockopt(2)` from `buf`. Driver owns `buf` as for [`Io::send`]. Completes with
     /// `Ok(0)`.
-    pub fn set_sockopt(
+    ///
+    /// # Safety
+    ///
+    /// Each address in the option's value is good for all the kernel does with it, see
+    /// [`queue::SockOpt::new`].
+    pub unsafe fn set_sockopt(
         &mut self,
         fd: RawFd,
         level: i32,
@@ -502,10 +508,14 @@ impl Io {
         buf: BufId,
         len: u32,
     ) -> Result<OpId, IoError> {
-        self.call(|io| io.set_sockopt_in(fd, level, name, buf, len))
+        // SAFETY: passed on to the caller.
+        self.call(|io| unsafe { io.set_sockopt_in(fd, level, name, buf, len) })
     }
 
-    fn set_sockopt_in(
+    /// # Safety
+    ///
+    /// As [`Io::set_sockopt`].
+    unsafe fn set_sockopt_in(
         &mut self,
         fd: RawFd,
         level: i32,
@@ -518,9 +528,8 @@ impl Io {
         let value = self.buffer(bid, 0, len);
         let op = queue::Op::SetSockOpt {
             fd: raw(fd),
-            level: level as u32,
-            name: name as u32,
-            value,
+            // SAFETY: vouched for by the caller.
+            opt: unsafe { queue::SockOpt::new(level as u32, name as u32, value) },
         };
         self.submit(id, op)?;
         Ok(id)

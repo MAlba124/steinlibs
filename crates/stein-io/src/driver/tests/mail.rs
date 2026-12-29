@@ -285,3 +285,57 @@ each! {
     a_shared_driver_drops_cleanly => check_a_shared_driver_drops_cleanly,
     a_driver_posts_to_itself => check_a_driver_posts_to_itself,
 }
+
+/// One tick takes what `done` holds and no more, so senders cannot keep it going. The rest
+/// comes with later ticks, in order, though the pipe gives no new edge.
+#[test]
+fn a_tick_takes_no_more_posts_than_fit() {
+    const POSTS: u64 = 2000;
+    let mut target = start(Start::Epoll, 8);
+    let mut sender = start(Start::Epoll, 8);
+    let peer = sender.peer(target.mailbox().expect("mailbox"));
+    for value in 0..POSTS {
+        sender.post(peer, value).expect("post");
+        while sender.next_completion().is_some() {}
+    }
+    let room = target.done.capacity();
+    let mut next = 0;
+    while next < POSTS {
+        let count = target.tick(Some(Duration::from_secs(5))).expect("tick");
+        assert!((1..=room).contains(&count), "{count} at once, room {room}");
+        while let Some(done) = target.next_completion() {
+            assert_eq!(done.op.to_user_data(), next);
+            next += 1;
+        }
+    }
+    assert_eq!(target.done.capacity(), room, "the list grew");
+    assert_eq!(target.tick(Some(Duration::ZERO)).expect("tick"), 0);
+}
+
+/// A mailbox that stopped at a full list keeps its place in the queue, so the values left
+/// come though the program then takes all the room there is.
+#[test]
+fn a_full_queue_does_not_hold_back_posts_that_did_not_fit() {
+    // No slots to spare, unlike the default.
+    let mut store = storage(8, 16);
+    store.queue = crate::queue::Owned::with_rings(4, 64, 1);
+    let mut target = Io::with_backend(store, 64, Backend::READINESS).expect("driver");
+    let mut sender = start(Start::Epoll, 8);
+    let peer = sender.peer(target.mailbox().expect("mailbox"));
+    let posts = target.done.capacity() as u64 * 3;
+    for value in 0..posts {
+        sender.post(peer, value).expect("post");
+        while sender.next_completion().is_some() {}
+    }
+    target.tick(Some(Duration::from_secs(5))).expect("tick");
+    while target.timeout(Duration::from_secs(600)).is_ok() {}
+    let mut next = 0;
+    for _ in 0..posts {
+        while let Some(done) = target.next_completion() {
+            assert_eq!(done.op.to_user_data(), next);
+            next += 1;
+        }
+        target.tick(Some(Duration::ZERO)).expect("tick");
+    }
+    assert_eq!(next, posts);
+}

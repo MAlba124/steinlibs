@@ -12,7 +12,8 @@ use super::{Broken, alarm_for, broken, check, kernel, task_work_ran};
 use crate::error::IoError;
 use crate::msg;
 use crate::queue::{
-    self, Backend, Cqe, Fd, Group, Key, Mem, Op, Owned, POSITION, Queue, Setup, Want,
+    self, Backend, Cqe, Fd, Group, Key, Mem, Op, Owned, POSITION, Queue, RingFd, Setup, SockOpt,
+    Want,
 };
 use rustix::fs::{Mode, OFlags};
 
@@ -898,16 +899,19 @@ impl Flow {
             Knob::q_fsync => self.build_file(fd, len),
             Knob::q_sockopt => Op::SetSockOpt {
                 fd,
-                level: libc::SOL_SOCKET as u32,
-                name: libc::SO_KEEPALIVE as u32,
-                value: mem.part(0, 4),
+                // SAFETY: an integer option.
+                opt: unsafe {
+                    let level = libc::SOL_SOCKET as u32;
+                    SockOpt::new(level, libc::SO_KEEPALIVE as u32, mem.part(0, 4))
+                },
             },
             Knob::q_timeout => self.build_timeout(),
             Knob::q_splice => self.build_splice(fd, len)?,
             Knob::q_splice_pipe => self.build_splice_pipe(fd, len)?,
             Knob::q_statx | Knob::q_open | Knob::q_path => return self.build_path(kind, block?),
             Knob::q_post if self.ring => Op::Post {
-                ring: std::os::fd::AsRawFd::as_raw_fd(&self.queue.as_fd()),
+                // SAFETY: the queue's own ring.
+                ring: unsafe { RingFd::raw(std::os::fd::AsRawFd::as_raw_fd(&self.queue.as_fd())) },
                 value: 1 << 62 | u64::from(serial),
             },
             Knob::q_post => return None,

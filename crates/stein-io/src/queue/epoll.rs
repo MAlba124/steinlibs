@@ -285,6 +285,14 @@ pub(super) mod sys {
     #[cfg(all(test, sim))]
     use crate::sim::shim::os as libc;
 
+    #[cfg(test)]
+    thread_local! {
+        /// Bytes a `nowait` moves at most, as with no more in the page cache. With zero the
+        /// file has no non-blocking path.
+        pub(in crate::queue) static NOWAIT_ROOM: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(usize::MAX) };
+    }
+
     // SAFETY for every call below: as in `ready::sys`, integers, raw fd numbers, memory
     // within a `Mem`'s length vouched for by its maker, or locals that outlive the call.
 
@@ -314,6 +322,11 @@ pub(super) mod sys {
         if crate::sim::active() {
             return crate::sim::shim::nowait(fd, m, at, write);
         }
+        #[cfg(test)]
+        let m = match NOWAIT_ROOM.get() {
+            0 => return -libc::EOPNOTSUPP,
+            room => m.part(0, room),
+        };
         let iov = libc::iovec {
             iov_base: m.ptr().cast(),
             iov_len: m.len(),

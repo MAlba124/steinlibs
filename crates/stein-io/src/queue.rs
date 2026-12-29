@@ -61,7 +61,7 @@ pub use slot::Owned;
 pub(crate) use slot::refused;
 
 use hold::Holds;
-use slot::{Behind, Member, PushMode, Side, Slot, State, Timer, Watch};
+use slot::{Ahead, Behind, Member, PushMode, Side, Slot, State, Timer, Watch};
 
 /// No slot, end of a list.
 pub(crate) const NONE: u32 = u32::MAX;
@@ -265,6 +265,42 @@ impl Closing {
     }
 }
 
+/// A socket option for [`Op::SetSockOpt`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SockOpt {
+    level: u32,
+    name: u32,
+    value: Mem,
+}
+
+impl SockOpt {
+    /// Option `name` at `SOL_*` level `level`, set to the bytes of `value`.
+    ///
+    /// # Safety
+    ///
+    /// Some options hold addresses, `SO_ATTACH_FILTER` and `XDP_UMEM_REG` say. Each one in
+    /// `value` must be good for all the kernel does with it, and for as long.
+    pub unsafe fn new(level: u32, name: u32, value: Mem) -> SockOpt {
+        SockOpt { level, name, value }
+    }
+}
+
+/// A ring an [`Op::Post`] posts to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RingFd(RawFd);
+
+impl RingFd {
+    /// # Safety
+    ///
+    /// Until the final completion of every op naming it, `fd` is not an `io_uring` other
+    /// than one a [`Queue`] of this crate reaps. Any other reads the value as one of its
+    /// own completions, a forged one, and may free memory by it. The number is looked up
+    /// when the op starts, behind a [`Queue::link`] later than the push, so keep it open.
+    pub unsafe fn raw(fd: RawFd) -> RingFd {
+        RingFd(fd)
+    }
+}
+
 /// An operation, copied into its slot.
 ///
 /// No ordering between operations on one descriptor on the ring. Keep one
@@ -394,7 +430,8 @@ pub enum Op {
         fd: Fd,
         /// `POLLIN`, `POLLOUT` and the like, as `poll(2)` takes them.
         events: u32,
-        /// One completion per readiness until cancelled.
+        /// One completion per readiness until cancelled. `epoll` and `kqueue` may tell
+        /// what was told before again, when only the other direction changed.
         multi: bool,
     },
     /// `path` is NUL terminated.
@@ -525,16 +562,12 @@ pub enum Op {
         /// Most bytes to move.
         len: u32,
     },
-    /// `setsockopt(2)` with the bytes of `value`.
+    /// `setsockopt(2)`.
     SetSockOpt {
         /// The socket.
         fd: Fd,
-        /// `SOL_*` level.
-        level: u32,
-        /// Option name at that level.
-        name: u32,
-        /// The option's value, as the kernel reads it.
-        value: Mem,
+        /// The option and its value.
+        opt: SockOpt,
     },
     /// Completes with `ETIME`. A [`Queue::link`] after it holds, so the next waits that long.
     /// Before kernel 5.17 the ring cancels the next instead.
@@ -552,19 +585,14 @@ pub enum Op {
     /// Post `value` to another ring's completion queue with [`F_POSTED`]. Ring only, the
     /// readiness backends complete it with `EOPNOTSUPP`.
     ///
-    /// `ring` is a raw number, as every descriptor of this API is, and the queue does not
-    /// check what it names. Whatever `io_uring` instance holds the number when the entry
-    /// starts gets a completion with `user_data` set to `value`, `res` to `i32::MIN` and no
-    /// flags. A queue of this crate reads that as a posted value, see [`Cqe::is_posted`].
-    /// Other `io_uring` code in the process that trusts its own `user_data` reads it as one
-    /// of its completions, a forged one. So name only a queue of this crate, and keep the
-    /// number open until this op's final completion, since a post behind a [`Queue::link`]
-    /// looks the number up only when it starts. A number that is closed fails with `EBADF`,
-    /// one that names something other than a ring with `EBADFD`. The driver posts only to
-    /// a ring it adopted, see `Io::peer`.
+    /// The ring gets a completion with `user_data` set to `value`, `res` to `i32::MIN` and
+    /// no flags, which a queue of this crate reads as a posted value, see
+    /// [`Cqe::is_posted`]. A number that is closed fails with `EBADF`, one that names
+    /// something other than a ring with `EBADFD`. The driver posts only to a ring it
+    /// adopted, see `Io::peer`.
     Post {
-        /// The other ring's descriptor number, open until the final completion.
-        ring: RawFd,
+        /// The other ring.
+        ring: RingFd,
         /// What its [`Cqe::user`] carries.
         value: u64,
     },
@@ -797,6 +825,8 @@ pub struct Queue {
     pushes: u32,
     /// Slots waiting behind an open chain, or cancels to ask again, see [`Behind`].
     behind: u32,
+    /// An op in flight may name a path in a region, see [`Queue::region_paths_clear`].
+    region_paths: bool,
     /// Slot of the open chain's last member, ring only.
     #[cfg_attr(not(uring), allow(dead_code))]
     chain_tail: u32,
@@ -858,6 +888,7 @@ impl Queue {
             chain: Chain::Closed,
             pushes: 0,
             behind: 0,
+            region_paths: false,
             chain_tail: NONE,
             ring_pages: 0,
             draining: false,
@@ -1396,7 +1427,8 @@ impl Queue {
             let pushed = match slot.behind {
                 Behind::None => continue,
                 Behind::Op => {
-                    let sent = if slot.void { &Op::Nop } else { &slot.op };
+                    let nop = slot.void || slot.after_chain;
+                    let sent = if nop { &Op::Nop } else { &slot.op };
                     // SAFETY: the slot's own side, which no entry of the kernel names yet.
                     ring.push(
                         sent,
@@ -1453,16 +1485,16 @@ impl Queue {
     /// its bytes, so on a stream the next send cannot start before its rest, and a short
     /// one fails the link. An accept, or a read at zero or [`POSITION`], behind a member goes
     /// to a worker as with [`Queue::push_punted`], where it waits for a non blocking stream.
-    /// A write to one that is full may fail with `EAGAIN` there. `epoll` runs in push order and chains nothing, there a linked
-    /// send only goes whole.
+    /// A write to one that is full may fail with `EAGAIN` there. `epoll` runs in push order
+    /// and chains nothing, there a linked send only goes whole.
     ///
     /// On the ring a chain goes to the kernel in one submit, as the kernel ends a chain at
     /// the end of each. A kernel short of memory may still take only its first members. The
     /// rest go in with a later submit as a chain of their own, which waits for none of the
     /// first ones and does not fail with them. So a later member may run or end before an
-    /// earlier one, and a [`Queue::close`] there may free a number that an earlier member has
-    /// yet to look up, see [`Queue::in_chain`]. Nothing reports the cut. Where the order must
-    /// hold, push the next op once the completion of the one before is taken.
+    /// earlier one, but a [`Queue::close`] still waits for all before it. Nothing reports the
+    /// cut. Where the order must hold, push the next op once the completion of the one
+    /// before is taken.
     ///
     /// A push that finds the submission queue full submits only the
     /// entries before the chain. The submission queue holds the slot count rounded up to a
@@ -1531,6 +1563,8 @@ impl Queue {
         match &mut self.engine {
             #[cfg(uring)]
             Engine::Uring(r) => {
+                // Asked now, as the caller may close the number next.
+                s.polls = uring::polls(&s.op);
                 if s.behind == Behind::Op {
                     // Never went out, a nop goes in its place.
                     s.void = true;
@@ -1746,6 +1780,41 @@ impl Queue {
         }
     }
 
+    /// `mem`, which the kernel may write, clear of every region path it has yet to read. It
+    /// reads one as the entry goes in, so a later op may write first only while the path's own
+    /// waits behind a chain. A buffer for a group is there at once, so it stays off the path of
+    /// any op in flight.
+    #[cold]
+    #[inline(never)]
+    fn region_paths_clear(&mut self, mem: &Mem, group: bool) -> Result<(), IoError> {
+        let (lo, hi) = (
+            mem.ptr as usize,
+            (mem.ptr as usize).saturating_add(mem.len()),
+        );
+        let mut found = false;
+        for slot in self.slots.iter() {
+            for path in paths(&slot.op) {
+                if path.tag == 0 || slot.state != State::Flying {
+                    continue;
+                }
+                found = true;
+                let at = path.ptr as usize;
+                let apart = at >= hi || lo >= at.saturating_add(path.len());
+                if apart || slot.void || !(group || slot.behind == Behind::Op) {
+                    continue;
+                }
+                let region = self.regions.get((path.tag & 0xff) as usize);
+                let base = region.copied().flatten().map_or(at, |r| r.base as usize);
+                return Err(IoError::RegionBusy {
+                    at: at.saturating_sub(base),
+                    len: path.len(),
+                });
+            }
+        }
+        self.region_paths = found;
+        Ok(())
+    }
+
     /// Whether `region` is registered with the ring as a fixed buffer.
     pub fn is_fixed(&self, region: Region) -> bool {
         self.regions
@@ -1843,8 +1912,12 @@ impl Queue {
     /// Offer `mem` to a group as buffer `bid`. Visible at once. [`IoError::BuffersFull`]
     /// while every entry holds a buffer no completion has handed back yet, and
     /// [`IoError::Loaned`] while `bid` itself is held, so each held bid names one buffer.
+    /// [`IoError::RegionBusy`] for memory an op in flight has as its path.
     pub fn provide(&mut self, group: Group, bid: u16, mem: Mem) -> Result<(), IoError> {
         self.vouched(&mem)?;
+        if self.region_paths {
+            self.region_paths_clear(&mem, true)?;
+        }
         let i = group.0 as usize;
         let Some(g) = self.groups.entry.get_mut(i).and_then(Option::as_mut) else {
             return Err(IoError::NoBufRing);
@@ -1989,6 +2062,12 @@ impl Queue {
         None
     }
 
+    /// A close landed early and waits for members before it, for the simulation.
+    #[cfg(all(test, sim))]
+    pub(crate) fn holds_close(&self) -> bool {
+        self.slots.iter().any(|slot| slot.ahead == Ahead::Landed)
+    }
+
     /// Check queue and ring bookkeeping invariants, for the simulation.
     #[cfg(all(test, sim))]
     pub(crate) fn unsound(&mut self) -> Option<String> {
@@ -2077,19 +2156,26 @@ impl Queue {
     }
 
     /// Backend-independent validation before an op takes a slot.
-    fn check(&self, op: &Op) -> Result<(), IoError> {
+    fn check(&mut self, op: &Op) -> Result<(), IoError> {
         self.check_here(op)
     }
 
     #[inline(always)]
-    fn check_here(&self, op: &Op) -> Result<(), IoError> {
+    fn check_here(&mut self, op: &Op) -> Result<(), IoError> {
         for m in mems(op) {
             self.vouched(&m)?;
         }
         for m in paths(op) {
             self.path_clear(&m)?;
         }
-        check_shape(op)
+        if self.region_paths && self.behind > 0 {
+            self.region_paths_clear(&written(op), false)?;
+        }
+        check_shape(op)?;
+        if paths(op).iter().any(|path| path.tag != 0) {
+            self.region_paths = true;
+        }
+        Ok(())
     }
 }
 
@@ -2189,7 +2275,7 @@ fn mems(op: &Op) -> [Mem; 2] {
         | Op::Mkdir { path, .. } => [path, e],
         Op::Statx { path, out, .. } => [path, out],
         Op::Rename { from, to, .. } => [from, to],
-        Op::SetSockOpt { value, .. } => [value, e],
+        Op::SetSockOpt { opt, .. } => [opt.value, e],
         Op::FutexWait { word, .. } => [word, e],
         _ => [e, e],
     }
@@ -2380,7 +2466,7 @@ fn free_slot(
     }
     (slot.state, slot.op, slot.behind) = (State::Free, Op::Nop, Behind::None);
     slot.member = Member::FIRST;
-    (slot.after_chain, slot.void) = (false, false);
+    (slot.after_chain, slot.void, slot.ahead) = (false, false, Ahead::Clear);
     (slot.heap_pos, slot.wait_next, slot.wait_next_gen) = (NONE, NONE, 0);
     slot.generation = slot.generation.wrapping_add(1);
     if slot.generation == 0 {

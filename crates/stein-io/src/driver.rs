@@ -397,8 +397,8 @@ impl Io {
         self.ops.op_fd(id)
     }
 
-    /// A [`Kind::Timeout`] that completes with `Ok(0)` once `after` passed. A cancelled
-    /// one never completes, see [`Io::cancel`].
+    /// A [`Kind::Timeout`] that completes with `Ok(0)` once `after` passed. One cancelled
+    /// before it ended never completes, see [`Io::cancel`].
     pub fn timeout(&mut self, after: Duration) -> Result<OpId, IoError> {
         self.call(|io| io.timeout_in(after))
     }
@@ -416,7 +416,8 @@ impl Io {
     /// [`Io::close`] returns, the kernel may hand the same number to the next open or
     /// accept, so a caller that keeps a number past its close acts on whatever holds it
     /// then. Forget a number when closing it. The close cancels the ops on the number, and
-    /// their late completions are dropped rather than delivered.
+    /// their late completions are dropped rather than delivered. Those already queued for
+    /// [`Io::next_completion`] still come and carry the old number.
     pub fn own(&mut self, fd: OwnedFd) -> RawFd {
         let raw = fd.as_raw_fd();
         self.keep(raw, fd);
@@ -443,7 +444,9 @@ impl Io {
         net::local_addr(borrow(&self.owned, fd)?).ok()
     }
 
-    /// Frees the slot now, late events hit a stale handle and drop.
+    /// Frees the slot now, late events hit a stale handle and drop. A completion already
+    /// queued for [`Io::next_completion`] still comes, with the buffer or descriptor it hands
+    /// over, so take that even for an op you cancelled.
     /// Kernel-referenced payloads, fd-creating ops, and chained fds stay quarantined
     /// in the slot until the final CQE lands.
     pub fn cancel(&mut self, id: OpId) -> bool {
@@ -909,6 +912,11 @@ impl Io {
         }
         self.scratch = got;
         self.harvesting = false;
+        // Out of the loop, so senders cannot keep it going, and before the program pushes
+        // again, or its ops could take the poll's slot.
+        if self.mail_rearm {
+            self.retry_own_rearms();
+        }
     }
 
     /// Run one caller op. One that fails or pushes no entry, a receive waiting for a buffer

@@ -267,7 +267,10 @@ impl Io {
             self.retire(id, r.map(|()| 0), None);
             return Ok(id);
         }
-        self.submit(id, queue::Op::Post { ring: to.fd, value })?;
+        // SAFETY: a peer adopted from a mailbox, so a driver's ring, and its close waits
+        // until no op names it.
+        let ring = unsafe { queue::RingFd::raw(to.fd) };
+        self.submit(id, queue::Op::Post { ring, value })?;
         Ok(id)
     }
 
@@ -301,7 +304,11 @@ impl Io {
             self.drop_mail();
             return self.deliver_mail(MAIL, Err(errno_of_res(c.res)));
         }
-        self.read_mail();
+        if !self.read_mail() {
+            // Polled again once the harvest is over, or senders could keep it going.
+            self.mail_rearm = true;
+            return;
+        }
         let Some(fd) = self.mail.as_ref().map(|(rx, _)| rx.as_raw_fd()) else {
             return;
         };
@@ -315,23 +322,28 @@ impl Io {
         }
     }
 
-    /// Reads at most what `done` has room for. The rest waits in the pipe.
-    fn read_mail(&mut self) {
-        let room = (self.done.capacity() - self.done.len()).clamp(1, MAIL_BATCH);
+    /// Reads at most what `done` has room for. The rest waits in the pipe. False once
+    /// `done` is full.
+    fn read_mail(&mut self) -> bool {
+        let room = (self.done.capacity() - self.done.len()).min(MAIL_BATCH);
+        if room == 0 {
+            return false;
+        }
         let mut raw = [0u8; MAIL_BATCH * 8];
         let Some((rx, _)) = &self.mail else {
-            return;
+            return true;
         };
         let read_bytes = loop {
             match rustix::io::read(rx, &mut raw[..room * 8]) {
                 Ok(count) => break count,
                 Err(Errno::INTR) => continue,
-                Err(_) => return,
+                Err(_) => return true,
             }
         };
         for word in raw[..read_bytes].as_chunks::<8>().0 {
             self.deliver_msg(u64::from_ne_bytes(*word));
         }
+        self.done.len() < self.done.capacity()
     }
 
     /// Completions dropped for lack of kernel memory. Always zero on readiness backends.

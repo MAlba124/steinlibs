@@ -70,6 +70,19 @@ fn mem(b: &mut [u8]) -> Mem {
     unsafe { Mem::raw(b.as_mut_ptr(), b.len()) }
 }
 
+/// An option whose value holds no address.
+fn option(level: u32, name: u32, value: Mem) -> SockOpt {
+    // SAFETY: the tests set plain integers.
+    unsafe { SockOpt::new(level, name, value) }
+}
+
+/// The ring of a test's own queue, or a number that is no ring.
+#[cfg(uring)]
+fn ring_fd(fd: RawFd) -> RingFd {
+    // SAFETY: the tests post only to rings this crate reaps.
+    unsafe { RingFd::raw(fd) }
+}
+
 fn path(p: &std::path::Path) -> Vec<u8> {
     let mut v = p.as_os_str().as_encoded_bytes().to_vec();
     v.push(0);
@@ -819,7 +832,9 @@ fn ring_only_ops_are_refused_on_readiness() {
         value: 0,
     };
     assert_eq!(one(&mut q, futex, 1).result(), Err(Errno::OPNOTSUPP));
-    let post = Op::Post { ring: 0, value: 1 };
+    // SAFETY: readiness posts nothing.
+    let ring = unsafe { RingFd::raw(0) };
+    let post = Op::Post { ring, value: 1 };
     assert_eq!(one(&mut q, post, 2).result(), Err(Errno::OPNOTSUPP));
     assert!(matches!(q.register_files(1), Err(IoError::Unsupported)));
     assert!(matches!(q.set_file(0, -1), Err(IoError::Unsupported)));
@@ -890,7 +905,7 @@ fn a_ring_posts_a_value_into_another() {
         one(
             &mut a,
             Op::Post {
-                ring: to,
+                ring: ring_fd(to),
                 value: 0xfeed
             },
             1
@@ -904,7 +919,15 @@ fn a_ring_posts_a_value_into_another() {
     assert_eq!(c.user, 0xfeed);
     let mut e = queue(Want::READINESS);
     assert_eq!(
-        one(&mut e, Op::Post { ring: to, value: 1 }, 2).result(),
+        one(
+            &mut e,
+            Op::Post {
+                ring: ring_fd(to),
+                value: 1
+            },
+            2
+        )
+        .result(),
         Err(Errno::OPNOTSUPP)
     );
 }
@@ -916,11 +939,14 @@ fn a_post_to_a_number_that_is_no_ring_fails() {
     let mut q = queue(Want::Uring);
     let (rx, _tx) = crate::queue::fds::pipe(true).expect("pipe");
     let pipe = Op::Post {
-        ring: rx.as_raw_fd(),
+        ring: ring_fd(rx.as_raw_fd()),
         value: 1,
     };
     assert_eq!(one(&mut q, pipe, 1).result(), Err(Errno::BADFD));
-    let closed = Op::Post { ring: -1, value: 2 };
+    let closed = Op::Post {
+        ring: ring_fd(-1),
+        value: 2,
+    };
     assert_eq!(one(&mut q, closed, 2).result(), Err(Errno::BADF));
 }
 
@@ -1283,9 +1309,11 @@ fn a_socket_option_is_set(want: Want) {
     let mut on = 1i32.to_ne_bytes();
     let op = Op::SetSockOpt {
         fd: Fd::Raw(fd),
-        level: libc::IPPROTO_TCP as u32,
-        name: libc::TCP_NODELAY as u32,
-        value: mem(&mut on),
+        opt: option(
+            libc::IPPROTO_TCP as u32,
+            libc::TCP_NODELAY as u32,
+            mem(&mut on),
+        ),
     };
     assert_eq!(one(&mut q, op, 1).result(), Ok(0));
     // SAFETY: the descriptor is the test's and open.
@@ -1372,9 +1400,7 @@ fn a_segmented_send_comes_back_coalesced(want: Want) {
     let mut on = 1i32.to_ne_bytes();
     let gro = Op::SetSockOpt {
         fd: Fd::Raw(rx.as_raw_fd()),
-        level: libc::SOL_UDP as u32,
-        name: UDP_GRO as u32,
-        value: mem(&mut on),
+        opt: option(libc::SOL_UDP as u32, UDP_GRO as u32, mem(&mut on)),
     };
     assert_eq!(one(&mut q, gro, 3).result(), Ok(0));
     // SAFETY: the page outlives the queue.
@@ -1579,7 +1605,11 @@ mod long_wait;
 mod nowait;
 mod open2;
 mod part_moved;
+#[cfg(uring)]
+mod path_overwrite;
 mod poll_edges;
+#[cfg(target_os = "linux")]
+mod position;
 mod quiesce_unread;
 mod review;
 mod review2;

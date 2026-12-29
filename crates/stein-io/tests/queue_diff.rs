@@ -14,7 +14,7 @@ use rustix::pipe::{PipeFlags, pipe_with};
 use stein_io::msg::{self, CONTROL_ROOM, Control, HEAD, HEAD_NAMED, OUT_LEN};
 use stein_io::queue::{
     Backend, Cqe, Fd, Group, Mem, Op, Owned, POSITION, Queue, REGIONS, Region, STATX_BASIC_STATS,
-    STATX_LEN, STATX_MNT_ID, Setup, Statx, Want, ring_pages, statx_of,
+    STATX_LEN, STATX_MNT_ID, Setup, SockOpt, Statx, Want, ring_pages, statx_of,
 };
 use stein_io::{CWD, Errno, IoError, Mode, OFlags, ResolveFlags};
 
@@ -39,6 +39,12 @@ fn c_path(path: &Path) -> Vec<u8> {
 fn raw_mem(slice: &mut [u8]) -> Mem {
     // SAFETY: caller keeps slice alive until every operation using it completes.
     unsafe { Mem::raw(slice.as_mut_ptr(), slice.len()) }
+}
+
+/// An option whose value holds no address.
+fn option(level: u32, name: u32, value: Mem) -> SockOpt {
+    // SAFETY: the tests set plain integers.
+    unsafe { SockOpt::new(level, name, value) }
 }
 
 fn make_queue(want: Want, ops: usize, pages: usize, fixed_buffers: u16) -> Option<Queue> {
@@ -1098,9 +1104,7 @@ fn run_setsockopt(
         queue,
         Op::SetSockOpt {
             fd: Fd::Raw(fd),
-            level: level as u32,
-            name: name as u32,
-            value: raw_mem(val),
+            opt: option(level as u32, name as u32, raw_mem(val)),
         },
         tag,
     )
@@ -1394,9 +1398,11 @@ fn epoll_rejects_fixed_files_and_returns_ebadf() {
         },
         Op::SetSockOpt {
             fd: Fd::Fixed(0),
-            level: libc::SOL_SOCKET as u32,
-            name: libc::SO_REUSEADDR as u32,
-            value: raw_mem(&mut opt_one),
+            opt: option(
+                libc::SOL_SOCKET as u32,
+                libc::SO_REUSEADDR as u32,
+                raw_mem(&mut opt_one),
+            ),
         },
     ];
     for (idx, op) in ops.into_iter().enumerate() {
@@ -1472,9 +1478,11 @@ fn uring_register_files_and_fixed_fd_ops() {
         &mut uring_queue,
         Op::SetSockOpt {
             fd: Fd::Fixed(2),
-            level: libc::SOL_SOCKET as u32,
-            name: libc::SO_REUSEADDR as u32,
-            value: raw_mem(&mut opt_one),
+            opt: option(
+                libc::SOL_SOCKET as u32,
+                libc::SO_REUSEADDR as u32,
+                raw_mem(&mut opt_one),
+            ),
         },
         5,
     )
@@ -1814,9 +1822,11 @@ fn udp_ipv4_pktinfo_and_ttl_multi_cmsg_parity() {
                 &mut queue,
                 Op::SetSockOpt {
                     fd: Fd::Raw(rx_sock.as_raw_fd()),
-                    level: libc::IPPROTO_IP as u32,
-                    name: libc::IP_PKTINFO as u32,
-                    value: raw_mem(&mut on_bytes),
+                    opt: option(
+                        libc::IPPROTO_IP as u32,
+                        libc::IP_PKTINFO as u32,
+                        raw_mem(&mut on_bytes)
+                    )
                 },
                 1,
             )
@@ -1828,9 +1838,11 @@ fn udp_ipv4_pktinfo_and_ttl_multi_cmsg_parity() {
                 &mut queue,
                 Op::SetSockOpt {
                     fd: Fd::Raw(rx_sock.as_raw_fd()),
-                    level: libc::IPPROTO_IP as u32,
-                    name: libc::IP_RECVTTL as u32,
-                    value: raw_mem(&mut on_bytes),
+                    opt: option(
+                        libc::IPPROTO_IP as u32,
+                        libc::IP_RECVTTL as u32,
+                        raw_mem(&mut on_bytes)
+                    )
                 },
                 2,
             )
@@ -1920,9 +1932,11 @@ fn udp_ipv6_recvpktinfo_parity() {
                 &mut queue,
                 Op::SetSockOpt {
                     fd: Fd::Raw(rx_sock.as_raw_fd()),
-                    level: libc::IPPROTO_IPV6 as u32,
-                    name: libc::IPV6_RECVPKTINFO as u32,
-                    value: raw_mem(&mut on_bytes),
+                    opt: option(
+                        libc::IPPROTO_IPV6 as u32,
+                        libc::IPV6_RECVPKTINFO as u32,
+                        raw_mem(&mut on_bytes)
+                    )
                 },
                 1,
             )
@@ -1983,9 +1997,7 @@ fn udp_gso_gro_sendmsg_and_push_control_parity() {
             &mut queue,
             Op::SetSockOpt {
                 fd: Fd::Raw(rx_sock.as_raw_fd()),
-                level: libc::SOL_UDP as u32,
-                name: UDP_GRO as u32,
-                value: raw_mem(&mut on_bytes),
+                opt: option(libc::SOL_UDP as u32, UDP_GRO as u32, raw_mem(&mut on_bytes)),
             },
             1,
         )

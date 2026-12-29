@@ -65,6 +65,9 @@ knobs! {
     drift = 250,
     // A worker's call that takes seconds, longer than a drain waits.
     wedge = 2,
+    // A worker told to stop leaves the request to a poll all the same and the cancel is
+    // lost, as before Linux 7.3.3.
+    lost_stop = 300,
     // The program waits on the driver's descriptor in a loop of its own, not in a tick.
     embed = 300,
     // A receive or send on a socket that still connects, by the number `Io::op_fd` gives.

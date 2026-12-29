@@ -1070,7 +1070,8 @@ impl Turn {
             Knob::d_sockopt => {
                 let buf = self.take_buf(&1i32.to_ne_bytes())?;
                 let level = libc::SOL_SOCKET;
-                some(self.io.set_sockopt(fd, level, libc::SO_KEEPALIVE, buf, 4))
+                // SAFETY: the option holds no address.
+                some(unsafe { self.io.set_sockopt(fd, level, libc::SO_KEEPALIVE, buf, 4) })
             }
             _ => self.issue_file(flight),
         }

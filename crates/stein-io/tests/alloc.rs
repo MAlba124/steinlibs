@@ -291,8 +291,8 @@ fn datagram(b: &mut Bench) {
 fn option(io: &mut Io, fd: RawFd, level: i32, name: i32, value: &[u8]) -> OpId {
     let buf = io.alloc().expect("buffer");
     io.buf_mut(&buf)[..value.len()].copy_from_slice(value);
-    io.set_sockopt(fd, level, name, buf, value.len() as u32)
-        .expect("set_sockopt")
+    // SAFETY: the option holds no address.
+    unsafe { io.set_sockopt(fd, level, name, buf, value.len() as u32) }.expect("set_sockopt")
 }
 
 fn wakes(b: &mut Bench, round: usize) {

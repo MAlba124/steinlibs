@@ -847,25 +847,37 @@ impl Queue {
     /// A read or write at the position that never blocks the loop. A regular file, which
     /// the poller cannot wait on, blocks as a file op. Without `RWF_NOWAIT` support the try
     /// runs once the descriptor polls ready, a write at most `PIPE_BUF` long so a pipe
-    /// with room takes all of it.
+    /// with room takes all of it. A socket takes a longer one whole, a datagram has to go
+    /// in one.
     fn at_position(&mut self, fd: RawFd, mem: Mem, write: bool, nowait: bool) -> Try {
         let r = os::nowait(fd, mem, POSITION, write);
         let unsupported =
             r == -Errno::OPNOTSUPP.raw_os_error() || r == -Errno::NOSYS.raw_os_error();
+        // Added to the poller means pollable, so no stat is needed past the first wait.
+        let added = self.watches.get(fd as usize).is_some_and(|w| w.added);
+        if r > 0 && (r as usize) < mem.len() && !nowait && !added && sys::regular(fd) {
+            // Only what the page cache had moved. The rest blocks, as the ring moves it too.
+            let rest = sys::rw(fd, mem.part(r as usize, mem.len()), write);
+            return Try::Done(r + rest.max(0), 0);
+        }
         if r != -Errno::AGAIN.raw_os_error() && !unsupported {
             return Try::Done(r, 0);
         }
         if nowait {
             return Try::Done(r, 0);
         }
-        // Added to the poller means pollable, so no stat is needed past the first wait.
-        let added = self.watches.get(fd as usize).is_some_and(|w| w.added);
         if !added && sys::regular(fd) {
             seen!("a file op that would block, blocks");
             return once(sys::rw(fd, mem, write));
         }
         if !unsupported {
             return Try::Again;
+        }
+        if write && mem.len() > libc::PIPE_BUF {
+            let sent = sys::send(fd, mem);
+            if sent != -Errno::NOTSOCK.raw_os_error() {
+                return once(sent);
+            }
         }
         let events = if write { libc::POLLOUT } else { libc::POLLIN };
         match sys::poll(fd, events as u32) {
@@ -1227,12 +1239,7 @@ fn file(op: &Op) -> i32 {
         } => os::fadvise(raw(fd), at, len, advice),
         Op::Fallocate { fd, at, len } => os::fallocate(raw(fd), at, len),
         Op::Truncate { fd, len } => sys::truncate(raw(fd), len),
-        Op::SetSockOpt {
-            fd,
-            level,
-            name,
-            value,
-        } => sys::set_sockopt(raw(fd), level, name, value),
+        Op::SetSockOpt { fd, opt } => sys::set_sockopt(raw(fd), opt.level, opt.name, opt.value),
         _ => -Errno::INVAL.raw_os_error(),
     }
 }

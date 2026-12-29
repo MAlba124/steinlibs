@@ -25,8 +25,8 @@ fn pair(io: &mut Io) -> (RawFd, TcpStream) {
 fn opt(io: &mut Io, fd: RawFd, level: i32, name: i32, value: &[u8]) -> OpId {
     let b = io.alloc().expect("buffer");
     io.buf_mut(&b)[..value.len()].copy_from_slice(value);
-    io.set_sockopt(fd, level, name, b, value.len() as u32)
-        .expect("set_sockopt")
+    // SAFETY: the option holds no address.
+    unsafe { io.set_sockopt(fd, level, name, b, value.len() as u32) }.expect("set_sockopt")
 }
 
 fn result_of(io: &mut Io, id: OpId) -> Result<u32, Errno> {
@@ -793,7 +793,8 @@ fn check_a_length_past_the_buffer_is_refused(back: Backend) {
     let b = io.alloc().expect("buffer");
     assert!(refused(io.write(w, b, 65, POSITION)), "{back:?} write");
     let b = io.alloc().expect("buffer");
-    let opt = io.set_sockopt(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE, b, 65);
+    // SAFETY: the option holds no address.
+    let opt = unsafe { io.set_sockopt(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE, b, 65) };
     assert!(refused(opt), "{back:?} set_sockopt");
     let b = io.alloc().expect("buffer");
     assert!(refused(io.recv_into(fd, b, 0, 65)), "{back:?} recv_into");

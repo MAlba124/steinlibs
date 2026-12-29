@@ -13,7 +13,7 @@ use rustix::fs::{Mode, OFlags, ResolveFlags};
 use rustix::io::Errno;
 use rustix::net::SocketAddrAny;
 
-use super::slot::{Behind, Member, PushMode, Side, Slot, State};
+use super::slot::{Ahead, Behind, Member, PushMode, Side, Slot, State};
 use super::{
     BufRingEntry, Cqe, F_BUFFER, F_POSTED, FOREVER, Fd, Groups, Key, MAX_SLOTS, Mem, NONE, Op,
     RingFlags, Setup,
@@ -76,6 +76,20 @@ impl Reap<'_> {
         }
     }
 
+    /// A cancel told a worker to stop. Before Linux 7.3.3 one about to leave its op to a poll
+    /// does so all the same, where the next cancel finds it. No limit, as nothing tells how
+    /// late the worker is. An op that never polls is left to end, asking until then spins.
+    #[cold]
+    fn cancel_met_worker(&mut self, key: Key) {
+        let Some(slot) = self.flying(key) else {
+            return;
+        };
+        if slot.polls && slot.behind != Behind::Cancel {
+            slot.behind = Behind::Cancel;
+            *self.behind += 1;
+        }
+    }
+
     /// The member before `next` ended, so the kernel starts `next` or fails it.
     #[cold]
     fn start_member(&mut self, next: Key) {
@@ -98,6 +112,53 @@ impl Reap<'_> {
         }
     }
 
+    /// The kernel started `next` beside members before it that still run.
+    fn start_beside(&mut self, next: Key) {
+        self.start_member(next);
+        if let Some(slot) = self.flying(next)
+            && slot.ahead == Ahead::Clear
+        {
+            slot.ahead = Ahead::Runs;
+        }
+    }
+
+    fn flying(&mut self, key: Key) -> Option<&mut Slot> {
+        let slot = self.slots.get_mut(key.slot() as usize)?;
+        (slot.generation == key.generation() && slot.state == State::Flying).then_some(slot)
+    }
+
+    /// Member `ended` is freed. `next` follows it, and starts if the kernel held it. With
+    /// members before `ended` still running, `next` takes its place behind them.
+    #[cold]
+    fn member_ended(&mut self, ended: Key, ahead: Ahead, next: Key) {
+        if ahead == Ahead::Runs && self.relink(ended, next) {
+            return self.start_beside(next);
+        }
+        self.start_member(next);
+        let Some(slot) = self.flying(next) else {
+            return;
+        };
+        let landed = slot.ahead == Ahead::Landed;
+        slot.ahead = Ahead::Clear;
+        if landed {
+            // Its nop goes out again, and the close runs when that one lands.
+            slot.behind = Behind::Op;
+            *self.behind += 1;
+        }
+    }
+
+    /// Point the member before `ended` at `next`. False if there is none.
+    fn relink(&mut self, ended: Key, next: Key) -> bool {
+        let before = self.slots.iter_mut().find(|slot| {
+            slot.state == State::Flying
+                && slot.wait_next == ended.slot()
+                && slot.wait_next_gen == ended.generation()
+        });
+        let Some(before) = before else { return false };
+        (before.wait_next, before.wait_next_gen) = (next.slot(), next.generation());
+        true
+    }
+
     /// Submits stopped short of the entries at these places. The kernel ends a chain at the
     /// end of a submit, so a member there starts without waiting for the one before it.
     #[cold]
@@ -106,7 +167,7 @@ impl Reap<'_> {
             let slot = &self.slots[slot_index];
             let held = matches!(slot.member, Member::Held | Member::HeldMissed);
             if held && cuts.contains(&slot.retry_next) {
-                self.start_member(Key::new(slot_index as u32, slot.generation));
+                self.start_beside(Key::new(slot_index as u32, slot.generation));
             }
         }
     }
@@ -510,8 +571,12 @@ impl Ring {
                 continue;
             }
             if ud & CANCEL != 0 {
-                if ud != OWN && res == -libc::ENOENT {
-                    at.cancel_missed(Key(ud & !CANCEL));
+                let key = Key(ud & !CANCEL);
+                match -res {
+                    _ if ud == OWN => {}
+                    libc::ENOENT => at.cancel_missed(key),
+                    libc::EALREADY => at.cancel_met_worker(key),
+                    _ => {}
                 }
                 continue;
             }
@@ -521,6 +586,14 @@ impl Ring {
                 continue;
             };
             if s.generation != key.generation() || s.state != State::Flying {
+                continue;
+            }
+            if s.after_chain && s.ahead != Ahead::Clear {
+                s.ahead = Ahead::Landed;
+                let (next, next_gen) = (s.wait_next, s.wait_next_gen);
+                if next != NONE {
+                    at.start_beside(Key::new(next, next_gen));
+                }
                 continue;
             }
             let more = io_uring::cqueue::more(flags);
@@ -559,10 +632,11 @@ impl Ring {
             at.groups.ended(&s.op);
             let next = s.wait_next;
             let next_gen = s.wait_next_gen;
+            let ahead = s.ahead;
             super::free_slot(at.slots, at.free, at.retired, at.behind, key.slot());
             freed += 1;
             if next != NONE {
-                at.start_member(Key::new(next, next_gen));
+                at.member_ended(key, ahead, Key::new(next, next_gen));
             }
         }
         (n, freed)
@@ -684,14 +758,58 @@ fn punted(op: &Op) -> bool {
     matches!(*op, Op::Read { at, .. } if at != super::POSITION)
 }
 
+/// Whether a worker may leave `op` to a poll, a poll itself or by `pollin` and `pollout` of the
+/// kernel's `io_issue_defs`. A regular file or block device has no poll.
+pub(super) fn polls(op: &Op) -> bool {
+    if let Op::Read { fd, .. } | Op::Write { fd, .. } = op {
+        return match fd {
+            Fd::Raw(raw) => !on_disk(*raw),
+            Fd::Fixed(_) => true,
+        };
+    }
+    matches!(
+        op,
+        Op::Recv { .. }
+            | Op::RecvAll { .. }
+            | Op::RecvFrom { .. }
+            | Op::RecvMulti { .. }
+            | Op::RecvMsgMulti { .. }
+            | Op::Send { .. }
+            | Op::SendTo { .. }
+            | Op::SendMsg { .. }
+            | Op::Accept { .. }
+            | Op::Connect { .. }
+            | Op::Poll { .. }
+    )
+}
+
+/// A regular file or block device, by what is known of it without asking a file server.
+fn on_disk(fd: RawFd) -> bool {
+    #[cfg(all(test, sim))]
+    use crate::sim::shim::rx as rustix;
+    use rustix::fs::{AtFlags, FileType, StatxFlags, statx};
+    if fd < 0 {
+        return false;
+    }
+    // SAFETY: only for this call, which fails on a number that is closed.
+    let fd = unsafe { BorrowedFd::borrow_raw(fd) };
+    let flags = AtFlags::EMPTY_PATH | AtFlags::STATX_DONT_SYNC;
+    statx(fd, c"", flags, StatxFlags::TYPE).is_ok_and(|stat| {
+        let kind = FileType::from_raw_mode(stat.stx_mode.into());
+        matches!(kind, FileType::RegularFile | FileType::BlockDevice)
+    })
+}
+
 /// Whether a worker that takes `op` over from the member before it calls it as a blocking
-/// one, which a non blocking descriptor answers with `EAGAIN`. With `IOSQE_ASYNC` of its own
-/// it polls first, see `io_wq_submit_work`. A stream reads at zero as at its position.
+/// one, which a non blocking descriptor answers with `EAGAIN` or `EINPROGRESS`. With
+/// `IOSQE_ASYNC` of its own it polls first, see `io_wq_submit_work`. A stream reads at zero
+/// as at its position.
 #[inline]
 pub(super) fn polls_if_punted(op: &Op) -> bool {
     matches!(
         *op,
         Op::Accept { .. }
+            | Op::Connect { .. }
             | Op::Read {
                 at: 0 | super::POSITION,
                 ..
@@ -849,13 +967,9 @@ fn encode_file(
                 _ => return Err(IoError::Unsupported),
             }
         }
-        Op::SetSockOpt {
-            fd,
-            level,
-            name,
-            value,
-        } => on!(fd, f => {
-            opcode::SetSockOpt::new(f, level, name, value.ptr.cast(), value.len).build()
+        Op::SetSockOpt { fd, opt } => on!(fd, f => {
+            let (value, len) = (opt.value.ptr.cast(), opt.value.len);
+            opcode::SetSockOpt::new(f, opt.level, opt.name, value, len).build()
         }),
         Op::Fsync { fd, data_only } => {
             let how = if data_only {
@@ -888,7 +1002,7 @@ fn encode_file(
         )
         .build(),
         Op::Post { ring, value } => {
-            opcode::MsgRingData::new(types::Fd(ring), POSTED, value, None).build()
+            opcode::MsgRingData::new(types::Fd(ring.0), POSTED, value, None).build()
         }
         _ => return encode_path(op, side, key, flags),
     };
