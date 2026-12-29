@@ -238,6 +238,14 @@ ApplySubmitBatch(entries, idx, inChain, prevSlot, st, rwMiss) ==
                     IF entry.linked THEN entry.slot ELSE NoSlot,
                     nextSt, rwMiss)
 
+\* A submit that stopped short leaves rest. A member at its head lost the one before it, so
+\* the kernel starts it on its own (Ring.cuts and Reap.start_cut)
+StartCut(rest, curSlots) ==
+    LET entry == Head(rest)
+    IN IF entry.kind \in {"Op", "Nop"} /\ curSlots[entry.slot].member = "Held"
+       THEN [curSlots EXCEPT ![entry.slot].member = "Started"]
+       ELSE curSlots
+
 \* Push one non-linked SQE into sq, submitting full sq first when ringChained = 0
 PushUnlinkedSqe(entry, st, rwMiss) ==
     IF Len(st.sq) < SqCap THEN
@@ -293,8 +301,6 @@ PushOp(slot, opKind) ==
     /\ LET armGen == FreshGen(slot)
        IN /\ ~HasStaleEntry(slot, armGen, slots, sq, kOp, cq)
           /\ opKind \in {"Normal", "ReadWrite", "Blocking", "Close"}
-          \* Do not chain a successor behind a non-terminating Blocking op
-          /\ ~(chain = "Open" /\ slots[chainTail].opKind = "Blocking")
           /\ \E rwMiss \in RwMissForSubmit(Len(sq) = SqCap \/ (chain = "Broken" /\ Len(sq) = SqCap - 1), sq) :
               IF chain = "Closed" /\ ~link THEN
                   LET closes == (opKind = "Close")
@@ -505,7 +511,8 @@ CloseChainPartial ==
                /\ sq' = rest
                /\ kOp' = submitted.kOp
                /\ cq' = submitted.cq
-               /\ UNCHANGED << slots, behindCount, fdPending >>
+               /\ slots' = StartCut(rest, slots)
+               /\ UNCHANGED << behindCount, fdPending >>
 
 \* Queue.flush_behind flushes one Behind slot once chain is closed
 FlushBehindSlot(slot) ==
@@ -564,12 +571,22 @@ SubmitSqPartial ==
             IN /\ sq' = rest
                /\ kOp' = submitted.kOp
                /\ cq' = submitted.cq
-               /\ UNCHANGED << slots, link, chain, chainTail, behindCount, ringChained, fdPending >>
+               /\ slots' = StartCut(rest, slots)
+               /\ UNCHANGED << link, chain, chainTail, behindCount, ringChained, fdPending >>
 
 \* Kernel runs deferred task work for one op
 KernelRunTaskWork(slot) ==
     /\ kOp[slot].stage = "TaskWork"
     /\ kOp' = [kOp EXCEPT ![slot].stage = "Running"]
+    /\ UNCHANGED << slots, link, chain, chainTail, behindCount, sq, ringChained, cq, fdPending >>
+
+\* A Blocking op's poll fires in vain, so it stands in task work, where a cancel misses it,
+\* and then waits again. Not once cancelled, or the race could win forever
+KernelEnterTaskWork(slot) ==
+    /\ kOp[slot].stage = "Running"
+    /\ kOp[slot].opKind = "Blocking"
+    /\ ~slots[slot].cancel
+    /\ kOp' = [kOp EXCEPT ![slot].stage = "TaskWork"]
     /\ UNCHANGED << slots, link, chain, chainTail, behindCount, sq, ringChained, cq, fdPending >>
 
 \* Kernel completes a non-blocking running op and starts or cancels linked successors
@@ -662,6 +679,7 @@ Next ==
     \/ SubmitSq
     \/ SubmitSqPartial
     \/ \E slot \in Slots : KernelAdvanceSlot(slot)
+    \/ \E slot \in Slots : KernelEnterTaskWork(slot)
     \/ Reap
 
 \* SF is required on FlushBehindSlot and SubmitSq because PushOp and BreakChain cycles toggle chain
@@ -746,6 +764,17 @@ KernelHeldMeansQueueHeld ==
             /\ slots[slot].state = "Flying"
             /\ slots[slot].member \in {"Held", "HeldMissed"}
 
+\* A missed cancel waits for the member before only while the kernel does too, or until that
+\* member's completion is reaped, else nothing asks again
+MissedCancelNotForgotten ==
+    \A slot \in Slots :
+        (slots[slot].state = "Flying" /\ slots[slot].member = "HeldMissed") =>
+            \/ kOp[slot].stage \in {"None", "Held"}
+            \/ \E pred \in Slots :
+                /\ slots[pred].waitNext = slot
+                /\ slots[pred].waitNextGen = slots[slot].gen
+                /\ SlotHasOpCqe(pred)
+
 \* Queue chain state, chainTail, ringChained, and SQ link flags stay consistent
 ChainLinkConsistency ==
     /\ (chain = "Open" =>
@@ -780,25 +809,40 @@ NoLostClose ==
 
 \* ---- Liveness Properties ----
 
-\* Every non-blocking queued or submitted operation eventually completes and frees its slot
+\* Slots that the kernel starts only after slot ended
+RECURSIVE LinkedBehind(_, _)
+LinkedBehind(slot, fuel) ==
+    IF fuel = 0 \/ kOp[slot].next = NoSlot THEN {}
+    ELSE {kOp[slot].next} \cup LinkedBehind(kOp[slot].next, fuel - 1)
+
+\* Held in the kernel behind a Blocking op nobody cancelled, which may never end
+WaitsOnBlocking(slot) ==
+    \E pred \in Slots :
+        /\ kOp[pred].opKind = "Blocking"
+        /\ ~slots[pred].cancel
+        /\ slot \in LinkedBehind(pred, Cardinality(Slots))
+
+\* Every non-blocking op eventually completes and frees its slot, unless it waits on a Blocking one
 OpsEventuallyComplete ==
     \A slot \in Slots :
-        (slots[slot].state = "Flying" /\ slots[slot].opKind # "Blocking") ~> (slots[slot].state = "Free")
+        (slots[slot].state = "Flying" /\ slots[slot].opKind # "Blocking")
+            ~> (slots[slot].state = "Free" \/ WaitsOnBlocking(slot))
 
 \* Every op or cancel waiting behind a chain eventually flushes
 BehindEventuallyFlushes ==
     \A slot \in Slots :
         (slots[slot].behind # "None") ~> (slots[slot].behind = "None")
 
-\* Every cancelled operation including Blocking eventually completes
+\* Every cancelled op, a Blocking one too, eventually completes unless it waits on a Blocking one
 CancelledOpsEventuallyComplete ==
     \A slot \in Slots :
-        (slots[slot].state = "Flying" /\ slots[slot].cancel) ~> (slots[slot].state = "Free")
+        (slots[slot].state = "Flying" /\ slots[slot].cancel)
+            ~> (slots[slot].state = "Free" \/ WaitsOnBlocking(slot))
 
-\* Every accepted Close eventually closes its descriptor
+\* Every accepted Close eventually closes its descriptor, unless it waits on a Blocking op
 CloseEventuallyRuns ==
     \A slot \in Slots :
-        fdPending[slot] ~> ~fdPending[slot]
+        fdPending[slot] ~> (~fdPending[slot] \/ WaitsOnBlocking(slot))
 
 \* ---- Theorems ----
 
@@ -808,6 +852,7 @@ THEOREM Spec => []ApartNeverJoinsChain
 THEOREM Spec => []BehindCountSound
 THEOREM Spec => []NoStrandedChainMember
 THEOREM Spec => []KernelHeldMeansQueueHeld
+THEOREM Spec => []MissedCancelNotForgotten
 THEOREM Spec => []ChainLinkConsistency
 THEOREM Spec => []NoLostClose
 THEOREM Spec => OpsEventuallyComplete

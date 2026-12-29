@@ -29,6 +29,8 @@
               })
               pkgs.cargo-fuzz
               pkgs.cargo-nextest
+              # TLC, for the models of stein-io.
+              pkgs.tlaplus
               pkgs.clang
               pkgs.wild
               pkgs.pkg-config

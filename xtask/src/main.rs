@@ -2,7 +2,8 @@
 //! ASCII but for diagrams, rustfmt, clippy and rustdoc with warnings as errors, a lockfile that is up to date,
 //! the tests (nextest when it is installed, the doctests through cargo test since nextest
 //! runs none), a build of every fuzz target when cargo-fuzz is installed, what Miri can run
-//! of the crates with raw memory when it is installed, and the proofs of stein-io and stein-arena when Kani is.
+//! of the crates with raw memory when it is installed, the proofs of stein-io and stein-arena when Kani is,
+//! and the TLA+ models of stein-io when TLC is.
 //! Every feature is on, so the h3 client and the json oracle are checked too. stein-json is also built without its default
 //! features for a target with no standard library, when that target is installed.
 
@@ -20,6 +21,7 @@ enum XtaskError {
     Failed(String),
     Unreached(String),
     Read(PathBuf, std::io::Error),
+    Write(PathBuf, std::io::Error),
     NonAscii(Vec<String>),
 }
 
@@ -33,6 +35,7 @@ impl fmt::Display for XtaskError {
                 write!(f, "{step} passed without reaching every cover")
             }
             XtaskError::Read(path, e) => write!(f, "{} {e}", path.display()),
+            XtaskError::Write(path, e) => write!(f, "{} not written, {e}", path.display()),
             XtaskError::NonAscii(at) => {
                 write!(
                     f,
@@ -108,6 +111,7 @@ fn check() -> Result<(), XtaskError> {
     miri(&root)?;
     kani(&root, "stein-io")?;
     kani(&root, "stein-arena")?;
+    models(&root)?;
     eprintln!("xtask: all checks passed");
     Ok(())
 }
@@ -191,6 +195,72 @@ fn has_unreached_cover(line: &str) -> bool {
         Some((reached, all)) => reached != all,
         None => true,
     }
+}
+
+/// Modules and configs of `crates/stein-io/tla`, cheapest first.
+const MODELS: [(&str, &str); 7] = [
+    ("MCDriverLifecycleQuarantine", "MCDriverLifecycleQuarantine"),
+    ("MCDriverLifecycleOpen", "MCDriverLifecycleOpen"),
+    ("MCDriverLifecycle", "MCDriverLifecycle"),
+    ("MCRingChain", "MCRingChain"),
+    ("MCRingChain3", "MCRingChain3"),
+    ("MCRingChain3", "MCRingChain3Long"),
+    ("MCDriverLifecycleMulti", "MCDriverLifecycleMulti"),
+];
+
+/// The invariants of the TLA+ models. Their liveness takes far longer and is run by hand, see
+/// the README next to them. One at a time, as TLC takes every core.
+fn models(root: &Path) -> Result<(), XtaskError> {
+    // TLC fails its help too, so only a missing one does not start.
+    if Command::new("tlc").arg("-h").output().is_err() {
+        eprintln!("xtask: models skipped, tlc is not installed");
+        return Ok(());
+    }
+    let specs = root.join("crates/stein-io/tla");
+    let out = root.join("target/tlc");
+    fs::create_dir_all(&out).map_err(|e| XtaskError::Write(out.clone(), e))?;
+    let out = fs::canonicalize(&out).map_err(|e| XtaskError::Read(out.clone(), e))?;
+    for (module, config) in MODELS {
+        let step = format!("tlc {config}");
+        eprintln!("xtask: {step}");
+        let source = specs.join(config).with_extension("cfg");
+        let text = fs::read_to_string(&source).map_err(|e| XtaskError::Read(source, e))?;
+        let safety = out.join(config).with_extension("cfg");
+        fs::write(&safety, safety_only(&text)).map_err(|e| XtaskError::Write(safety.clone(), e))?;
+        let ran = Command::new("tlc")
+            .arg("-config")
+            .arg(&safety)
+            .arg("-metadir")
+            .arg(out.join(config))
+            .args(["-workers", "auto", "-cleanup"])
+            .arg(format!("{module}.tla"))
+            .current_dir(&specs)
+            .output()
+            .map_err(|e| XtaskError::Spawn(step.clone(), e))?;
+        let said = String::from_utf8_lossy(&ran.stdout);
+        if !ran.status.success() {
+            println!("{said}");
+            return Err(XtaskError::Failed(step));
+        }
+        if let Some(count) = said.lines().rfind(|line| line.contains("distinct states")) {
+            println!("{count}");
+        }
+    }
+    Ok(())
+}
+
+/// A TLC config without its `PROPERTIES` block, which ends at the first line not indented.
+fn safety_only(config: &str) -> String {
+    let mut skipping = false;
+    let mut kept = String::with_capacity(config.len());
+    for line in config.lines() {
+        skipping = line == "PROPERTIES" || (skipping && line.starts_with(' '));
+        if !skipping {
+            kept.push_str(line);
+            kept.push('\n');
+        }
+    }
+    kept
 }
 
 /// A target with no standard library, so a `std` that slips into a no_std build fails to build.
@@ -309,7 +379,7 @@ fn ascii(root: &Path, dir: &Path, bad: &mut Vec<String>) -> Result<(), XtaskErro
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
-    use super::{allowed, ascii, has_unreached_cover};
+    use super::{allowed, ascii, has_unreached_cover, safety_only};
 
     #[test]
     fn a_cover_that_was_not_reached_is_seen() {
@@ -325,6 +395,15 @@ mod tests {
         // With the rest of the line changed, the counts still decide.
         let worded = " ** 1 of 2 cover properties satisfied (1 unreachable)";
         assert!(has_unreached_cover(worded));
+    }
+
+    #[test]
+    fn only_the_properties_leave_a_config() {
+        let config = "SPECIFICATION Spec\n\nINVARIANTS\n    TypeOk\n\nPROPERTIES\n    Ends\n    \
+                      Drains\n\nCHECK_DEADLOCK TRUE\n";
+        let safety = "SPECIFICATION Spec\n\nINVARIANTS\n    TypeOk\n\n\nCHECK_DEADLOCK TRUE\n";
+        assert_eq!(safety_only(config), safety);
+        assert_eq!(safety_only(safety), safety);
     }
 
     #[test]
