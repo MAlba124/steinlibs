@@ -1176,8 +1176,15 @@ impl Queue {
     fn arm(&mut self, i: u32, op: Op, user: u64, mode: PushMode) -> Key {
         let s = &mut self.slots[i as usize];
         self.free = s.next;
-        (s.op, s.user, s.state, s.cancel, s.next, s.wait_next, s.wait_next_gen) =
-            (op, user, State::Flying, false, NONE, NONE, 0);
+        (
+            s.op,
+            s.user,
+            s.state,
+            s.cancel,
+            s.next,
+            s.wait_next,
+            s.wait_next_gen,
+        ) = (op, user, State::Flying, false, NONE, NONE, 0);
         (s.progress, s.mode, s.whole) = (0, mode, false);
         let key = Key::new(i, s.generation);
         self.live += 1;
@@ -1258,7 +1265,9 @@ impl Queue {
                         let tail = &mut self.slots[self.chain_tail as usize];
                         tail.wait_next = i;
                         tail.wait_next_gen = key.generation();
-                        self.slots[i as usize].member = Member::Held;
+                        let member = &mut self.slots[i as usize];
+                        member.member = Member::Held;
+                        member.retry_next = r.last_place();
                     }
                     self.chain_tail = i;
                 }
@@ -1378,6 +1387,10 @@ impl Queue {
             return Ok(());
         }
         for slot_index in 0..self.slots.len() {
+            // The count is exact, so the walk ends with the last one that waits.
+            if self.behind == 0 {
+                break;
+            }
             let slot = &mut self.slots[slot_index];
             let key = Key::new(slot_index as u32, slot.generation);
             let pushed = match slot.behind {
@@ -1982,6 +1995,16 @@ impl Queue {
             return Some(text);
         }
         None
+    }
+
+    /// Whether the queue takes `key` for a member that waits for the one before it.
+    #[cfg(all(test, sim))]
+    pub(crate) fn is_held(&self, key: Key) -> bool {
+        self.slots.get(key.slot() as usize).is_some_and(|slot| {
+            slot.state == State::Flying
+                && slot.generation == key.generation()
+                && matches!(slot.member, Member::Held | Member::HeldMissed)
+        })
     }
 
     /// Whether `key` is flying in `Member::HeldMissed` with `Behind::None`, for split-chain tests.

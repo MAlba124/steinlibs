@@ -118,7 +118,8 @@ pub(super) struct Slot {
     pub(super) on_retry: bool,
     /// Free list, or done list on readiness.
     pub(super) next: u32,
-    /// Retry list, readiness only. Apart from `next` since a slot may be on both.
+    /// Retry list on readiness. Apart from `next` since a slot may be on both. On the ring
+    /// the place of a linked member among all entries queued so far, see `Ring::cuts`.
     pub(super) retry_next: u32,
     /// Per-descriptor wait list on readiness, the next member of its chain on the ring.
     pub(super) wait_next: u32,

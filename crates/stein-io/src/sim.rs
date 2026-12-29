@@ -688,6 +688,7 @@ fn close_chain_partial_drain_syncs_ring_chained() {
     mix.set("portion", 1000);
     mix.set("eintr", 0);
 
+    let mut partial_drains = 0u32;
     for seed in 0..64u64 {
         let mut sim_kernel = Box::new(Kernel::new(&mix, mix::Backing::Deferred, false));
         sim_kernel.rng = Rng::new(seed);
@@ -700,15 +701,23 @@ fn close_chain_partial_drain_syncs_ring_chained() {
             };
             let mut queue = Queue::new(Owned::new(16, 0), setup).expect("ring queue");
             // Push linked nops until the SQ is full of an open chain.
+            let mut chain_fills_sq = false;
             for user in 0..16u64 {
                 queue.link();
                 if queue.push(Op::Nop, user).is_err() {
+                    chain_fills_sq = true;
                     break;
                 }
             }
+            let queued = kernel(|sim| sim.rings[0].sq.len());
             // Drive `close_chain` through partial submits and errors; invariants must hold every step.
-            for _ in 0..32 {
+            let mut partial = false;
+            for turn in 0..32 {
                 let _ = queue.submit();
+                if turn == 0 {
+                    let left = kernel(|sim| sim.rings[0].sq.len());
+                    partial = chain_fills_sq && (1..queued).contains(&left);
+                }
                 assert_eq!(queue.unsound(), None, "seed {seed}");
                 while queue.pop().is_some() {
                     assert_eq!(queue.unsound(), None, "seed {seed}");
@@ -727,8 +736,168 @@ fn close_chain_partial_drain_syncs_ring_chained() {
             }
             assert_eq!(queue.in_flight(), 0);
             assert_eq!(queue.unsound(), None);
+            partial
         }));
         ACTIVE.set(core::ptr::null_mut());
-        outcome.expect("close_chain partial drain test panicked");
+        partial_drains += u32::from(outcome.expect("close_chain partial drain test panicked"));
     }
+    assert!(partial_drains > 0, "no seed drained a full chain in part");
+}
+
+/// Cancel a receive that stands in task work, where the cancel misses it, and which finds no
+/// data and waits again. With `cut` it was linked behind a long timeout and a short submit cut
+/// the chain, so the kernel runs it while the timeout still waits. Whether it ended.
+fn raced_cancel_ends(cut: bool) -> bool {
+    use crate::queue::{Fd, Mem, Op, Owned, Queue, Setup, Want};
+
+    let mut mix = Mix::new();
+    for knob in ["small_sq", "small_cq", "eintr", "busy", "portion", "race"] {
+        mix.set(knob, 0);
+    }
+    mix.set("again", if cut { 500 } else { 0 });
+    mix.set("cut_chain", 1000);
+
+    for seed in 0..64u64 {
+        let mut sim_kernel = Box::new(Kernel::new(&mix, mix::Backing::Deferred, false));
+        sim_kernel.rng = Rng::new(seed);
+        ACTIVE.set(&raw mut *sim_kernel);
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            let mut bytes = [0u8; 8];
+            let setup = Setup {
+                want: Want::Uring,
+                single_issuer: true,
+                ..Setup::default()
+            };
+            let mut queue = Queue::new(Owned::new(2, 0), setup).expect("ring queue");
+            let fd = kernel(|sim| {
+                let stream = sim.add_stream(sock::Phase::Open);
+                sim.give(kernel::Object::Stream(stream), true)
+            });
+            if cut {
+                queue.link();
+                let after = Duration::from_secs(10);
+                queue.push(Op::Timeout { after }, 1).expect("timeout");
+            }
+            // SAFETY: `bytes` outlives the queue, whose drop drains the ring.
+            let mem = unsafe { Mem::raw(bytes.as_mut_ptr(), bytes.len()) };
+            let fd = Fd::Raw(fd);
+            let receive = queue.push(Op::Recv { fd, mem }, 2).expect("receive");
+            for _ in 0..16 {
+                let _ = queue.submit();
+                if !queue.unsubmitted() {
+                    break;
+                }
+            }
+
+            // Data came before the poll and another reader took it, so task work tries in vain.
+            let raced = kernel(|sim| {
+                sim.calm = true;
+                let requests = &mut sim.rings[0].requests;
+                let armed = requests
+                    .iter_mut()
+                    .find(|request| matches!(request.stage, ring::Stage::Armed(_)));
+                armed
+                    .map(|request| request.stage = ring::Stage::Start { woken: false })
+                    .is_some()
+            });
+            if !raced {
+                return None;
+            }
+            assert!(queue.cancel(receive));
+            queue.submit().expect("submit cancel");
+            let missed = kernel(|sim| sim.rings[0].requests.iter().any(|req| req.missed == 1));
+            assert!(missed, "the cancel found the receive");
+            for _ in 0..16 {
+                queue.submit().expect("submit");
+                if let Some(done) = queue.pop() {
+                    assert_eq!(done.user, 2);
+                    assert!(done.result().is_err());
+                    return Some(true);
+                }
+            }
+            Some(false)
+        }));
+        ACTIVE.set(core::ptr::null_mut());
+        if let Some(ended) = outcome.expect("raced cancel panicked") {
+            return ended;
+        }
+    }
+    panic!("no seed left the receive waiting in 64 attempts");
+}
+
+/// The control of the test below, alone the receive is asked again and ends.
+#[test]
+fn a_cancel_that_missed_is_asked_again() {
+    assert!(raced_cancel_ends(false));
+}
+
+/// The first member after a cut waits for no other, so a cancel that missed it does not wait
+/// for the member before the cut to end.
+#[test]
+fn a_cancel_that_missed_after_a_chain_cut_is_asked_again() {
+    assert!(raced_cancel_ends(true), "the cancel was never asked again");
+}
+
+/// However often short submits cut a chain, after a reap the queue takes for held just the
+/// members the kernel holds. The chain has entries before and behind it, goes out by submits
+/// or ticks, and may meet a full SQ.
+#[test]
+fn a_cut_chain_is_held_as_the_kernel_holds_it() {
+    use crate::queue::{Op, Owned, Queue, Setup, Want};
+
+    let mut mix = Mix::new();
+    for (knob, chance) in [("again", 600), ("cut_chain", 1000), ("small_sq", 300)] {
+        mix.set(knob, chance);
+    }
+    let long = Op::Timeout {
+        after: Duration::from_secs(1000),
+    };
+    let mut cut_twice = 0u32;
+    for seed in 0..256u64 {
+        let mut sim_kernel = Box::new(Kernel::new(&mix, mix::Backing::Deferred, false));
+        sim_kernel.rng = Rng::new(seed);
+        ACTIVE.set(&raw mut *sim_kernel);
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            let setup = Setup {
+                want: Want::Uring,
+                single_issuer: true,
+                ..Setup::default()
+            };
+            let mut queue = Queue::new(Owned::new(16, 0), setup).expect("ring queue");
+            let mut keys = Vec::new();
+            for user in 0..12u64 {
+                if (2..9).contains(&user) {
+                    queue.link();
+                }
+                keys.extend(queue.push(long, user));
+            }
+            for _ in 0..64 {
+                let _ = match seed % 2 {
+                    0 => queue.submit(),
+                    _ => queue.tick(Some(Duration::from_millis(1))),
+                };
+                if !queue.unsubmitted() {
+                    break;
+                }
+            }
+            assert!(queue.pop().is_none(), "seed {seed}");
+            assert_eq!(queue.unsound(), None, "seed {seed}");
+            let mut heads = 0;
+            for key in keys {
+                let (held, chained) = kernel(|sim| {
+                    let mut requests = sim.rings[0].requests.iter();
+                    let request = requests.find(|request| request.entry.user == key.0);
+                    let request = request.expect("the kernel has it");
+                    (request.stage == ring::Stage::Held, request.chain != 0)
+                });
+                assert_eq!(queue.is_held(key), held, "seed {seed} slot {}", key.slot());
+                heads += u32::from(chained && !held);
+            }
+            kernel(|sim| sim.calm = true);
+            heads
+        }));
+        ACTIVE.set(core::ptr::null_mut());
+        cut_twice += u32::from(outcome.expect("cut chain test panicked") > 2);
+    }
+    assert!(cut_twice > 0, "no seed cut a chain twice");
 }

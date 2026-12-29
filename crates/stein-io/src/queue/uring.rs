@@ -97,6 +97,19 @@ impl Reap<'_> {
             Member::Started { .. } => {}
         }
     }
+
+    /// Submits stopped short of the entries at these places. The kernel ends a chain at the
+    /// end of a submit, so a member there starts without waiting for the one before it.
+    #[cold]
+    fn start_cut(&mut self, cuts: &[u32]) {
+        for slot_index in 0..self.slots.len() {
+            let slot = &self.slots[slot_index];
+            let held = matches!(slot.member, Member::Held | Member::HeldMissed);
+            if held && cuts.contains(&slot.retry_next) {
+                self.start_member(Key::new(slot_index as u32, slot.generation));
+            }
+        }
+    }
 }
 
 /// Build an entry for a raw or fixed fd, bound to `$f`.
@@ -129,6 +142,11 @@ pub(super) struct Ring {
     /// Entries of the open chain still in the SQ, its tail. A full SQ submits only what
     /// lies before them, so a chain reaches the kernel in one submit.
     chained: u32,
+    /// Entries the kernel took so far, wrapping.
+    taken: u32,
+    /// Places a submit stopped short at, until the next reap looks for a member cut off
+    /// there. Empty but under memory pressure or a full SQ.
+    cuts: Vec<u32>,
     /// The entry queued last.
     #[cfg(test)]
     last: [u64; 8],
@@ -155,6 +173,8 @@ impl Ring {
             fixed_used: 0,
             punt_reads: setup.punt_reads,
             chained: 0,
+            taken: 0,
+            cuts: Vec::new(),
             #[cfg(test)]
             last: [0; 8],
         };
@@ -261,6 +281,24 @@ impl Ring {
         self.chained = 0;
     }
 
+    /// The place of the entry queued last among all so far, wrapping.
+    pub(super) fn last_place(&mut self) -> u32 {
+        let queued = self.ring.submission().len() as u32;
+        self.taken.wrapping_add(queued).wrapping_sub(1)
+    }
+
+    /// Count what an enter took and note where it stopped short. Every enter that submits
+    /// goes through here.
+    fn entered(&mut self, result: std::io::Result<usize>) -> std::io::Result<usize> {
+        if let Ok(count @ 1..) = result {
+            self.taken = self.taken.wrapping_add(count as u32);
+            if !self.ring.submission().is_empty() {
+                self.cuts.push(self.taken);
+            }
+        }
+        result
+    }
+
     /// Clamp `chained` to what remains in the SQ after a submit attempt.
     pub(super) fn sync_chained(&mut self) {
         self.chained = self.chained.min(self.ring.submission().len() as u32);
@@ -357,7 +395,7 @@ impl Ring {
                     .submitter()
                     .enter::<libc::sigset_t>(ahead as u32, 0, 0, None)
             };
-            match res {
+            match self.entered(res) {
                 Ok(_) => return Ok(()),
                 Err(err) if err.raw_os_error() == Some(libc::EINTR) => continue,
                 Err(err) => return Err(errno_of(err)),
@@ -367,16 +405,21 @@ impl Ring {
 
     /// Single non-waiting submit, retrying on `EINTR`.
     fn submit_once(&mut self) -> Result<usize, IoError> {
-        retry_submit_intr(&mut self.ring, |ring| ring.submit())
+        retry_submit_intr(self, Ring::submit_entered)
+    }
+
+    fn submit_entered(&mut self) -> std::io::Result<usize> {
+        let result = self.ring.submit();
+        self.entered(result)
     }
 
     /// Submit all queued entries, retrying on `EINTR`, and again if deferred task work is pending.
     pub(super) fn submit(&mut self) -> Result<(), IoError> {
         drain_sq(
-            &mut self.ring,
-            |ring| ring.submit(),
-            |ring| ring.submission().is_empty(),
-            |ring| ring.submission().taskrun(),
+            self,
+            Ring::submit_entered,
+            |ring| ring.ring.submission().is_empty(),
+            |ring| ring.ring.submission().taskrun(),
         )
     }
 
@@ -418,6 +461,7 @@ impl Ring {
             }
             None => self.ring.submit_and_wait(1),
         };
+        let waited = self.entered(waited);
         finish_wait(
             self,
             waited,
@@ -446,6 +490,11 @@ impl Ring {
     /// Fill `out`, freeing slots on final completions. Returns (written, freed).
     pub(super) fn reap(&mut self, at: &mut Reap<'_>, out: &mut [Cqe]) -> (usize, u32) {
         let (mut n, mut freed) = (0, 0);
+        // Before any completion, so a cancel that missed finds its target started.
+        if !self.cuts.is_empty() {
+            at.start_cut(&self.cuts);
+            self.cuts.clear();
+        }
         let mut cq = self.ring.completion();
         while n < out.len() {
             let Some(e) = cq.next() else { break };
